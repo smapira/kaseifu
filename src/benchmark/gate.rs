@@ -237,13 +237,40 @@ pub fn check_index_layout_only(workspace: &Workspace, timeout_ms: u64) -> Result
     })
 }
 
+/// Escape one value so it can sit inside a `mdfind` query string literal.
+///
+/// A scattered file name comes from a docno, and a docno is untrusted input:
+/// a `"` would end the literal and let the rest of the name be read as query
+/// syntax, and a trailing `\` would escape the closing quote. The scatter step
+/// refuses both characters (issue #38), and this escapes them anyway so a file
+/// already on disk - from an older run, or made by hand - cannot break a probe
+/// or silently change what it looks for.
+fn query_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character == '\\' || character == '"' {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+fn content_probe_query(file_name: &str, token: &str) -> String {
+    format!(
+        "kMDItemFSName == \"{}\" && kMDItemTextContent == \"*{}*\"c",
+        query_literal(file_name),
+        query_literal(token)
+    )
+}
+
 fn probe_file(search: &ScopedSearch, root: &Path, file: &ScatterFile) -> Result<SampleProbe> {
     let path = root.join(&file.relative_path);
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let name_query = format!("kMDItemFSName == \"{file_name}\"");
+    let name_query = format!("kMDItemFSName == \"{}\"", query_literal(&file_name));
     let by_name = search.search_checked(&name_query, 20)?.unwrap_or_default();
     let found_by_name = by_name
         .iter()
@@ -253,8 +280,12 @@ fn probe_file(search: &ScopedSearch, root: &Path, file: &ScatterFile) -> Result<
     let found_by_content = match &token {
         None => None,
         Some(token) => {
-            let query = format!("kMDItemTextContent == \"*{token}*\"c");
-            let hits = search.search_checked(&query, 20)?.unwrap_or_default();
+            // Include the exact filename in the content query. A bare token
+            // can match thousands of documents; `run_mdfind` bounds returned
+            // results, so truncating that broad result set can hide the
+            // sample even when its body is indexed.
+            let query = content_probe_query(&file_name, token);
+            let hits = search.search_checked(&query, 1)?.unwrap_or_default();
             Some(
                 hits.iter()
                     .any(|hit| normalize_path(Path::new(hit)) == normalize_path(&path)),
@@ -324,6 +355,35 @@ mod tests {
         assert!(sample_files(&all, 0).is_empty());
         assert_eq!(sample_files(&files(3), 5).len(), 3);
         assert!(sample_files(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn content_probe_query_is_scoped_to_the_sample_file() {
+        assert_eq!(
+            content_probe_query("FBIS4-49647.txt", "distinctiveword"),
+            "kMDItemFSName == \"FBIS4-49647.txt\" && kMDItemTextContent == \"*distinctiveword*\"c"
+        );
+    }
+
+    /// Issue #38: a name that reaches the query cannot end its own string
+    /// literal, so a `"` in a file name changes what is searched instead of
+    /// breaking the query or looking at another file.
+    #[test]
+    fn query_literals_escape_quotes_and_backslashes() {
+        assert_eq!(query_literal("plain.txt"), "plain.txt");
+        assert_eq!(query_literal("a\"b.txt"), "a\\\"b.txt");
+        assert_eq!(query_literal("a\\b.txt"), "a\\\\b.txt");
+        let query = content_probe_query("a\"b.txt", "tok");
+        assert!(
+            query.contains("kMDItemFSName == \"a\\\"b.txt\""),
+            "the quote inside the name stays inside the literal: {query}"
+        );
+        // The only unescaped quotes left are the two pairs of delimiters.
+        assert_eq!(
+            query.matches('"').count() - query.matches("\\\"").count(),
+            4,
+            "{query}"
+        );
     }
 
     #[test]

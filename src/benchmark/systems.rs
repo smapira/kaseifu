@@ -1,5 +1,5 @@
-//! The three D2D systems: kaseifu's own Discovery, a BM25 baseline, and a
-//! seeded Random baseline.
+//! The five D2D systems: kaseifu's own Discovery, BM25, TF-IDF cosine,
+//! standalone Spotlight order, and a seeded Random baseline.
 //!
 //! kaseifu is not reimplemented here: the search terms, the Spotlight query,
 //! the per-document score and the self-exclusion all come from the product
@@ -14,7 +14,9 @@ use anyhow::{Context, Result};
 
 use super::scatter::ScatterManifest;
 use super::{keyed_rng, normalize_path};
+use crate::classifier::jev::FILE_CHOICE_MAX_CANDIDATES;
 use crate::models::SimilarFile;
+use crate::models::decision::DecisionContext;
 use crate::models::file_context::NormalizedFileContext;
 
 /// Which system a run evaluates.
@@ -22,7 +24,10 @@ use crate::models::file_context::NormalizedFileContext;
 pub enum System {
     Kaseifu,
     Bm25,
+    TfIdf,
+    Spotlight,
     Random,
+    Jev,
 }
 
 impl System {
@@ -30,8 +35,13 @@ impl System {
         match text.to_ascii_lowercase().as_str() {
             "kaseifu" => Ok(Self::Kaseifu),
             "bm25" => Ok(Self::Bm25),
+            "tfidf" => Ok(Self::TfIdf),
+            "spotlight" => Ok(Self::Spotlight),
             "random" => Ok(Self::Random),
-            other => anyhow::bail!("unknown system: {other} (expected kaseifu, bm25 or random)"),
+            "jev" => Ok(Self::Jev),
+            other => anyhow::bail!(
+                "unknown system: {other} (expected kaseifu, bm25, tfidf, spotlight, random or jev)"
+            ),
         }
     }
 
@@ -39,8 +49,30 @@ impl System {
         match self {
             Self::Kaseifu => "kaseifu",
             Self::Bm25 => "bm25",
+            Self::TfIdf => "tfidf",
+            Self::Spotlight => "spotlight",
             Self::Random => "random",
+            Self::Jev => "jev",
         }
+    }
+
+    /// Stable name of the retrieval/index mechanism, recorded in the report.
+    pub fn index_name(&self) -> &'static str {
+        match self {
+            Self::Kaseifu => "kaseifu-discovery",
+            Self::Bm25 => "bm25-inverted-index",
+            Self::TfIdf => "tfidf-cosine",
+            Self::Spotlight => "spotlight-mdfind-order",
+            Self::Random => "none",
+            Self::Jev => "jev-file-choice-rerank",
+        }
+    }
+
+    /// Whether this system needs a ready Spotlight index. Discovery,
+    /// standalone Spotlight, and the Jev rerank (over a Spotlight top-20
+    /// candidate set) query mdfind; the body-only and seeded systems do not.
+    pub fn requires_spotlight_gate(&self) -> bool {
+        matches!(self, Self::Kaseifu | Self::Spotlight | Self::Jev)
     }
 
     /// What the system may look at, recorded next to the score so the
@@ -50,9 +82,37 @@ impl System {
             Self::Kaseifu => {
                 "kaseifu Discovery: Spotlight query from file name and metadata terms, document score from file name and extension"
             }
-            Self::Bm25 => "document body text of every corpus document (inverted index, BM25)",
+            Self::Bm25 => {
+                "document body text of every corpus document (inverted index, BM25); body text read as UTF-8 with invalid bytes replaced"
+            }
+            Self::TfIdf => {
+                "document body text of every corpus document (in-memory TF-IDF cosine); body text read as UTF-8 with invalid bytes replaced"
+            }
+            Self::Spotlight => {
+                "input body terms searched with Spotlight; ranking is returned mdfind order (no numeric score); body text read as UTF-8 with invalid bytes replaced"
+            }
             Self::Random => "no content; seeded uniform choice over the corpus",
+            Self::Jev => JEV_INFORMATION_SOURCE_METADATA,
         }
+    }
+}
+
+/// Information source recorded for a Jev run that sends metadata only (the
+/// default: no body text leaves the machine).
+pub const JEV_INFORMATION_SOURCE_METADATA: &str = "target filename/extension/type plus up to 20 Spotlight candidate filenames reranked by Jev choice probabilities (metadata-only request: no body text sent to the model; candidate bodies never sent)";
+
+/// Information source recorded for a Jev run with `--jev-include-body`: only
+/// the target document body is added.
+pub const JEV_INFORMATION_SOURCE_BODY: &str = "target filename/extension/type, the target document <TEXT> body, plus up to 20 Spotlight candidate filenames reranked by Jev choice probabilities (candidate bodies, full paths and qrels never sent)";
+
+/// The information source a Jev report must record for the chosen payload
+/// mode. `System::information_source` returns the metadata-only text; the live
+/// runner overrides it with this function's result.
+pub fn jev_information_source(include_body: bool) -> &'static str {
+    if include_body {
+        JEV_INFORMATION_SOURCE_BODY
+    } else {
+        JEV_INFORMATION_SOURCE_METADATA
     }
 }
 
@@ -148,6 +208,10 @@ impl Corpus {
 pub struct Prediction {
     /// `None` when the system returned no usable candidate.
     pub doc_id: Option<String>,
+    /// Ranked candidate document ids, input excluded, truncated to the
+    /// requested candidate limit. `doc_id` is the first entry when non-empty.
+    pub candidates: Vec<String>,
+    /// Full number of positive candidates before truncation.
     pub candidate_count: usize,
     /// Search terms produced for this input (diagnostics).
     pub terms: usize,
@@ -161,6 +225,20 @@ pub struct Prediction {
 /// self-exclusion. Only the return point differs: this stops before the folder
 /// aggregation, because a folder ranking is not a document ranking.
 pub fn predict_kaseifu<F>(input: &Path, corpus: &Corpus, search: F) -> Result<Prediction>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    predict_kaseifu_with_limit(input, corpus, search, super::DEFAULT_CANDIDATE_K)
+}
+
+/// kaseifu prediction with an explicit candidate limit; the old entry point
+/// keeps the historical default.
+pub fn predict_kaseifu_with_limit<F>(
+    input: &Path,
+    corpus: &Corpus,
+    search: F,
+    candidate_limit: usize,
+) -> Result<Prediction>
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
 {
@@ -183,12 +261,22 @@ where
     )?;
     let candidates: Vec<SimilarFile> = corpus_candidates(files, corpus);
     let ranked = rank_documents(candidates);
-    let predicted = ranked
-        .first()
-        .and_then(|file| corpus.doc_id_of_path(&file.path).map(str::to_string));
+    let source_doc_id = corpus.doc_id_of_path(input).map(str::to_string);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut ranked_ids: Vec<String> = ranked
+        .iter()
+        .filter_map(|file| corpus.doc_id_of_path(&file.path).map(str::to_string))
+        .filter(|doc_id| {
+            Some(doc_id.as_str()) != source_doc_id.as_deref() && seen.insert(doc_id.clone())
+        })
+        .collect();
+    let candidate_count = ranked_ids.len();
+    let doc_id = ranked_ids.first().cloned();
+    ranked_ids.truncate(candidate_limit);
     Ok(Prediction {
-        doc_id: predicted,
-        candidate_count: ranked.len(),
+        doc_id,
+        candidates: ranked_ids,
+        candidate_count,
         terms: terms.len(),
     })
 }
@@ -268,8 +356,7 @@ impl Bm25Index {
             max_docs.min(corpus.len())
         };
         for doc in corpus.docs().iter().take(limit) {
-            let text = std::fs::read_to_string(&doc.path)
-                .with_context(|| format!("cannot read corpus document {}", doc.path.display()))?;
+            let text = read_corpus_text(&doc.path)?;
             let tokens = tokenize(&text);
             let index = doc_ids.len() as u32;
             lengths.push(tokens.len() as u32);
@@ -311,10 +398,37 @@ impl Bm25Index {
 
     /// Top-1 by BM25 score over the query document's own body terms.
     pub fn predict(&self, source_doc_id: &str, corpus: &Corpus) -> Prediction {
+        self.predict_with_limit(source_doc_id, corpus, super::DEFAULT_CANDIDATE_K)
+    }
+
+    /// This scorer's order over a frozen shortlist (issue #44).
+    ///
+    /// The scores are the ones the full ranking uses; only the candidate set is
+    /// restricted. The full ranking is materialised to rank a 20-document
+    /// shortlist, which costs about what `predict_with_limit` already costs per
+    /// input. That is acceptable for an offline comparison, and it avoids a
+    /// second scoring loop that could drift from the published numbers.
+    pub fn rank_shortlist(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        shortlist: &[String],
+    ) -> Vec<String> {
+        let full = self.predict_with_limit(source_doc_id, corpus, usize::MAX);
+        rank_by_full_order(&full.candidates, shortlist)
+    }
+
+    /// Ranked positive BM25 candidates, truncated to `candidate_limit`.
+    pub fn predict_with_limit(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        candidate_limit: usize,
+    ) -> Prediction {
         let Some(source) = corpus.doc_id_of(source_doc_id) else {
             return Prediction::default();
         };
-        let Ok(text) = std::fs::read_to_string(&source.path) else {
+        let Ok(text) = read_corpus_text(&source.path) else {
             return Prediction::default();
         };
         let mut query: BTreeSet<String> = BTreeSet::new();
@@ -341,36 +455,113 @@ impl Bm25Index {
             }
         }
 
-        let mut best: Option<(f64, &str)> = None;
-        for (index, score) in &scores {
-            if *score <= 0.0 {
-                continue;
-            }
-            let doc_id = self.doc_ids[*index as usize].as_str();
-            if doc_id == source_doc_id {
-                continue;
-            }
-            match best {
-                Some((best_score, best_id)) => {
-                    if *score > best_score || (*score == best_score && doc_id < best_id) {
-                        best = Some((*score, doc_id));
-                    }
-                }
-                None => best = Some((*score, doc_id)),
-            }
-        }
-        let candidate_count = scores
-            .iter()
-            .filter(|(index, score)| {
-                **score > 0.0 && self.doc_ids[**index as usize] != source_doc_id
+        let mut ranked: Vec<(f64, &str)> = scores
+            .into_iter()
+            .filter_map(|(index, score)| {
+                let doc_id = self.doc_ids[index as usize].as_str();
+                (score > 0.0 && doc_id != source_doc_id).then_some((score, doc_id))
             })
-            .count();
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(b.1))
+        });
+        let candidate_count = ranked.len();
+        let doc_id = ranked.first().map(|(_, doc_id)| doc_id.to_string());
+        let candidates = ranked
+            .into_iter()
+            .take(candidate_limit)
+            .map(|(_, doc_id)| doc_id.to_string())
+            .collect();
         Prediction {
-            doc_id: best.map(|(_, doc_id)| doc_id.to_string()),
+            doc_id,
+            candidates,
             candidate_count,
             terms: query.len(),
         }
     }
+}
+
+/// Decoding note recorded in the report for body-reading systems.
+pub const BODY_DECODING: &str = "body text read as UTF-8 with invalid bytes replaced";
+
+/// Read a corpus document as lossy UTF-8. The corpus is byte-preserving SGML
+/// and is not guaranteed to be valid UTF-8; invalid bytes become U+FFFD while
+/// the source file is never modified.
+pub fn read_corpus_text(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("cannot read corpus document {}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Opening `<TEXT>` tag of a TREC SGML document (matched case-insensitively).
+const OPEN_TEXT_TAG: &str = "<text>";
+
+/// Closing `</TEXT>` tag (matched case-insensitively).
+const CLOSE_TEXT_TAG: &str = "</text>";
+
+/// Body text of a TREC SGML document: the contents of every `<TEXT>` section.
+///
+/// The scan is case-insensitive and deterministic (source order). What the
+/// guarantee actually is, since a comment that promises more than the code does
+/// is how a reviewed payload stops matching its description (issue #40):
+///
+/// - Text **outside** every `<TEXT>` section is never returned, so a `<DOCNO>`
+///   or a `<HEADLINE>` that sits beside `<TEXT>` (the FT shape) cannot leak in.
+/// - Text **inside** a `<TEXT>` section is returned as written, including inner
+///   markup: a collection that nests `<HEADLINE>`, `<TITLE>` or `<P>` inside
+///   `<TEXT>` keeps those tags in the body. Nothing is stripped, decoded or
+///   normalised, so what travels is exactly what the file says.
+/// - Sections end at the first `</TEXT>` after their open tag. A nested
+///   `<TEXT>` is therefore not tracked: the outer section stops at the inner
+///   close tag, and the remainder of the outer section is treated as outside
+///   any section and dropped.
+/// - An unclosed trailing `<TEXT>` is excluded, so a malformed document degrades
+///   to "no body" rather than sending wrapper markup or a truncated body.
+///
+/// Multiple closed sections are trimmed, empty ones dropped, and the rest joined
+/// with a blank line.
+///
+/// `None` means "no body": the caller keeps that request metadata-only. Section
+/// content is not normalised beyond trimming: inner markup such as `<P>` is
+/// kept, and the only decoding change is [`read_corpus_text`]'s lossy UTF-8
+/// handling (invalid bytes become U+FFFD; the source file is untouched).
+///
+/// Excluding inner markup (or the docno a collection repeats inside `<TEXT>`)
+/// would change what a reviewed payload carries, so it is a separate decision
+/// rather than a quiet edit here.
+pub fn trec_text_body(text: &str) -> Option<String> {
+    // `to_ascii_lowercase` only rewrites ASCII bytes, so every offset found in
+    // the lowered copy is a valid byte offset in `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut sections: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = lower[cursor..].find(OPEN_TEXT_TAG).map(|at| cursor + at) {
+        let content_start = open + OPEN_TEXT_TAG.len();
+        let Some(close) = lower[content_start..]
+            .find(CLOSE_TEXT_TAG)
+            .map(|at| content_start + at)
+        else {
+            break;
+        };
+        let section = text[content_start..close].trim();
+        if !section.is_empty() {
+            sections.push(section);
+        }
+        cursor = close + CLOSE_TEXT_TAG.len();
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// `<TEXT>` body of one corpus document, or `None` when it has none.
+///
+/// The file is read through [`read_corpus_text`] (lossy UTF-8: invalid bytes
+/// become U+FFFD, the source file is never modified), so the body matches what
+/// the body-reading systems see and a document with non-UTF-8 bytes still
+/// yields a body.
+pub fn corpus_document_body(path: &Path) -> Result<Option<String>> {
+    Ok(trec_text_body(&read_corpus_text(path)?))
 }
 
 /// Split on anything that is not an ASCII alphanumeric and lowercase it.
@@ -379,6 +570,489 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .filter(|token| !token.is_empty())
         .map(|token| token.to_ascii_lowercase())
         .collect()
+}
+
+/// In-memory TF-IDF cosine index over the scattered corpus.
+pub struct TfIdfIndex {
+    doc_ids: Vec<String>,
+    postings: BTreeMap<String, Vec<(u32, u32)>>,
+    doc_norms: Vec<f64>,
+    indexed_docs: usize,
+}
+
+impl TfIdfIndex {
+    /// Read and index the corpus. `max_docs` is the same guard as BM25
+    /// (0 = every document).
+    pub fn build(corpus: &Corpus, max_docs: usize) -> Result<Self> {
+        let limit = if max_docs == 0 {
+            corpus.len()
+        } else {
+            max_docs.min(corpus.len())
+        };
+        let mut doc_ids: Vec<String> = Vec::new();
+        let mut postings: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+        for doc in corpus.docs().iter().take(limit) {
+            let text = read_corpus_text(&doc.path)?;
+            let index = doc_ids.len() as u32;
+            let mut term_counts: BTreeMap<String, u32> = BTreeMap::new();
+            for token in tokenize(&text) {
+                *term_counts.entry(token).or_insert(0) += 1;
+            }
+            doc_ids.push(doc.doc_id.clone());
+            for (term, count) in term_counts {
+                postings.entry(term).or_default().push((index, count));
+            }
+        }
+        let total = doc_ids.len() as f64;
+        let mut norms_sq = vec![0.0f64; doc_ids.len()];
+        for entries in postings.values() {
+            let frequency = entries.len() as f64;
+            let weight = ((total + 1.0) / (frequency + 1.0)).ln() + 1.0;
+            for (index, tf) in entries {
+                let value = f64::from(*tf) * weight;
+                norms_sq[*index as usize] += value * value;
+            }
+        }
+        let doc_norms = norms_sq.into_iter().map(f64::sqrt).collect();
+        Ok(Self {
+            indexed_docs: doc_ids.len(),
+            doc_ids,
+            postings,
+            doc_norms,
+        })
+    }
+
+    pub fn indexed_docs(&self) -> usize {
+        self.indexed_docs
+    }
+
+    pub fn terms(&self) -> usize {
+        self.postings.len()
+    }
+
+    /// Ranked positive cosine candidates, truncated to `candidate_limit`.
+    pub fn predict(&self, source_doc_id: &str, corpus: &Corpus) -> Prediction {
+        self.predict_with_limit(source_doc_id, corpus, super::DEFAULT_CANDIDATE_K)
+    }
+
+    /// This scorer's order over a frozen shortlist (issue #44); see
+    /// [`Bm25Index::rank_shortlist`] for the cost note.
+    pub fn rank_shortlist(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        shortlist: &[String],
+    ) -> Vec<String> {
+        let full = self.predict_with_limit(source_doc_id, corpus, usize::MAX);
+        rank_by_full_order(&full.candidates, shortlist)
+    }
+
+    pub fn predict_with_limit(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        candidate_limit: usize,
+    ) -> Prediction {
+        let Some(source) = corpus.doc_id_of(source_doc_id) else {
+            return Prediction::default();
+        };
+        let Ok(text) = read_corpus_text(&source.path) else {
+            return Prediction::default();
+        };
+        let mut query_counts: BTreeMap<String, u32> = BTreeMap::new();
+        for token in tokenize(&text) {
+            *query_counts.entry(token).or_insert(0) += 1;
+        }
+        let mut query_norm_sq = 0.0f64;
+        for (term, count) in &query_counts {
+            if let Some(entries) = self.postings.get(term) {
+                let frequency = entries.len() as f64;
+                let idf = ((self.doc_ids.len() as f64 + 1.0) / (frequency + 1.0)).ln() + 1.0;
+                let value = f64::from(*count) * idf;
+                query_norm_sq += value * value;
+            }
+        }
+        let query_norm = query_norm_sq.sqrt();
+        if query_norm == 0.0 {
+            return Prediction::default();
+        }
+        let mut dot = vec![0.0f64; self.doc_ids.len()];
+        for (term, count) in &query_counts {
+            let Some(entries) = self.postings.get(term) else {
+                continue;
+            };
+            let frequency = entries.len() as f64;
+            let idf = ((self.doc_ids.len() as f64 + 1.0) / (frequency + 1.0)).ln() + 1.0;
+            let query_weight = f64::from(*count) * idf;
+            for (index, tf) in entries {
+                dot[*index as usize] += query_weight * f64::from(*tf) * idf;
+            }
+        }
+        let mut ranked: Vec<(f64, &str)> = Vec::new();
+        for (index, value) in dot.into_iter().enumerate() {
+            let doc_norm = self.doc_norms[index];
+            if value <= 0.0 || doc_norm == 0.0 {
+                continue;
+            }
+            let doc_id = self.doc_ids[index].as_str();
+            if doc_id == source_doc_id {
+                continue;
+            }
+            ranked.push((value / (query_norm * doc_norm), doc_id));
+        }
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(b.1))
+        });
+        let candidate_count = ranked.len();
+        let doc_id = ranked.first().map(|(_, doc_id)| doc_id.to_string());
+        let candidates = ranked
+            .into_iter()
+            .take(candidate_limit)
+            .map(|(_, doc_id)| doc_id.to_string())
+            .collect();
+        Prediction {
+            doc_id,
+            candidates,
+            candidate_count,
+            terms: query_counts.len(),
+        }
+    }
+}
+
+/// The one canonical candidate list every consumer uses (issues #32, #44).
+///
+/// The Jev payload, the Jev rerank shortlist and the same-candidate comparison
+/// all have to be about the *same* documents in the *same* positions, so the
+/// rules live here once instead of once per consumer:
+///
+/// - the order is the offered (Spotlight / manifest) order;
+/// - the source document is never its own candidate;
+/// - an id the corpus does not hold is dropped rather than counted;
+/// - a repeated id keeps its first position only;
+/// - at most `limit` ids remain.
+///
+/// Returning doc ids (not basenames) keeps the positional mapping `C01..`
+/// honest: position *i* of this list is the document the model's `C{i+1:02}`
+/// names, which is what a duplicate used to break.
+pub fn canonical_candidates(
+    corpus: &Corpus,
+    source_doc_id: &str,
+    offered: &[String],
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut shortlist: Vec<String> = Vec::new();
+    for doc_id in offered {
+        if doc_id == source_doc_id || !seen.insert(doc_id.as_str()) {
+            continue;
+        }
+        if corpus.doc_id_of(doc_id).is_none() {
+            continue;
+        }
+        shortlist.push(doc_id.clone());
+        if shortlist.len() >= limit {
+            break;
+        }
+    }
+    shortlist
+}
+
+/// The file-name spellings a file-choice payload offers, in the same order as
+/// [`canonical_candidates`].
+///
+/// A corpus document without a file name falls back to its doc id so a position
+/// is never silently missing.
+pub fn canonical_basenames(corpus: &Corpus, doc_ids: &[String]) -> Vec<String> {
+    doc_ids
+        .iter()
+        .map(|doc_id| {
+            corpus
+                .doc_id_of(doc_id)
+                .and_then(|doc| doc.path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| doc_id.clone())
+        })
+        .collect()
+}
+
+/// Rank a frozen shortlist by one local scorer (issue #44).
+///
+/// The shortlist is the canonical candidate list of one input, so a comparison
+/// asks "which of *these* documents does this scorer put first" rather than
+/// letting the scorer bring its own candidates. The traits keep that explicit:
+/// each implementation may only reorder the list it is given.
+pub trait ShortlistRanker {
+    /// The shortlist in this scorer's order. Must be a permutation of `shortlist`.
+    fn rank(&self, source_doc_id: &str, corpus: &Corpus, shortlist: &[String]) -> Vec<String>;
+}
+
+/// Spotlight's own order: the shortlist is already what it returned, so a
+/// reranker that is Spotlight itself changes nothing.
+pub struct SpotlightOrder;
+
+impl ShortlistRanker for Bm25Index {
+    fn rank(&self, source_doc_id: &str, corpus: &Corpus, shortlist: &[String]) -> Vec<String> {
+        self.rank_shortlist(source_doc_id, corpus, shortlist)
+    }
+}
+
+impl ShortlistRanker for TfIdfIndex {
+    fn rank(&self, source_doc_id: &str, corpus: &Corpus, shortlist: &[String]) -> Vec<String> {
+        self.rank_shortlist(source_doc_id, corpus, shortlist)
+    }
+}
+
+impl ShortlistRanker for SpotlightOrder {
+    fn rank(&self, _source_doc_id: &str, _corpus: &Corpus, shortlist: &[String]) -> Vec<String> {
+        shortlist.to_vec()
+    }
+}
+
+/// Rank `shortlist` by the positions it holds in a full ranking.
+///
+/// A shortlist document the scorer did not rank (score 0, or excluded) keeps its
+/// shortlist position after every ranked one, so the result is always a
+/// permutation of the input and the caller can compare lists position by
+/// position.
+pub fn rank_by_full_order(full_ranking: &[String], shortlist: &[String]) -> Vec<String> {
+    let mut position: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, doc_id) in full_ranking.iter().enumerate() {
+        position.entry(doc_id.as_str()).or_insert(index);
+    }
+    let mut ordered: Vec<(Option<usize>, usize, &String)> = shortlist
+        .iter()
+        .enumerate()
+        .map(|(order, doc_id)| (position.get(doc_id.as_str()).copied(), order, doc_id))
+        .collect();
+    ordered.sort_by(|a, b| match (a.0, b.0) {
+        (Some(left), Some(right)) => left.cmp(&right).then_with(|| a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1),
+    });
+    ordered
+        .into_iter()
+        .map(|(_, _, doc_id)| doc_id.clone())
+        .collect()
+}
+
+/// Number of body terms used as a standalone Spotlight query.
+pub const SPOTLIGHT_QUERY_TERMS: usize = 20;
+/// Bounded full hit window requested from the Spotlight search. The candidate
+/// list is truncated later; this window keeps `candidate_count` a
+/// pre-truncation count, like BM25, TF-IDF and kaseifu.
+pub const SPOTLIGHT_SEARCH_HITS: usize = 10_000;
+
+/// Deterministic body query: top token counts, ties alphabetical.
+pub fn spotlight_query(text: &str) -> String {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for token in tokenize(text) {
+        *counts.entry(token).or_insert(0) += 1;
+    }
+    let mut terms: Vec<(u32, String)> = counts
+        .into_iter()
+        .map(|(term, count)| (count, term))
+        .collect();
+    terms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    terms
+        .into_iter()
+        .take(SPOTLIGHT_QUERY_TERMS)
+        .map(|(_, term)| term)
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Standalone Spotlight: search with deterministic body terms, map the
+/// returned paths to corpus ids in the order the search returned them.
+pub fn predict_spotlight<F>(
+    corpus: &Corpus,
+    source_doc_id: &str,
+    candidate_limit: usize,
+    search: F,
+) -> Result<Prediction>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    let Some(source) = corpus.doc_id_of(source_doc_id) else {
+        return Ok(Prediction::default());
+    };
+    let Ok(text) = read_corpus_text(&source.path) else {
+        return Ok(Prediction::default());
+    };
+    let query = spotlight_query(&text);
+    if query.is_empty() {
+        return Ok(Prediction::default());
+    }
+    let hits = search(&query, SPOTLIGHT_SEARCH_HITS)?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut ranked: Vec<String> = Vec::new();
+    for hit in hits {
+        let path = Path::new(&hit);
+        if !super::is_inside(corpus.root(), path) {
+            continue;
+        }
+        let Some(doc_id) = corpus.doc_id_of_path(path) else {
+            continue;
+        };
+        if doc_id == source_doc_id || !seen.insert(doc_id.to_string()) {
+            continue;
+        }
+        ranked.push(doc_id.to_string());
+    }
+    let candidate_count = ranked.len();
+    let doc_id = ranked.first().cloned();
+    ranked.truncate(candidate_limit);
+    Ok(Prediction {
+        doc_id,
+        candidates: ranked,
+        candidate_count,
+        terms: query.split_whitespace().count(),
+    })
+}
+
+/// File type sent for every file-choice target (all corpus files are `.txt`).
+pub const JEV_FILE_TYPE: &str = "text/plain";
+
+/// Jev rerank outcome for one input: the model's choice plus the full choice
+/// distribution. The choice is a positional candidate id (`C01`...) or `NONE`;
+/// `None` means the model returned no usable choice.
+#[derive(Debug, Clone, Default)]
+pub struct JevRerank {
+    pub choice: Option<String>,
+    pub probabilities: BTreeMap<String, f64>,
+    /// Reported input tokens, when usage telemetry was available.
+    pub input_tokens: Option<u64>,
+}
+
+/// Jev file-choice rerank over a fixed Spotlight candidate set.
+///
+/// `offered` is the Spotlight order (full paths are never sent: only
+/// basenames reach the model). The first [`FILE_CHOICE_MAX_CANDIDATES`]
+/// documents after input-exclusion and deduplication are offered; the
+/// rerank closure maps the file-choice context to a choice plus
+/// probabilities. The model's explicit non-NONE choice is the top-1
+/// answer, as the Choice API contract names the selection the answer; the
+/// remaining candidates follow probability descending with ties broken by
+/// the offered (Spotlight) order. Because at most 20 candidates exist,
+/// recall@K for K > 20 is identical to recall@20 by construction, and a
+/// non-empty prediction always has `doc_id` as its first candidate, so
+/// hit@1 equals recall@1 whenever candidate K >= 1.
+///
+/// `NONE` (or no choice) is a no-result decision, not an error: the
+/// prediction is empty but `candidate_count` still records the offered
+/// set size. An unknown choice id or probability key is an error.
+///
+/// The model's explicit non-NONE choice, as the offered document id, or
+/// `None` for `NONE`/absent choices. Validation above guarantees a
+/// non-NONE choice names an offered position.
+fn choice_doc_id(
+    choice: Option<&str>,
+    positional: &[String],
+    shortlist: &[&DocRef],
+) -> Option<String> {
+    let id = choice.filter(|id| *id != "NONE")?;
+    let index = positional.iter().position(|candidate| candidate == id)?;
+    shortlist.get(index).map(|doc| doc.doc_id.clone())
+}
+pub fn predict_jev_rerank(
+    corpus: &Corpus,
+    source_doc_id: &str,
+    candidate_limit: usize,
+    offered: &[String],
+    rerank: &dyn Fn(&DecisionContext) -> Result<JevRerank>,
+) -> Result<Prediction> {
+    // One builder for the payload and for this rerank (issue #32): the offered
+    // set is exactly what the model was shown, so its `C01..` positions resolve
+    // to the same documents here as they do in `jev_live_inputs`.
+    let doc_ids = canonical_candidates(corpus, source_doc_id, offered, FILE_CHOICE_MAX_CANDIDATES);
+    if doc_ids.is_empty() {
+        return Ok(Prediction::default());
+    }
+    let shortlist: Vec<&DocRef> = doc_ids
+        .iter()
+        .filter_map(|doc_id| corpus.doc_id_of(doc_id))
+        .collect();
+    let Some(source) = corpus.doc_id_of(source_doc_id) else {
+        return Ok(Prediction::default());
+    };
+    let target_name = source
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| source.doc_id.clone());
+    let extension = source
+        .path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_string());
+    let basenames: Vec<String> = canonical_basenames(corpus, &doc_ids);
+    let context = DecisionContext::from_file_choice(
+        target_name,
+        extension,
+        Some(JEV_FILE_TYPE.to_string()),
+        &basenames,
+    );
+    let outcome = rerank(&context)?;
+    let positional: Vec<String> = (1..=shortlist.len())
+        .map(|index| format!("C{index:02}"))
+        .collect();
+    if let Some(choice) = outcome.choice.as_deref()
+        && choice != "NONE"
+        && !positional.contains(&choice.to_string())
+    {
+        anyhow::bail!("jev returned an unoffered choice: {choice}");
+    }
+    for key in outcome.probabilities.keys() {
+        if key != "NONE" && !positional.contains(key) {
+            anyhow::bail!("jev returned probabilities for an unoffered choice: {key}");
+        }
+    }
+    let mut ranked: Vec<(f64, usize)> = positional
+        .iter()
+        .enumerate()
+        .map(|(order, id)| (outcome.probabilities.get(id).copied().unwrap_or(0.0), order))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let candidate_count = shortlist.len();
+    let mut ordered: Vec<String> = ranked
+        .into_iter()
+        .map(|(_, order)| shortlist[order].doc_id.clone())
+        .collect();
+    // The explicit choice is the top-1 answer; it moves ahead of the
+    // probability order while the rest keep their ranked relative order.
+    // `doc_id` is therefore always the first candidate when present.
+    if let Some(top) = choice_doc_id(outcome.choice.as_deref(), &positional, &shortlist) {
+        ordered.retain(|doc_id| doc_id != &top);
+        ordered.insert(0, top);
+    }
+    let is_none = outcome
+        .choice
+        .as_deref()
+        .is_none_or(|choice| choice == "NONE");
+    if is_none {
+        return Ok(Prediction {
+            doc_id: None,
+            candidates: Vec::new(),
+            candidate_count,
+            terms: candidate_count,
+        });
+    }
+    let doc_id = ordered.first().cloned();
+    let candidates = ordered.into_iter().take(candidate_limit).collect();
+    Ok(Prediction {
+        doc_id,
+        candidates,
+        candidate_count,
+        terms: candidate_count,
+    })
 }
 
 /// Seeded Random baseline: one uniform choice over the other corpus documents.
@@ -397,9 +1071,11 @@ pub fn predict_random(corpus: &Corpus, source_doc_id: &str, seed: u64) -> Predic
     }
     let mut rng = keyed_rng(seed, source_doc_id);
     let index = rng.next_below(pool.len());
+    let candidate = pool[index].to_string();
     Prediction {
-        doc_id: Some(pool[index].to_string()),
-        candidate_count: pool.len(),
+        doc_id: Some(candidate.clone()),
+        candidates: vec![candidate],
+        candidate_count: 1,
         terms: 0,
     }
 }
@@ -425,9 +1101,18 @@ mod tests {
     fn system_parsing_is_strict() {
         assert_eq!(System::parse("kaseifu").unwrap(), System::Kaseifu);
         assert_eq!(System::parse("BM25").unwrap(), System::Bm25);
+        assert_eq!(System::parse("tfidf").unwrap(), System::TfIdf);
+        assert_eq!(System::parse("Spotlight").unwrap(), System::Spotlight);
         assert_eq!(System::parse("random").unwrap(), System::Random);
         assert!(System::parse("oracle").is_err());
         assert_eq!(System::Random.as_str(), "random");
+        assert_eq!(System::TfIdf.index_name(), "tfidf-cosine");
+        assert_eq!(System::Spotlight.index_name(), "spotlight-mdfind-order");
+        assert!(System::Kaseifu.requires_spotlight_gate());
+        assert!(System::Spotlight.requires_spotlight_gate());
+        assert!(!System::Bm25.requires_spotlight_gate());
+        assert!(!System::TfIdf.requires_spotlight_gate());
+        assert!(!System::Random.requires_spotlight_gate());
     }
 
     #[test]
@@ -455,6 +1140,139 @@ mod tests {
         assert!(tokenize("...").is_empty());
     }
 
+    /// Issue #32 / #44: the canonical list is what both the payload and the
+    /// rerank see, so a duplicate or an unknown id cannot shift a position.
+    #[test]
+    fn canonical_candidates_are_manifest_order_deduped_and_capped() {
+        let manifest = test_manifest("");
+        let corpus = Corpus::from_manifest(&manifest);
+
+        let offered = vec![
+            "DOC-002".to_string(),
+            "DOC-002".to_string(), // repeat: keeps the first position only
+            "DOC-001".to_string(), // the source: never its own candidate
+            "DOC-999".to_string(), // not in the corpus: dropped, not counted
+            "DOC-003".to_string(),
+        ];
+        assert_eq!(
+            canonical_candidates(&corpus, "DOC-001", &offered, 20),
+            vec!["DOC-002".to_string(), "DOC-003".to_string()]
+        );
+
+        // The cap applies after the other rules, so a duplicate cannot use up a
+        // slot that a real candidate would have taken.
+        assert_eq!(
+            canonical_candidates(&corpus, "DOC-001", &offered, 1),
+            vec!["DOC-002".to_string()]
+        );
+
+        // A list with nothing usable is empty rather than an error.
+        assert!(canonical_candidates(&corpus, "DOC-001", &["DOC-001".to_string()], 20).is_empty());
+        assert!(canonical_candidates(&corpus, "DOC-001", &[], 20).is_empty());
+    }
+
+    /// The cap the payload actually uses: 25 offered documents keep the first
+    /// 20 in order, and the cap is counted after the other rules.
+    #[test]
+    fn canonical_candidates_honours_the_file_choice_cap() {
+        let mut manifest = test_manifest("");
+        manifest.files = (1..=25)
+            .map(|index| super::super::scatter::ScatterFile {
+                doc_id: format!("DOC-{index:03}"),
+                relative_path: format!("f{index}.txt"),
+                sha256: "x".to_string(),
+                bytes: 1,
+                mtime_unix: 0,
+            })
+            .collect();
+        let corpus = Corpus::from_manifest(&manifest);
+        let offered: Vec<String> = (1..=25).map(|index| format!("DOC-{index:03}")).collect();
+
+        let built = canonical_candidates(
+            &corpus,
+            "DOC-001",
+            &offered,
+            crate::classifier::jev::FILE_CHOICE_MAX_CANDIDATES,
+        );
+        assert_eq!(built.len(), 20, "the payload never offers more than 20");
+        assert_eq!(built.first().map(String::as_str), Some("DOC-002"));
+        assert_eq!(built.last().map(String::as_str), Some("DOC-021"));
+
+        assert!(canonical_candidates(&corpus, "DOC-001", &offered, 0).is_empty());
+    }
+
+    /// The file-name spellings line up position for position with the ids.
+    #[test]
+    fn canonical_basenames_follow_the_same_positions() {
+        let manifest = test_manifest("");
+        let corpus = Corpus::from_manifest(&manifest);
+        let ids = canonical_candidates(
+            &corpus,
+            "DOC-001",
+            &[
+                "DOC-003".to_string(),
+                "DOC-002".to_string(),
+                "DOC-002".to_string(),
+            ],
+            20,
+        );
+        assert_eq!(ids, vec!["DOC-003".to_string(), "DOC-002".to_string()]);
+        assert_eq!(
+            canonical_basenames(&corpus, &ids),
+            vec!["f3.txt".to_string(), "f2.txt".to_string()]
+        );
+    }
+
+    /// Issue #44: a ranker only ever reorders the list it is given, and every
+    /// element comes back exactly once.
+    #[test]
+    fn a_shortlist_ranking_is_a_permutation_and_keeps_unranked_last() {
+        let shortlist = vec![
+            "DOC-3".to_string(),
+            "DOC-1".to_string(),
+            "DOC-2".to_string(),
+        ];
+        assert_eq!(
+            rank_by_full_order(&["DOC-2".to_string(), "DOC-3".to_string()], &shortlist),
+            vec![
+                "DOC-2".to_string(),
+                "DOC-3".to_string(),
+                "DOC-1".to_string()
+            ],
+            "ranked first in score order, then the unranked in shortlist order"
+        );
+        assert_eq!(
+            rank_by_full_order(&[], &shortlist),
+            shortlist,
+            "nothing ranked: the shortlist order is kept"
+        );
+
+        let mut sorted = rank_by_full_order(
+            &[
+                "DOC-1".to_string(),
+                "DOC-2".to_string(),
+                "DOC-3".to_string(),
+            ],
+            &shortlist,
+        );
+        sorted.sort();
+        let mut expected = shortlist.clone();
+        expected.sort();
+        assert_eq!(sorted, expected, "no document is added or lost");
+    }
+
+    /// Spotlight's own order is the shortlist order: a comparison baseline.
+    #[test]
+    fn spotlight_order_returns_the_shortlist_unchanged() {
+        let manifest = test_manifest("");
+        let corpus = Corpus::from_manifest(&manifest);
+        let shortlist = vec!["DOC-002".to_string(), "DOC-001".to_string()];
+        assert_eq!(
+            SpotlightOrder.rank("DOC-003", &corpus, &shortlist),
+            shortlist
+        );
+    }
+
     #[test]
     fn random_is_seeded_and_excludes_the_source() {
         let manifest = test_manifest("");
@@ -465,7 +1283,11 @@ mod tests {
         assert_eq!(first, second);
         assert_ne!(first.doc_id, other.doc_id);
         assert_ne!(first.doc_id.as_deref(), Some("DOC-001"));
-        assert_eq!(first.candidate_count, 2);
+        assert_eq!(
+            first.candidate_count, 1,
+            "Random returns exactly one positive candidate, not the whole pool"
+        );
+        assert_eq!(first.candidates, vec![first.doc_id.clone().unwrap()]);
     }
 
     fn test_manifest(root: &str) -> ScatterManifest {
@@ -518,6 +1340,95 @@ mod tests {
     }
 
     #[test]
+    fn trec_body_reads_every_text_section_case_insensitively() {
+        let doc = "<DOC>\n<DOCNO>FT-1</DOCNO>\n<HEADLINE>head words</HEADLINE>\n\
+                   <Text>alpha beta</Text>\n<text>gamma\n\ndelta</text>\n</DOC>\n";
+        assert_eq!(
+            trec_text_body(doc).as_deref(),
+            Some("alpha beta\n\ngamma\n\ndelta"),
+            "sections keep source order and never include the docno or headline"
+        );
+    }
+
+    #[test]
+    fn trec_body_has_a_safe_value_for_missing_empty_and_unclosed_tags() {
+        assert_eq!(trec_text_body("<DOC>\n<DOCNO>X</DOCNO>\n</DOC>\n"), None);
+        assert_eq!(trec_text_body("<DOC>\n<TEXT>\n \n</TEXT>\n</DOC>"), None);
+        assert_eq!(trec_text_body("<DOC>\n<TEXT>\nunclosed body\n"), None);
+        assert_eq!(
+            trec_text_body("<TEXT>first</TEXT>\n<TEXT>second").as_deref(),
+            Some("first"),
+            "a closed section is kept; the unclosed tail is not guessed"
+        );
+        assert_eq!(trec_text_body("plain text without tags"), None);
+    }
+
+    /// Issue #40: the guarantee is "outside a closed `<TEXT>` is never
+    /// returned", not "no markup is returned". These two shapes pin what
+    /// actually happens so a future edit cannot widen the comment again.
+    #[test]
+    fn trec_body_keeps_inner_markup_and_a_nested_text_stops_at_the_inner_close() {
+        assert_eq!(
+            trec_text_body("<DOC>\n<DOCNO>FT911-1</DOCNO>\n<HEADLINE>a son</HEADLINE>\n<TEXT>body</TEXT>\n</DOC>")
+                .as_deref(),
+            Some("body"),
+            "the headline sits beside <TEXT>, so it stays out"
+        );
+        assert_eq!(
+            trec_text_body(
+                "<DOC>\n<TEXT>\n<HEADLINE>a son</HEADLINE>\n<P>body</P>\n</TEXT>\n</DOC>"
+            )
+            .as_deref(),
+            Some("<HEADLINE>a son</HEADLINE>\n<P>body</P>"),
+            "inner markup is returned as written"
+        );
+        assert_eq!(
+            trec_text_body("<TEXT>outer<TEXT>inner</TEXT>tail</TEXT>").as_deref(),
+            Some("outer<TEXT>inner"),
+            "a nested <TEXT> is not tracked: the outer section ends at the inner close"
+        );
+        assert_eq!(
+            trec_text_body("<TEXT>outer<TEXT>inner</TEXT>tail</TEXT>\n<TEXT>second</TEXT>")
+                .as_deref(),
+            Some("outer<TEXT>inner\n\nsecond"),
+            "the dropped outer tail is not sent, and the next section is kept"
+        );
+    }
+
+    #[test]
+    fn corpus_document_body_replaces_invalid_utf8_bytes() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-lossy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lossy.txt");
+        std::fs::write(&path, b"<DOC>\n<TEXT>alpha \xFF beta</TEXT>\n</DOC>\n").unwrap();
+        assert_eq!(
+            corpus_document_body(&path).unwrap().as_deref(),
+            Some("alpha \u{fffd} beta"),
+            "invalid UTF-8 becomes U+FFFD, never a lost body"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corpus_document_body_reads_the_file_and_reports_absence() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_body = dir.join("with.txt");
+        std::fs::write(&with_body, "<DOC>\n<TEXT>alpha body</TEXT>\n</DOC>\n").unwrap();
+        assert_eq!(
+            corpus_document_body(&with_body).unwrap().as_deref(),
+            Some("alpha body")
+        );
+        let without = dir.join("without.txt");
+        std::fs::write(&without, "<DOC>\n<DOCNO>X</DOCNO>\n</DOC>\n").unwrap();
+        assert_eq!(corpus_document_body(&without).unwrap(), None);
+        assert!(corpus_document_body(&dir.join("missing.txt")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn bm25_indexes_and_prefers_the_body_overlap() {
         let dir = std::env::temp_dir().join(format!("kaseifu-bench-bm25-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -533,10 +1444,273 @@ mod tests {
         let prediction = index.predict("DOC-002", &corpus);
         assert_eq!(prediction.doc_id.as_deref(), Some("DOC-001"));
         assert!(prediction.candidate_count >= 1);
+        assert_eq!(prediction.doc_id, prediction.candidates.first().cloned());
+        let limited = index.predict_with_limit("DOC-002", &corpus, 1);
+        assert_eq!(limited.candidate_count, prediction.candidate_count);
+        assert_eq!(limited.candidates.len(), 1);
+        assert_eq!(limited.doc_id, limited.candidates.first().cloned());
         // Deterministic: same index, same corpus, same answer.
         assert_eq!(prediction, index.predict("DOC-002", &corpus));
         // An unknown source yields nothing rather than a fabricated answer.
         assert_eq!(index.predict("DOC-999", &corpus), Prediction::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bm25_candidates_are_truncated_and_tied_by_id() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-bm25k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "alpha\n").unwrap();
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+        let index = Bm25Index::build(&corpus, 0, Bm25Params::default()).unwrap();
+        let prediction = index.predict_with_limit("DOC-002", &corpus, 1);
+        assert_eq!(prediction.candidate_count, 2);
+        assert_eq!(prediction.candidates, vec!["DOC-001"]);
+        assert_eq!(prediction.doc_id.as_deref(), Some("DOC-001"));
+        let full = index.predict_with_limit("DOC-002", &corpus, 10);
+        assert_eq!(full.candidates, vec!["DOC-001", "DOC-003"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tfidf_ranks_by_body_overlap_and_truncates() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-tfidf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "alpha shared\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "alpha shared\n").unwrap();
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+        let index = TfIdfIndex::build(&corpus, 0).unwrap();
+        assert_eq!(index.indexed_docs(), 3);
+        assert!(index.terms() > 0);
+        let prediction = index.predict_with_limit("DOC-002", &corpus, 10);
+        assert_eq!(prediction.candidate_count, 2);
+        assert_eq!(prediction.candidates, vec!["DOC-001", "DOC-003"]);
+        assert_eq!(prediction.doc_id.as_deref(), Some("DOC-001"));
+        let limited = index.predict_with_limit("DOC-002", &corpus, 1);
+        assert_eq!(limited.candidate_count, 2);
+        assert_eq!(limited.candidates, vec!["DOC-001"]);
+        std::fs::write(dir.join("f2.txt"), "\n").unwrap();
+        assert_eq!(index.predict("DOC-002", &corpus), Prediction::default());
+        assert_eq!(index.predict("DOC-999", &corpus), Prediction::default());
+        let empty = TfIdfIndex::build(&corpus, 1).unwrap();
+        assert_eq!(empty.indexed_docs(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_corpus_documents_are_read_lossily() {
+        // A different directory name from `corpus_document_body_replaces_invalid_utf8_bytes`:
+        // both used `kaseifu-bench-lossy-<pid>`, so whichever test ran second
+        // deleted the other's fixture and the suite failed intermittently
+        // (found while verifying #36/#38/#40).
+        let dir =
+            std::env::temp_dir().join(format!("kaseifu-bench-lossy-corpus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), b"alpha beta\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), b"alpha \xff beta\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), b"zulu\n").unwrap();
+        assert_eq!(
+            read_corpus_text(&dir.join("f2.txt")).unwrap(),
+            "alpha \u{fffd} beta\n"
+        );
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+
+        let bm25 = Bm25Index::build(&corpus, 0, Bm25Params::default()).expect("BM25 build");
+        let bm25_prediction = bm25.predict_with_limit("DOC-001", &corpus, 10);
+        assert_eq!(bm25_prediction.doc_id.as_deref(), Some("DOC-002"));
+        assert!(bm25_prediction.candidates.contains(&"DOC-002".to_string()));
+
+        let tfidf = TfIdfIndex::build(&corpus, 0).expect("TF-IDF build");
+        let tfidf_prediction = tfidf.predict_with_limit("DOC-001", &corpus, 10);
+        assert_eq!(tfidf_prediction.doc_id.as_deref(), Some("DOC-002"));
+        assert!(tfidf_prediction.candidates.contains(&"DOC-002".to_string()));
+
+        let target = dir.join("f1.txt").to_string_lossy().to_string();
+        let observed = std::cell::RefCell::new(Vec::<(String, usize)>::new());
+        let spotlight = predict_spotlight(&corpus, "DOC-002", 10, |query, limit| {
+            observed.borrow_mut().push((query.to_string(), limit));
+            Ok(vec![target.clone()])
+        })
+        .expect("Spotlight prediction");
+        assert_eq!(spotlight.candidates, vec!["DOC-001"]);
+        let observed = observed.borrow();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].1, SPOTLIGHT_SEARCH_HITS);
+        assert!(observed[0].0.contains("alpha"));
+        assert!(observed[0].0.contains("beta"));
+
+        assert!(System::Bm25.information_source().contains(BODY_DECODING));
+        assert!(System::TfIdf.information_source().contains(BODY_DECODING));
+        assert!(
+            System::Spotlight
+                .information_source()
+                .contains(BODY_DECODING)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spotlight_query_and_order_are_deterministic() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-spot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "alpha alpha beta\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "delta\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "epsilon\n").unwrap();
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+        let f1 = dir.join("f1.txt").to_string_lossy().to_string();
+        let f2 = dir.join("f2.txt").to_string_lossy().to_string();
+        let f3 = dir.join("f3.txt").to_string_lossy().to_string();
+        let outside = "/tmp/not-the-corpus/hit.txt".to_string();
+        let observed = std::cell::RefCell::new(Vec::<(String, usize)>::new());
+        let prediction = predict_spotlight(&corpus, "DOC-001", 5, |query, limit| {
+            observed.borrow_mut().push((query.to_string(), limit));
+            Ok(vec![
+                f3.clone(),
+                f1.clone(),
+                outside.clone(),
+                f3.clone(),
+                f2.clone(),
+            ])
+        })
+        .unwrap();
+        assert_eq!(prediction.candidates, vec!["DOC-003", "DOC-002"]);
+        assert_eq!(prediction.candidate_count, 2);
+        assert_eq!(prediction.doc_id.as_deref(), Some("DOC-003"));
+        assert_eq!(prediction.terms, 2);
+        let observed = observed.borrow();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, "alpha beta");
+        assert_eq!(observed[0].1, SPOTLIGHT_SEARCH_HITS);
+        let limited = predict_spotlight(&corpus, "DOC-001", 1, |_query, _limit| {
+            Ok(vec![f3.clone(), f2.clone()])
+        })
+        .unwrap();
+        assert_eq!(limited.candidate_count, 2);
+        assert_eq!(limited.candidates, vec!["DOC-003"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spotlight_candidate_count_is_pre_truncation() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-spotk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = test_manifest(&dir.to_string_lossy());
+        for index in 4..=6 {
+            let relative_path = format!("f{index}.txt");
+            std::fs::write(dir.join(&relative_path), "alpha\n").unwrap();
+            manifest.files.push(super::super::scatter::ScatterFile {
+                doc_id: format!("DOC-{index:03}"),
+                relative_path,
+                sha256: "x".to_string(),
+                bytes: 1,
+                mtime_unix: 0,
+            });
+            manifest.total_bytes += 1;
+        }
+        std::fs::write(dir.join("f1.txt"), "alpha beta\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "alpha\n").unwrap();
+        let corpus = Corpus::from_manifest(&manifest);
+        let hits: Vec<String> = (2..=6)
+            .map(|index| {
+                dir.join(format!("f{index}.txt"))
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let prediction = predict_spotlight(&corpus, "DOC-001", 2, |_query, limit| {
+            assert_eq!(limit, SPOTLIGHT_SEARCH_HITS);
+            Ok(hits.clone())
+        })
+        .unwrap();
+        assert_eq!(prediction.candidate_count, 5);
+        assert_eq!(prediction.candidates, vec!["DOC-002", "DOC-003"]);
+        assert_eq!(prediction.doc_id, prediction.candidates.first().cloned());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spotlight_empty_body_and_no_hits_return_empty_candidates() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-spot0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "   \n").unwrap();
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+        let called = std::cell::Cell::new(0u32);
+        let prediction = predict_spotlight(&corpus, "DOC-001", 10, |_query, _limit| {
+            called.set(called.get() + 1);
+            Ok(vec![])
+        })
+        .unwrap();
+        assert_eq!(called.get(), 0);
+        assert_eq!(prediction, Prediction::default());
+        std::fs::write(dir.join("f1.txt"), "alpha\n").unwrap();
+        let prediction = predict_spotlight(&corpus, "DOC-001", 10, |_query, _limit| {
+            called.set(called.get() + 1);
+            Ok(vec![])
+        })
+        .unwrap();
+        assert_eq!(called.get(), 1);
+        assert_eq!(prediction.doc_id, None);
+        assert!(prediction.candidates.is_empty());
+        assert_eq!(prediction.candidate_count, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Issue #44: BM25 and TF-IDF can score the frozen shortlist, and the order
+    /// they return is their own full-ranking order restricted to that list.
+    #[test]
+    fn local_scorers_reorder_a_frozen_shortlist_without_bringing_their_own() {
+        let dir =
+            std::env::temp_dir().join(format!("kaseifu-bench-shortlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "alpha beta gamma\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "alpha alpha alpha\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "zulu\n").unwrap();
+        let corpus = Corpus::from_manifest(&test_manifest(&dir.to_string_lossy()));
+
+        let bm25 = Bm25Index::build(&corpus, 0, Bm25Params::default()).unwrap();
+        let tfidf = TfIdfIndex::build(&corpus, 0).unwrap();
+        // A shortlist in the *wrong* order, as a Spotlight list would arrive.
+        let shortlist = vec!["DOC-003".to_string(), "DOC-002".to_string()];
+
+        for ranked in [
+            bm25.rank_shortlist("DOC-001", &corpus, &shortlist),
+            tfidf.rank_shortlist("DOC-001", &corpus, &shortlist),
+        ] {
+            assert_eq!(
+                ranked,
+                vec!["DOC-002".to_string(), "DOC-003".to_string()],
+                "DOC-002 shares the query terms, so it comes first"
+            );
+            let mut sorted = ranked.clone();
+            sorted.sort();
+            let mut expected = shortlist.clone();
+            expected.sort();
+            assert_eq!(sorted, expected, "only the given documents are ranked");
+        }
+
+        // A shortlist the scorer cannot order keeps its own order.
+        let unrelated = vec!["DOC-003".to_string()];
+        assert_eq!(
+            bm25.rank_shortlist("DOC-001", &corpus, &unrelated),
+            unrelated
+        );
+        assert!(bm25.rank_shortlist("DOC-001", &corpus, &[]).is_empty());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

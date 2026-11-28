@@ -297,6 +297,7 @@ fn v090_hit_at_1_matches_the_worked_example() {
         seed: 42,
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
+        candidate_k: 100,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -473,6 +474,7 @@ fn v090_a_missing_result_is_a_miss_and_is_not_removed_from_the_denominator() {
         seed: 42,
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
+        candidate_k: 100,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -569,6 +571,7 @@ fn v090_an_evaluation_leaves_every_corpus_file_untouched() {
         seed: 42,
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
+        candidate_k: 100,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -692,6 +695,7 @@ fn v090_an_evaluation_never_starts_on_an_unready_index() {
         seed: 42,
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
+        candidate_k: 100,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -815,8 +819,8 @@ fn v090_the_baselines_are_deterministic_and_documented() {
     assert_eq!(first, second);
     assert_ne!(first.doc_id.as_deref(), Some("FBIS3-10082"));
     assert_eq!(
-        first.candidate_count, 3,
-        "the pool is the corpus minus the input"
+        first.candidate_count, 1,
+        "Random returns one positive candidate, not the whole pool"
     );
 
     // BM25 reads the bodies and prefers the document that shares more terms.
@@ -982,6 +986,7 @@ fn v090_the_report_records_metrics_reproducibility_and_constraints() {
         seed: 42,
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
+        candidate_k: 100,
         timeout_ms: 1000,
         timeout_counter: Some(&timeouts),
     };

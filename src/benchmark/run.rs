@@ -1,9 +1,10 @@
-//! Evaluation run: manifest + corpus -> predictions -> Hit@1 -> JSON/CSV.
+//! Evaluation run: manifest + corpus -> predictions -> Hit@1/recall@K -> JSON/CSV.
 //!
 //! Nothing here writes to the corpus. The only files this module creates are
 //! the run report and its per-input CSV, both under the workspace `runs/`
 //! directory.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -15,12 +16,15 @@ use super::gate::IndexReport;
 use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
-    Bm25Index, Bm25Params, Corpus, Prediction, System, predict_kaseifu, predict_random,
+    Bm25Index, Bm25Params, Corpus, JevRerank, Prediction, System, TfIdfIndex, predict_jev_rerank,
+    predict_kaseifu_with_limit, predict_random, predict_spotlight,
 };
 use super::{
-    BENCHMARK_ID, CONSTRAINTS, MacOsVersion, Toolchain, Workspace, ensure_inside, macos_version,
-    now_rfc3339, timestamp_tag, toolchain,
+    BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
+    ensure_inside, macos_version, now_rfc3339, timestamp_tag, toolchain,
 };
+use crate::classifier::jev::{FileChoiceAnswer, JevError};
+use crate::models::decision::DecisionContext;
 
 /// One evaluated input, in CSV column order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +35,10 @@ pub struct InputResult {
     pub hit: bool,
     pub latency_ms: u64,
     pub candidate_count: usize,
+    /// Ranked candidate ids after input exclusion and candidate-K truncation.
+    /// Not part of the five-column CSV.
+    #[serde(default)]
+    pub candidates: Vec<String>,
 }
 
 /// Summary statistics recorded for latency and candidate counts.
@@ -49,6 +57,10 @@ pub struct RunResults {
     pub hits: usize,
     pub hit_at_1: f64,
     pub coverage: f64,
+    /// Mean recall over evaluated inputs, keyed by threshold strings. Only
+    /// thresholds <= the requested candidate K are present.
+    #[serde(default)]
+    pub recall_at_k: BTreeMap<String, f64>,
 }
 
 /// The secondary metrics of the request.
@@ -76,6 +88,74 @@ pub struct Diagnostics {
     pub inputs_with_empty_terms: usize,
     pub inputs_with_zero_candidates: usize,
     pub skipped_missing_input: usize,
+    /// Aggregate Jev live-call telemetry (`None` for every other system).
+    /// Old reports without this field still parse.
+    #[serde(default)]
+    pub jev_live: Option<JevLiveStats>,
+}
+
+/// Aggregate Jev live-call telemetry: counts and reported usage only, never
+/// document bodies, prompts, or credentials. The pilot policy is one HTTP
+/// attempt per input with no retries, so attempts always equal requests.
+/// Nothing here is capped: request counts, payload bytes and reported tokens
+/// are recorded so the projected and actual cost stay visible.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JevLiveStats {
+    pub requests: usize,
+    pub failed: usize,
+    pub none_count: usize,
+    /// Eligible inputs whose `<TEXT>` body could not be extracted and were
+    /// sent metadata-only. Zero when body inclusion is off.
+    #[serde(default)]
+    pub inputs_without_body: usize,
+    pub input_tokens_reported: u64,
+    /// Conservative token upper bound (one token per payload byte).
+    pub token_upper_bound: u64,
+    /// Projected spend for the byte upper bound at the approved price.
+    pub estimated_spend_usd: f64,
+    /// Spend implied by the tokens the API actually reported.
+    #[serde(default)]
+    pub reported_spend_usd: f64,
+}
+
+/// One prepared live input: manifest order, file-choice context, and the
+/// exact payload byte buffer the live call sends. The dry-run writes this
+/// same buffer to disk, so preflight hash/size describe the wire bytes.
+#[derive(Clone)]
+pub struct JevLiveInput {
+    pub source_doc_id: String,
+    pub context: DecisionContext,
+    pub payload: Vec<u8>,
+    pub payload_sha256: String,
+}
+
+impl std::fmt::Debug for JevLiveInput {
+    /// Redacted: this struct is the one place where a per-document id, the
+    /// candidate basenames and the request bytes (including the target body in
+    /// body mode) meet. Debug output can reach logs, panic messages and test
+    /// failures, and TREC-derived per-document information stays private, so
+    /// only aggregate facts are printed: the size and digest of the bytes, the
+    /// payload mode, and how many candidates were offered (issue #40).
+    ///
+    /// The digest is the same one the live call logs, so a line from a run can
+    /// still be matched to its Debug output without printing an id.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JevLiveInput")
+            .field("source_doc_id", &"<redacted>")
+            .field("payload_bytes", &self.payload.len())
+            .field("payload_sha256", &self.payload_sha256)
+            .field("body_included", &self.body_included())
+            .field("candidate_count", &self.context.candidates().len())
+            .finish()
+    }
+}
+
+impl JevLiveInput {
+    /// Whether this request carries the target document body.
+    pub fn body_included(&self) -> bool {
+        self.context.target_body().is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,6 +193,23 @@ pub struct Bm25Settings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TfIdfSettings {
+    pub indexed_docs: usize,
+    pub max_docs: usize,
+    pub tokenizer: String,
+}
+
+impl Default for TfIdfSettings {
+    fn default() -> Self {
+        Self {
+            indexed_docs: 0,
+            max_docs: 0,
+            tokenizer: "ascii-alphanumeric-lowercase".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub seed: u64,
     pub timeout_ms: u64,
@@ -120,7 +217,19 @@ pub struct Settings {
     pub search_scope: String,
     pub image_metadata_spotlight: bool,
     pub image_metadata_exif_fallback: bool,
+    #[serde(default = "default_candidate_k")]
+    pub candidate_k: usize,
+    #[serde(default)]
+    pub gate_required: bool,
+    #[serde(default)]
+    pub index_name: String,
     pub bm25: Bm25Settings,
+    #[serde(default)]
+    pub tfidf: TfIdfSettings,
+}
+
+fn default_candidate_k() -> usize {
+    DEFAULT_CANDIDATE_K
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +276,7 @@ pub struct RunRequest<'a> {
     pub seed: u64,
     pub bm25: Bm25Params,
     pub bm25_max_docs: usize,
+    pub candidate_k: usize,
     pub timeout_ms: u64,
     /// Timeouts counted by the caller's search, read when the report is built.
     /// `None` when the search does not count them (injected test searches).
@@ -180,6 +290,16 @@ pub struct RunOutcome {
     pub rows: Vec<InputResult>,
 }
 
+/// Jev rerank inputs for one evaluation: the fixed Spotlight candidate set
+/// per source document plus the rerank closure. `None` means no Jev path;
+/// `System::Jev` with `None` is refused rather than silently degraded.
+pub struct JevHooks<'a> {
+    /// Source doc id -> Spotlight-ordered candidate doc ids (top-20 window).
+    pub candidates: &'a BTreeMap<String, Vec<String>>,
+    /// Maps a file-choice context to a choice plus probabilities.
+    pub rerank: &'a dyn Fn(&DecisionContext) -> Result<JevRerank>,
+}
+
 /// Run one system over the frozen manifest.
 ///
 /// The gate is checked here as well as by the caller: a run against an
@@ -188,7 +308,23 @@ pub fn evaluate<F>(request: &RunRequest<'_>, search: F) -> Result<RunOutcome>
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
 {
-    if !request.gate.ready {
+    evaluate_with_jev_hooks(request, search, None)
+}
+
+/// Evaluation with an optional Jev rerank path. `System::Jev` requires
+/// `Some(hooks)`; every other system ignores the hooks.
+pub fn evaluate_with_jev_hooks<F>(
+    request: &RunRequest<'_>,
+    search: F,
+    jev: Option<&JevHooks<'_>>,
+) -> Result<RunOutcome>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    if request.candidate_k == 0 {
+        anyhow::bail!("candidate-k must be at least 1");
+    }
+    if request.system.requires_spotlight_gate() && !request.gate.ready {
         anyhow::bail!(
             "refusing to evaluate: the Spotlight index is not ready ({} reason(s)); run check-index first",
             request.gate.reasons.len()
@@ -196,9 +332,10 @@ where
     }
     let started_at = now_rfc3339();
     let corpus = Corpus::from_manifest(request.scatter);
-    let bm25_index = build_bm25_if_needed(request, &corpus)?;
+    let body_index = build_body_index_if_needed(request, &corpus)?;
 
     let mut rows: Vec<InputResult> = Vec::new();
+    let mut truths: Vec<BTreeSet<String>> = Vec::new();
     let mut skipped_missing_input = 0usize;
     let mut inputs_with_empty_terms = 0usize;
     for entry in &request.manifest.entries {
@@ -210,20 +347,23 @@ where
             continue;
         };
         ensure_inside(corpus.root(), &path)?;
-        let (prediction, latency_ms) = predict_one(request, &corpus, &bm25_index, &path, &search)?;
+        let (prediction, latency_ms) =
+            predict_one(request, &corpus, &body_index, &path, &search, jev)?;
         if request.system == System::Kaseifu && prediction.terms == 0 {
             inputs_with_empty_terms += 1;
         }
-        let truth_contains = ground_truth_contains(request.qrels, entry, &prediction)?;
+        let truth = ground_truth_set(request.qrels, entry)?;
         let predicted_doc_id = prediction.doc_id.clone().unwrap_or_default();
-        let hit = !predicted_doc_id.is_empty() && truth_contains;
+        let hit = prediction_is_hit(&prediction, &truth);
         rows.push(InputResult {
             source_doc_id: entry.source_doc_id.clone(),
             predicted_doc_id,
             hit,
             latency_ms,
             candidate_count: prediction.candidate_count,
+            candidates: prediction.candidates,
         });
+        truths.push(truth);
     }
 
     if rows.is_empty() {
@@ -233,11 +373,13 @@ where
         );
     }
 
+    let recall = recall_at_k(&rows, &truths, request.candidate_k);
     let report = build_report(
         request,
         &corpus,
-        &bm25_index,
+        &body_index,
         rows.clone(),
+        recall,
         RunCounts {
             skipped_missing_input,
             inputs_with_empty_terms,
@@ -250,15 +392,28 @@ where
     Ok(RunOutcome { report, rows })
 }
 
-fn build_bm25_if_needed(request: &RunRequest<'_>, corpus: &Corpus) -> Result<Option<Bm25Index>> {
-    if request.system != System::Bm25 {
-        return Ok(None);
+/// The body index used by the non-Spotlight retrieval systems.
+enum BodyIndex {
+    Bm25(Bm25Index),
+    TfIdf(TfIdfIndex),
+}
+
+fn build_body_index_if_needed(
+    request: &RunRequest<'_>,
+    corpus: &Corpus,
+) -> Result<Option<BodyIndex>> {
+    match request.system {
+        System::Bm25 => Ok(Some(BodyIndex::Bm25(Bm25Index::build(
+            corpus,
+            request.bm25_max_docs,
+            request.bm25,
+        )?))),
+        System::TfIdf => Ok(Some(BodyIndex::TfIdf(TfIdfIndex::build(
+            corpus,
+            request.bm25_max_docs,
+        )?))),
+        _ => Ok(None),
     }
-    Ok(Some(Bm25Index::build(
-        corpus,
-        request.bm25_max_docs,
-        request.bm25,
-    )?))
 }
 
 /// One prediction, timed. The timer covers the real work of the system for
@@ -266,16 +421,17 @@ fn build_bm25_if_needed(request: &RunRequest<'_>, corpus: &Corpus) -> Result<Opt
 fn predict_one<F>(
     request: &RunRequest<'_>,
     corpus: &Corpus,
-    bm25: &Option<Bm25Index>,
+    body_index: &Option<BodyIndex>,
     path: &Path,
     search: &F,
+    jev: Option<&JevHooks<'_>>,
 ) -> Result<(Prediction, u64)>
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
 {
     if request.system == System::Kaseifu {
         let started = Instant::now();
-        let prediction = predict_kaseifu(path, corpus, search)?;
+        let prediction = predict_kaseifu_with_limit(path, corpus, search, request.candidate_k)?;
         return Ok((prediction, started.elapsed().as_millis() as u64));
     }
     let source_doc_id = corpus
@@ -283,32 +439,105 @@ where
         .context("input document is not part of the corpus")?
         .to_string();
     let started = Instant::now();
-    let prediction = match request.system {
-        System::Bm25 => match bm25 {
-            Some(index) => index.predict(&source_doc_id, corpus),
-            None => Prediction::default(),
-        },
-        _ => predict_random(corpus, &source_doc_id, request.seed),
-    };
+    let prediction = predict_ranked(request, corpus, body_index, &source_doc_id, search, jev)?;
     Ok((prediction, started.elapsed().as_millis() as u64))
 }
 
-/// Ground-truth membership for the prediction.
-///
-/// When the manifest embedded the ids, they are the authority; otherwise the
-/// set is recomputed from the qrels the manifest names. Either way the size
-/// recorded in the manifest must match, so a manifest cannot silently drift
-/// away from the qrels it claims to come from.
-pub fn ground_truth_contains(
+/// Dispatch for the ranked (non-kaseifu) systems. kaseifu is resolved by the
+/// caller; its arm below is dead by construction and kept explicit so a
+/// future refactor cannot silently route it elsewhere.
+fn predict_ranked<F>(
+    request: &RunRequest<'_>,
+    corpus: &Corpus,
+    body_index: &Option<BodyIndex>,
+    source_doc_id: &str,
+    search: &F,
+    jev: Option<&JevHooks<'_>>,
+) -> Result<Prediction>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    match request.system {
+        System::Bm25 => Ok(predict_body_index(
+            body_index,
+            true,
+            corpus,
+            source_doc_id,
+            request.candidate_k,
+        )),
+        System::TfIdf => Ok(predict_body_index(
+            body_index,
+            false,
+            corpus,
+            source_doc_id,
+            request.candidate_k,
+        )),
+        System::Spotlight => predict_spotlight(corpus, source_doc_id, request.candidate_k, search),
+        System::Random => Ok(predict_random(corpus, source_doc_id, request.seed)),
+        System::Jev => predict_jev(request, corpus, source_doc_id, jev),
+        System::Kaseifu => Ok(Prediction::default()),
+    }
+}
+
+/// BM25/TF-IDF prediction from a prebuilt body index; empty when the index
+/// for the requested system was not built.
+fn predict_body_index(
+    body_index: &Option<BodyIndex>,
+    want_bm25: bool,
+    corpus: &Corpus,
+    source_doc_id: &str,
+    candidate_k: usize,
+) -> Prediction {
+    match (want_bm25, body_index) {
+        (true, Some(BodyIndex::Bm25(index))) => {
+            index.predict_with_limit(source_doc_id, corpus, candidate_k)
+        }
+        (false, Some(BodyIndex::TfIdf(index))) => {
+            index.predict_with_limit(source_doc_id, corpus, candidate_k)
+        }
+        _ => Prediction::default(),
+    }
+}
+
+/// Jev file-choice rerank for one input. `None` hooks are refused rather
+/// than silently degraded to another system.
+fn predict_jev(
+    request: &RunRequest<'_>,
+    corpus: &Corpus,
+    source_doc_id: &str,
+    jev: Option<&JevHooks<'_>>,
+) -> Result<Prediction> {
+    let Some(hooks) = jev else {
+        anyhow::bail!(
+            "system jev needs a Spotlight candidate set and a rerank closure (use evaluate_with_jev_hooks or the payload dry-run)"
+        );
+    };
+    let empty: Vec<String> = Vec::new();
+    let offered = hooks.candidates.get(source_doc_id).unwrap_or(&empty);
+    predict_jev_rerank(
+        corpus,
+        source_doc_id,
+        request.candidate_k,
+        offered,
+        hooks.rerank,
+    )
+}
+
+/// The complete ground-truth set for one input, with the manifest size check.
+pub fn ground_truth_set(
     qrels: &Qrels,
     entry: &super::qrels::ManifestEntry,
-    prediction: &Prediction,
-) -> Result<bool> {
-    let Some(predicted) = prediction.doc_id.as_deref() else {
-        return Ok(false);
-    };
+) -> Result<BTreeSet<String>> {
     if let Some(ids) = &entry.ground_truth_doc_ids {
-        return Ok(ids.iter().any(|doc_id| doc_id == predicted));
+        if ids.len() != entry.ground_truth_size {
+            anyhow::bail!(
+                "ground truth size mismatch for {}: manifest {} vs embedded {}",
+                entry.source_doc_id,
+                entry.ground_truth_size,
+                ids.len()
+            );
+        }
+        return Ok(ids.iter().cloned().collect());
     }
     let truth = qrels.ground_truth(&entry.source_doc_id);
     if truth.len() != entry.ground_truth_size {
@@ -319,6 +548,28 @@ pub fn ground_truth_contains(
             truth.len()
         );
     }
+    Ok(truth.into_iter().map(str::to_string).collect())
+}
+
+/// Whether the top prediction is ground truth, independent of candidate
+/// truncation.
+fn prediction_is_hit(prediction: &Prediction, truth: &BTreeSet<String>) -> bool {
+    prediction
+        .doc_id
+        .as_deref()
+        .is_some_and(|doc_id| !doc_id.is_empty() && truth.contains(doc_id))
+}
+
+/// Ground-truth membership for the top prediction.
+pub fn ground_truth_contains(
+    qrels: &Qrels,
+    entry: &super::qrels::ManifestEntry,
+    prediction: &Prediction,
+) -> Result<bool> {
+    let Some(predicted) = prediction.doc_id.as_deref() else {
+        return Ok(false);
+    };
+    let truth = ground_truth_set(qrels, entry)?;
     Ok(truth.contains(predicted))
 }
 
@@ -338,8 +589,9 @@ struct Timestamps {
 fn build_report(
     request: &RunRequest<'_>,
     corpus: &Corpus,
-    bm25: &Option<Bm25Index>,
+    body_index: &Option<BodyIndex>,
     rows: Vec<InputResult>,
+    recall: BTreeMap<String, f64>,
     counts: RunCounts,
     stamps: Timestamps,
 ) -> RunReport {
@@ -350,7 +602,7 @@ fn build_report(
         benchmark: BENCHMARK_ID.to_string(),
         metric: "hit@1".to_string(),
         system: request.system.as_str().to_string(),
-        results: run_results(&rows),
+        results: run_results_with_recall(&rows, recall),
         auxiliary: auxiliary_of(&rows),
         scattering: scattering_of(request.scatter),
         diagnostics: Diagnostics {
@@ -358,10 +610,11 @@ fn build_report(
             inputs_with_empty_terms: counts.inputs_with_empty_terms,
             inputs_with_zero_candidates: rows.iter().filter(|row| row.candidate_count == 0).count(),
             skipped_missing_input: counts.skipped_missing_input,
+            jev_live: None,
         },
         reproducibility: reproduce(
             request,
-            bm25,
+            body_index,
             &chain,
             search_scope,
             stamps.started_at,
@@ -377,7 +630,17 @@ fn build_report(
 /// Constraint texts, owned once so JSON, `compare` and tests agree.
 pub const CONSTRAINT_LINES: [&str; 5] = CONSTRAINTS;
 
+/// Recall thresholds reported by every run.
+pub const RECALL_THRESHOLDS: [usize; 6] = [1, 5, 10, 20, 50, 100];
+
 pub fn run_results(rows: &[InputResult]) -> RunResults {
+    run_results_with_recall(rows, BTreeMap::new())
+}
+
+pub fn run_results_with_recall(
+    rows: &[InputResult],
+    recall_at_k: BTreeMap<String, f64>,
+) -> RunResults {
     let evaluated = rows.len();
     let hits = rows.iter().filter(|row| row.hit).count();
     let with_result = rows
@@ -389,7 +652,38 @@ pub fn run_results(rows: &[InputResult]) -> RunResults {
         hits,
         hit_at_1: ratio(hits, evaluated),
         coverage: ratio(with_result, evaluated),
+        recall_at_k,
     }
+}
+
+/// Mean recall for each threshold <= `candidate_k`. An input is recalled at K
+/// when its ground-truth set intersects the first K candidate ids.
+pub fn recall_at_k(
+    rows: &[InputResult],
+    truths: &[BTreeSet<String>],
+    candidate_k: usize,
+) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if rows.is_empty() || rows.len() != truths.len() {
+        return out;
+    }
+    for threshold in RECALL_THRESHOLDS {
+        if threshold > candidate_k {
+            continue;
+        }
+        let recalled = rows
+            .iter()
+            .zip(truths)
+            .filter(|(row, truth)| {
+                row.candidates
+                    .iter()
+                    .take(threshold)
+                    .any(|doc_id| truth.contains(doc_id))
+            })
+            .count();
+        out.insert(threshold.to_string(), ratio(recalled, rows.len()));
+    }
+    out
 }
 
 pub fn auxiliary_of(rows: &[InputResult]) -> Auxiliary {
@@ -445,7 +739,7 @@ fn scattering_of(scatter: &ScatterManifest) -> ScatteringInfo {
 
 fn reproduce(
     request: &RunRequest<'_>,
-    bm25: &Option<Bm25Index>,
+    body_index: &Option<BodyIndex>,
     chain: &Toolchain,
     search_scope: String,
     started_at: String,
@@ -455,6 +749,14 @@ fn reproduce(
         .timeout_counter
         .map(|counter| counter.load(Ordering::Relaxed))
         .unwrap_or(0);
+    let bm25_indexed = match body_index {
+        Some(BodyIndex::Bm25(index)) => index.indexed_docs(),
+        _ => 0,
+    };
+    let tfidf_indexed = match body_index {
+        Some(BodyIndex::TfIdf(index)) => index.indexed_docs(),
+        _ => 0,
+    };
     Reproducibility {
         kaseifu_commit: chain.kaseifu_commit.clone(),
         kaseifu_commit_dirty: chain.kaseifu_commit_dirty,
@@ -474,10 +776,18 @@ fn reproduce(
             search_scope,
             image_metadata_spotlight: true,
             image_metadata_exif_fallback: true,
+            candidate_k: request.candidate_k,
+            gate_required: request.system.requires_spotlight_gate(),
+            index_name: request.system.index_name().to_string(),
             bm25: Bm25Settings {
                 k1: request.bm25.k1,
                 b: request.bm25.b,
-                indexed_docs: bm25.as_ref().map(Bm25Index::indexed_docs).unwrap_or(0),
+                indexed_docs: bm25_indexed,
+            },
+            tfidf: TfIdfSettings {
+                indexed_docs: tfidf_indexed,
+                max_docs: request.bm25_max_docs,
+                tokenizer: "ascii-alphanumeric-lowercase".to_string(),
             },
         },
         information_source: request.system.information_source().to_string(),
@@ -534,6 +844,745 @@ pub fn unique_output_path(dir: &Path, system: &str, tag: &str, extension: &str) 
     candidate
 }
 
+/// One input's candidate ids in the sidecar file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateInput {
+    pub source_doc_id: String,
+    pub candidates: Vec<String>,
+}
+
+/// The per-input candidate sidecar payload (aggregates stay in the run JSON).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidatePayload {
+    pub system: String,
+    pub candidate_k: usize,
+    pub inputs: Vec<CandidateInput>,
+}
+
+pub fn candidate_payload(report: &RunReport, rows: &[InputResult]) -> CandidatePayload {
+    CandidatePayload {
+        system: report.system.clone(),
+        candidate_k: report.reproducibility.settings.candidate_k,
+        inputs: rows
+            .iter()
+            .map(|row| CandidateInput {
+                source_doc_id: row.source_doc_id.clone(),
+                candidates: row.candidates.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Write the per-input candidate sidecar under `runs/`.
+pub fn write_candidates(
+    workspace: &Workspace,
+    report: &RunReport,
+    rows: &[InputResult],
+) -> Result<PathBuf> {
+    let tag = timestamp_tag();
+    let path = unique_output_path(
+        &workspace.runs_dir(),
+        &format!("candidates-{}", report.system),
+        &tag,
+        "json",
+    );
+    super::write_json(&path, &candidate_payload(report, rows))?;
+    Ok(path)
+}
+
+/// Approved Jev pilot price (TypeSafe `$0.042 per 1M input tokens`, output
+/// tokens free). Nothing is capped to it: the projected byte upper bound and
+/// the tokens the API reports are both turned into a cost for the report.
+pub const JEV_PRICE_PER_MTOK_USD: f64 = 0.042;
+
+/// File name of the private preflight manifest inside the payload directory.
+pub const JEV_PAYLOAD_MANIFEST_FILE: &str = "payloads-manifest.json";
+
+/// One offline file-choice payload, with its size accounting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JevPayloadRecord {
+    pub source_doc_id: String,
+    /// Private file holding these exact bytes. Derived from a hash of the doc
+    /// id, never from the id itself, so an id containing `/` or `:` cannot
+    /// escape the payload directory.
+    #[serde(default)]
+    pub payload_file: String,
+    pub candidate_count: usize,
+    /// Whether this payload carries the target document body.
+    #[serde(default)]
+    pub body_included: bool,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+/// The private preflight manifest: the reviewed request bytes for one plan.
+///
+/// It is the only input the live run accepts (`--jev-preflight`), and it
+/// records everything needed to prove the live bytes are the reviewed bytes:
+/// the model alias, the payload mode, the D2D manifest hash, the candidate
+/// sidecar hash, and one size/sha256 record per payload file. It stays in the
+/// `0700` payload directory as a `0600` file because it names source doc ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JevDryRunManifest {
+    pub system: String,
+    /// Model alias the payloads were serialized with.
+    #[serde(default)]
+    pub model: String,
+    /// Whether the payloads carry the target document body (`--jev-include-body`).
+    #[serde(default)]
+    pub include_body: bool,
+    /// sha256 of the D2D manifest the payloads were built from.
+    #[serde(default)]
+    pub d2d_manifest_sha256: String,
+    /// sha256 of the Spotlight candidate sidecar file.
+    #[serde(default)]
+    pub candidates_sha256: String,
+    pub requests: usize,
+    pub total_bytes: usize,
+    /// Conservative token upper bound (one token per byte).
+    pub token_upper_bound: u64,
+    pub estimated_spend_usd: f64,
+    pub payloads: Vec<JevPayloadRecord>,
+}
+
+/// Aggregate view of a preflight, safe to print (`--format json`): no source
+/// doc ids, no paths, no payload text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JevPreflightSummary {
+    pub system: String,
+    pub model: String,
+    pub include_body: bool,
+    pub requests: usize,
+    pub total_bytes: usize,
+    pub token_upper_bound: u64,
+    pub estimated_spend_usd: f64,
+    pub d2d_manifest_sha256: String,
+    pub candidates_sha256: String,
+    /// Requests that carried no `<TEXT>` body. Meaningful only in body mode;
+    /// zero in metadata-only mode, where every request is body-less by design.
+    pub bodies_missing: usize,
+}
+
+impl JevDryRunManifest {
+    /// The aggregate, path-free projection printed to stdout.
+    pub fn summary(&self) -> JevPreflightSummary {
+        JevPreflightSummary {
+            system: self.system.clone(),
+            model: self.model.clone(),
+            include_body: self.include_body,
+            requests: self.requests,
+            total_bytes: self.total_bytes,
+            token_upper_bound: self.token_upper_bound,
+            estimated_spend_usd: self.estimated_spend_usd,
+            d2d_manifest_sha256: self.d2d_manifest_sha256.clone(),
+            candidates_sha256: self.candidates_sha256.clone(),
+            bodies_missing: if self.include_body {
+                self.payloads
+                    .iter()
+                    .filter(|record| !record.body_included)
+                    .count()
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Private payload file name for one source doc id (truncated sha256 hex).
+fn payload_file_name(source_doc_id: &str) -> String {
+    let digest = super::sha256_bytes(source_doc_id.as_bytes());
+    format!("payload-{}.json", &digest[..32])
+}
+
+/// Build ordered live inputs in manifest order: every manifest input present
+/// in the corpus with a non-empty candidate set. Every attempt counts: the
+/// pilot policy makes exactly one HTTP attempt per input with no retries, so
+/// attempts always equal inputs. Nothing is capped or dropped: the returned
+/// list is exactly the eligible manifest set. A repeated source doc id is a
+/// manifest defect and refuses the plan.
+///
+/// `candidates` maps source doc ids to Spotlight-ordered candidate doc ids;
+/// inputs without a set get no input, mirroring the live zero-candidate rule.
+/// `model` is the alias the live call will send; the payload bytes are the
+/// shared wire serialization built with it. With `include_body`, the target
+/// document's `<TEXT>` body is attached to its context; a document without one
+/// stays metadata-only rather than failing the run.
+pub fn jev_live_inputs(
+    scatter: &ScatterManifest,
+    manifest: &D2dManifest,
+    candidates: &BTreeMap<String, Vec<String>>,
+    include_body: bool,
+    model: &str,
+) -> Result<Vec<JevLiveInput>> {
+    use super::systems::{JEV_FILE_TYPE, corpus_document_body};
+    use crate::classifier::jev::{FILE_CHOICE_MAX_CANDIDATES, file_choice_request_bytes};
+
+    let corpus = Corpus::from_manifest(scatter);
+    let mut inputs: Vec<JevLiveInput> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for entry in &manifest.entries {
+        // A repeated id describes the same document twice: that is a manifest
+        // defect, not a second input, so the plan is refused rather than
+        // silently deduplicated or duplicated.
+        if !seen.insert(entry.source_doc_id.as_str()) {
+            anyhow::bail!(
+                "the D2D manifest repeats a source doc id; refusing to build Jev payloads"
+            );
+        }
+        let Some(offered) = candidates.get(&entry.source_doc_id) else {
+            continue;
+        };
+        let Some(source) = corpus.doc_id_of(&entry.source_doc_id) else {
+            continue;
+        };
+        let target_name = source
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| source.doc_id.clone());
+        let extension = source
+            .path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_string());
+        // The one canonical candidate list (issues #32, #44): manifest order,
+        // source excluded, unknown ids dropped, duplicates removed, capped. The
+        // rerank uses the same function, so `C01..` means the same document on
+        // both sides.
+        let offered_ids = super::systems::canonical_candidates(
+            &corpus,
+            &entry.source_doc_id,
+            offered,
+            FILE_CHOICE_MAX_CANDIDATES,
+        );
+        if offered_ids.is_empty() {
+            continue;
+        }
+        let basenames = super::systems::canonical_basenames(&corpus, &offered_ids);
+        let body = if include_body {
+            corpus_document_body(&source.path)?
+        } else {
+            None
+        };
+        let context = DecisionContext::from_file_choice(
+            target_name,
+            extension,
+            Some(JEV_FILE_TYPE.to_string()),
+            &basenames,
+        )
+        .with_target_body(body);
+        let bytes = file_choice_request_bytes(&context, model);
+        inputs.push(JevLiveInput {
+            source_doc_id: entry.source_doc_id.clone(),
+            context,
+            payload_sha256: super::sha256_bytes(&bytes),
+            payload: bytes,
+        });
+    }
+    Ok(inputs)
+}
+
+/// Build the offline file-choice payloads for every manifest input that has
+/// a candidate set, into a fresh private directory. No network call is made.
+///
+/// Each file receives the exact shared preflight byte buffer the live call
+/// would send, built with the same model alias and payload mode, so the
+/// manifest hash/size describe the wire bytes. The directory is created
+/// exclusively (`0700`) with a unique name and every file is created
+/// exclusively as `0600`: with `include_body` they contain corpus text, and a
+/// same-second rerun must never truncate a reviewed payload.
+///
+/// The manifest records the model alias, the payload mode, the D2D manifest
+/// hash and the candidate-sidecar hash, so `load_jev_preflight` can refuse a
+/// live run that does not match what was reviewed. Returns the payload dir and
+/// the manifest it wrote.
+pub fn jev_dry_run_payloads(
+    workspace: &Workspace,
+    scatter: &ScatterManifest,
+    manifest: &D2dManifest,
+    candidates: &BTreeMap<String, Vec<String>>,
+    candidates_sha256: &str,
+    include_body: bool,
+    model: &str,
+) -> Result<(PathBuf, JevDryRunManifest)> {
+    let inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
+    let dir = create_unique_private_dir(
+        &workspace.runs_dir(),
+        &format!("jev-payloads-{}", timestamp_tag()),
+    )?;
+    let mut records: Vec<JevPayloadRecord> = Vec::new();
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut total_bytes: usize = 0;
+    for input in &inputs {
+        let file = payload_file_name(&input.source_doc_id);
+        if !files.insert(file.clone()) {
+            anyhow::bail!(
+                "two Jev payloads map to the same private file name; refusing to overwrite"
+            );
+        }
+        // `create_private_file` refuses to truncate an existing payload, and the
+        // mode is set after creation so a permissive umask cannot widen it.
+        super::create_private_file(&dir.join(&file), &input.payload)?;
+        total_bytes += input.payload.len();
+        records.push(JevPayloadRecord {
+            source_doc_id: input.source_doc_id.clone(),
+            payload_file: file,
+            candidate_count: input.context.candidates().len(),
+            body_included: input.body_included(),
+            bytes: input.payload.len(),
+            sha256: input.payload_sha256.clone(),
+        });
+    }
+    records.sort_by(|a, b| a.source_doc_id.cmp(&b.source_doc_id));
+    let token_upper_bound = total_bytes as u64;
+    let manifest_value = JevDryRunManifest {
+        system: System::Jev.as_str().to_string(),
+        model: model.to_string(),
+        include_body,
+        d2d_manifest_sha256: super::sha256_json(manifest)?,
+        candidates_sha256: candidates_sha256.to_string(),
+        requests: records.len(),
+        total_bytes,
+        token_upper_bound,
+        estimated_spend_usd: token_upper_bound as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0,
+        payloads: records,
+    };
+    let text = serde_json::to_string_pretty(&manifest_value)
+        .context("cannot serialize the Jev dry-run manifest")?;
+    super::create_private_file(&dir.join(JEV_PAYLOAD_MANIFEST_FILE), text.as_bytes())?;
+    Ok((dir, manifest_value))
+}
+
+/// Load and verify the private preflight for a live run.
+///
+/// Every check must pass before any request is made: the preflight must have
+/// been built with the same model alias and payload mode, from the same D2D
+/// manifest and the same candidate sidecar; every payload file must exist with
+/// its recorded size and sha256 and must equal what the current serializer
+/// builds for that input. The returned inputs carry the reviewed bytes, and the
+/// live runner sends exactly those bytes, so nothing is silently rebuilt.
+pub fn load_jev_preflight(
+    preflight_path: &Path,
+    scatter: &ScatterManifest,
+    manifest: &D2dManifest,
+    candidates: &BTreeMap<String, Vec<String>>,
+    candidates_sha256: &str,
+    include_body: bool,
+    model: &str,
+) -> Result<Vec<JevLiveInput>> {
+    let preflight: JevDryRunManifest = super::read_json(preflight_path).with_context(|| {
+        format!(
+            "cannot read the Jev preflight manifest {}",
+            preflight_path.display()
+        )
+    })?;
+    if preflight.system != System::Jev.as_str() {
+        anyhow::bail!(
+            "refusing live jev: the preflight was built for system '{}', not jev",
+            preflight.system
+        );
+    }
+    if preflight.model != model {
+        anyhow::bail!(
+            "refusing live jev: model mismatch (preflight '{}' vs resolved '{model}'); rerun --jev-dry-run",
+            preflight.model
+        );
+    }
+    if preflight.include_body != include_body {
+        anyhow::bail!(
+            "refusing live jev: payload mode mismatch (preflight include_body={}, run include_body={include_body}); rerun --jev-dry-run with the same flag",
+            preflight.include_body
+        );
+    }
+    let manifest_sha256 = super::sha256_json(manifest)?;
+    if preflight.d2d_manifest_sha256 != manifest_sha256 {
+        anyhow::bail!(
+            "refusing live jev: the D2D manifest changed since the preflight (preflight {}, current {manifest_sha256}); rerun --jev-dry-run",
+            preflight.d2d_manifest_sha256
+        );
+    }
+    if preflight.candidates_sha256 != candidates_sha256 {
+        anyhow::bail!(
+            "refusing live jev: the candidate sidecar changed since the preflight (preflight {}, current {candidates_sha256}); rerun --jev-dry-run",
+            preflight.candidates_sha256
+        );
+    }
+
+    let mut inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
+    let recorded_bytes: usize = preflight.payloads.iter().map(|record| record.bytes).sum();
+    if preflight.total_bytes != recorded_bytes {
+        anyhow::bail!(
+            "refusing live jev: the preflight byte total does not match its payload records; rerun --jev-dry-run"
+        );
+    }
+    if preflight.requests != inputs.len() || preflight.payloads.len() != inputs.len() {
+        anyhow::bail!(
+            "refusing live jev: the preflight covers {} request(s) but the current plan has {}; rerun --jev-dry-run",
+            preflight.payloads.len(),
+            inputs.len()
+        );
+    }
+    let mut by_id: BTreeMap<&str, &JevPayloadRecord> = BTreeMap::new();
+    for record in &preflight.payloads {
+        if by_id
+            .insert(record.source_doc_id.as_str(), record)
+            .is_some()
+        {
+            anyhow::bail!("refusing live jev: the preflight repeats a source doc id");
+        }
+    }
+    let dir = preflight_path.parent().unwrap_or_else(|| Path::new("."));
+    for input in &mut inputs {
+        let Some(record) = by_id.get(input.source_doc_id.as_str()) else {
+            anyhow::bail!(
+                "refusing live jev: the preflight does not cover every eligible input; rerun --jev-dry-run"
+            );
+        };
+        if record.payload_file != payload_file_name(&record.source_doc_id) {
+            anyhow::bail!(
+                "refusing live jev: a preflight payload does not use its private file name; rerun --jev-dry-run"
+            );
+        }
+        let path = dir.join(&record.payload_file);
+        let bytes = std::fs::read(&path).with_context(|| {
+            format!("cannot read the preflight payload {}", record.payload_file)
+        })?;
+        let sha256 = super::sha256_bytes(&bytes);
+        if bytes.len() != record.bytes || sha256 != record.sha256 {
+            anyhow::bail!(
+                "refusing live jev: preflight payload {} does not match its recorded size/sha256; rerun --jev-dry-run",
+                record.payload_file
+            );
+        }
+        if bytes != input.payload {
+            anyhow::bail!(
+                "refusing live jev: preflight payload {} differs from the current request serialization; rerun --jev-dry-run",
+                record.payload_file
+            );
+        }
+        input.payload = bytes;
+        input.payload_sha256 = sha256;
+    }
+    Ok(inputs)
+}
+
+/// Create a fresh private directory named `<base>` or `<base>-2`, `-3`, ...
+///
+/// An existing path is never reused (a same-second rerun must not truncate a
+/// reviewed payload), and an existing payload directory is tightened to `0700`
+/// on the way past so an earlier loose directory cannot stay readable.
+fn create_unique_private_dir(root: &Path, base: &str) -> Result<PathBuf> {
+    // `ensure_private_dir` (not `create_dir_all`): the dry run reaches here
+    // before any report is written, so this is the only place that can make the
+    // run root owner-only on that path (issue #36).
+    super::ensure_private_dir(root)?;
+    for sequence in 1..=1000 {
+        let name = if sequence == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{sequence}")
+        };
+        let path = root.join(name);
+        match create_exclusive_private_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Never reuse it; if it is a directory from an earlier or
+                // racing run, at least make sure it is owner-only.
+                if path.is_dir() {
+                    tighten_private_dir(&path);
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot create {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "cannot create a unique Jev payload directory under {}",
+        root.display()
+    )
+}
+
+/// Create one directory exclusively (fails when it already exists).
+#[cfg(unix)]
+fn create_exclusive_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_exclusive_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Best-effort `0700` on an existing payload directory.
+#[cfg(unix)]
+fn tighten_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn tighten_private_dir(_path: &Path) {}
+
+/// Validate one file-choice answer against the offered positional ids before
+/// ranking. An unoffered choice or probability key is an error, never a
+/// silent remap.
+fn validate_file_choice_answer(positional_count: usize, answer: &FileChoiceAnswer) -> Result<()> {
+    let positional: Vec<String> = (1..=positional_count)
+        .map(|index| format!("C{index:02}"))
+        .collect();
+    if let Some(choice) = answer.choice.as_deref()
+        && choice != "NONE"
+        && !positional.contains(&choice.to_string())
+    {
+        anyhow::bail!("jev returned an unoffered choice: {choice}");
+    }
+    for key in answer.probabilities.keys() {
+        if key != "NONE" && !positional.contains(key) {
+            anyhow::bail!("jev returned probabilities for an unoffered choice: {key}");
+        }
+    }
+    Ok(())
+}
+
+/// Rank one live answer: validate the choice and probability keys, then
+/// rank the fixed offered set by probability. Returns the prediction and
+/// whether the model chose NONE (a decision, not a failure). Invalid
+/// answers degrade to an empty prediction with the full offered count.
+fn rank_live_answer(
+    corpus: &Corpus,
+    source_doc_id: &str,
+    candidate_k: usize,
+    offered: &[String],
+    candidate_count: usize,
+    answer: &FileChoiceAnswer,
+) -> (Prediction, bool) {
+    let degraded = || Prediction {
+        doc_id: None,
+        candidates: Vec::new(),
+        candidate_count,
+        terms: candidate_count,
+    };
+    let none = answer
+        .choice
+        .as_deref()
+        .is_none_or(|choice| choice == "NONE");
+    if validate_file_choice_answer(candidate_count, answer).is_err() {
+        return (degraded(), false);
+    }
+    let rerank = JevRerank {
+        choice: answer.choice.clone(),
+        probabilities: answer.probabilities.clone(),
+        input_tokens: answer.input_tokens,
+    };
+    match predict_jev_rerank(corpus, source_doc_id, candidate_k, offered, &|_| {
+        Ok(rerank.clone())
+    }) {
+        Ok(prediction) => (prediction, none),
+        Err(_) => (degraded(), false),
+    }
+}
+
+fn fatal_jev_error_message(error: &JevError) -> Option<String> {
+    let kind = match error {
+        JevError::TransportError(_) => return None,
+        JevError::Authentication(_) => "authentication error",
+        JevError::ApiError(_) => "API request error",
+        JevError::ServerError(_) => "server error",
+        JevError::InvalidResponse(_) => "invalid-response error",
+        JevError::Configuration(_) => "configuration error",
+    };
+    Some(format!(
+        "stopping live jev after fatal {kind} (one attempt made)"
+    ))
+}
+
+fn rank_live_jev_answer(
+    answer: FileChoiceAnswer,
+    corpus: &Corpus,
+    request: &RunRequest<'_>,
+    input: &JevLiveInput,
+    offered: &[String],
+) -> (Prediction, bool, bool) {
+    let candidate_count = input.context.candidates().len();
+    let (prediction, model_none) = rank_live_answer(
+        corpus,
+        &input.source_doc_id,
+        request.candidate_k,
+        offered,
+        candidate_count,
+        &answer,
+    );
+    let failed = prediction.doc_id.is_none() && !model_none;
+    (prediction, failed, model_none)
+}
+
+/// Evaluate `System::Jev` over the frozen manifest with a live rerank
+/// closure: exactly one HTTP attempt per eligible input (no retries),
+/// serially, in manifest order. Authentication, API, server, configuration,
+/// and invalid-response errors stop the run immediately; transport failures
+/// are recorded as no-result rows, with three consecutive transport failures
+/// stopping the run. Request count, payload bytes, reported tokens and the
+/// projected/actual cost are recorded, and nothing is capped.
+///
+/// `include_body` records the payload mode in the report's information
+/// source; the bytes themselves are `inputs`.
+///
+/// `inputs` must be the inputs returned by [`load_jev_preflight`]: they carry
+/// the reviewed preflight bytes, so the live call sends exactly what was
+/// dry-run and reviewed. `decide` receives that input and performs the blocking
+/// HTTP call; it is invoked exactly once per eligible input. No request is made
+/// for inputs without a candidate set.
+pub fn evaluate_jev_live(
+    request: &RunRequest<'_>,
+    candidates: &BTreeMap<String, Vec<String>>,
+    inputs: &[JevLiveInput],
+    include_body: bool,
+    decide: &dyn Fn(&JevLiveInput) -> Result<FileChoiceAnswer, JevError>,
+) -> Result<RunOutcome> {
+    if request.system != System::Jev {
+        anyhow::bail!("evaluate_jev_live needs System::Jev");
+    }
+    if !request.gate.ready {
+        anyhow::bail!(
+            "refusing live jev: the Spotlight index is not ready ({} reason(s)); run check-index first",
+            request.gate.reasons.len()
+        );
+    }
+    let by_source: BTreeMap<&str, &JevLiveInput> = inputs
+        .iter()
+        .map(|input| (input.source_doc_id.as_str(), input))
+        .collect();
+    let started_at = now_rfc3339();
+    let corpus = Corpus::from_manifest(request.scatter);
+    let mut stats = JevLiveStats {
+        inputs_without_body: if include_body {
+            inputs.iter().filter(|input| !input.body_included()).count()
+        } else {
+            0
+        },
+        token_upper_bound: inputs.iter().map(|input| input.payload.len() as u64).sum(),
+        ..JevLiveStats::default()
+    };
+    stats.estimated_spend_usd =
+        stats.token_upper_bound as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0;
+
+    let mut rows: Vec<InputResult> = Vec::new();
+    let mut truths: Vec<BTreeSet<String>> = Vec::new();
+    let mut skipped_missing_input = 0usize;
+    let mut consecutive_failures = 0usize;
+    for entry in &request.manifest.entries {
+        let Some(path) = corpus
+            .doc_id_of(&entry.source_doc_id)
+            .map(|doc| doc.path.clone())
+        else {
+            skipped_missing_input += 1;
+            continue;
+        };
+        ensure_inside(corpus.root(), &path)?;
+        let truth = ground_truth_set(request.qrels, entry)?;
+        let Some(input) = by_source.get(entry.source_doc_id.as_str()) else {
+            rows.push(InputResult {
+                source_doc_id: entry.source_doc_id.clone(),
+                predicted_doc_id: String::new(),
+                hit: false,
+                latency_ms: 0,
+                candidate_count: 0,
+                candidates: Vec::new(),
+            });
+            truths.push(truth);
+            consecutive_failures = 0;
+            continue;
+        };
+        let started = Instant::now();
+        let offered = candidates
+            .get(&entry.source_doc_id)
+            .cloned()
+            .unwrap_or_default();
+        let candidate_count = input.context.candidates().len();
+        // `failed` counts degraded transport outcomes or invalid answers; a
+        // valid model NONE is a decision. A valid non-NONE answer always
+        // ranks (the offered set is non-empty), so an empty prediction without
+        // model NONE is degraded.
+        let answer = decide(input);
+        stats.requests += 1;
+        let (prediction, failed, model_none) = match answer {
+            Ok(answer) => {
+                stats.input_tokens_reported += answer.input_tokens.unwrap_or(0);
+                rank_live_jev_answer(answer, &corpus, request, input, &offered)
+            }
+            Err(error) => {
+                if let Some(message) = fatal_jev_error_message(&error) {
+                    anyhow::bail!("{message}");
+                }
+                (
+                    Prediction {
+                        doc_id: None,
+                        candidates: Vec::new(),
+                        candidate_count,
+                        terms: candidate_count,
+                    },
+                    true,
+                    false,
+                )
+            }
+        };
+        if failed {
+            consecutive_failures += 1;
+            stats.failed += 1;
+        } else {
+            consecutive_failures = 0;
+        }
+        if model_none {
+            stats.none_count += 1;
+        }
+        if consecutive_failures >= 3 {
+            anyhow::bail!("stopping live jev after 3 consecutive transport failures");
+        }
+        let hit = prediction_is_hit(&prediction, &truth);
+        rows.push(InputResult {
+            source_doc_id: entry.source_doc_id.clone(),
+            predicted_doc_id: prediction.doc_id.clone().unwrap_or_default(),
+            hit,
+            latency_ms: started.elapsed().as_millis() as u64,
+            candidate_count: prediction.candidate_count,
+            candidates: prediction.candidates,
+        });
+        truths.push(truth);
+    }
+
+    if rows.is_empty() {
+        anyhow::bail!(
+            "nothing to evaluate: no manifest input has a file in the corpus ({skipped_missing_input} skipped). Scatter the corpus first."
+        );
+    }
+    let recall = recall_at_k(&rows, &truths, request.candidate_k);
+    stats.reported_spend_usd =
+        stats.input_tokens_reported as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0;
+    let mut report = build_report(
+        request,
+        &corpus,
+        &None,
+        rows.clone(),
+        recall,
+        RunCounts {
+            skipped_missing_input,
+            inputs_with_empty_terms: 0,
+        },
+        Timestamps {
+            started_at,
+            finished_at: now_rfc3339(),
+        },
+    );
+    // The recorded information source must match what actually travelled.
+    report.reproducibility.information_source =
+        super::systems::jev_information_source(include_body).to_string();
+    report.diagnostics.jev_live = Some(stats);
+    Ok(RunOutcome { report, rows })
+}
+
 /// Write the run JSON and the per-input CSV. Returns both paths.
 pub fn write_outputs(
     workspace: &Workspace,
@@ -544,9 +1593,7 @@ pub fn write_outputs(
     let json_path = unique_output_path(&workspace.runs_dir(), &report.system, &tag, "json");
     let csv_path = unique_output_path(&workspace.runs_dir(), &report.system, &tag, "csv");
     super::write_json(&json_path, report)?;
-    std::fs::create_dir_all(workspace.runs_dir())?;
-    std::fs::write(&csv_path, csv_text(rows))
-        .with_context(|| format!("cannot write {}", csv_path.display()))?;
+    super::write_private_file(&csv_path, csv_text(rows).as_bytes())?;
     Ok((json_path, csv_path))
 }
 
@@ -598,12 +1645,12 @@ pub fn collect_runs(dir: &Path) -> Result<Vec<RunReport>> {
 /// ASCII comparison table (no colour, no box drawing beyond `+--` and `|`).
 pub fn comparison_table(runs: &[RunReport]) -> String {
     let mut out = String::new();
-    out.push_str("+----------+--------+----------+----------------+---------+------------+\n");
-    out.push_str("| system   |  hit@1 | coverage | no result rate | mean ms | candidates |\n");
-    out.push_str("+----------+--------+----------+----------------+---------+------------+\n");
+    out.push_str("+-----------+--------+----------+----------------+---------+------------+\n");
+    out.push_str("| system    |  hit@1 | coverage | no result rate | mean ms | candidates |\n");
+    out.push_str("+-----------+--------+----------+----------------+---------+------------+\n");
     for report in runs {
         out.push_str(&format!(
-            "| {:<8} | {:>6.3} | {:>8.3} | {:>14.3} | {:>7.1} | {:>10.1} |\n",
+            "| {:<9} | {:>6.3} | {:>8.3} | {:>14.3} | {:>7.1} | {:>10.1} |\n",
             report.system,
             report.results.hit_at_1,
             report.results.coverage,
@@ -612,13 +1659,49 @@ pub fn comparison_table(runs: &[RunReport]) -> String {
             report.auxiliary.candidate_count.mean
         ));
     }
-    out.push_str("+----------+--------+----------+----------------+---------+------------+\n");
+    out.push_str("+-----------+--------+----------+----------------+---------+------------+\n");
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #40: a `JevLiveInput` must not print the per-document id, a
+    /// candidate basename or the body, even though it holds all three.
+    #[test]
+    fn a_live_input_debug_carries_no_document_identity_or_body() {
+        let context = DecisionContext::from_file_choice(
+            "FT911-1234.txt".to_string(),
+            Some("txt".to_string()),
+            Some("document".to_string()),
+            &["FT911-9999.txt".to_string(), "FT911-8888.txt".to_string()],
+        )
+        .with_target_body(Some("the body text that must never be printed".to_string()));
+        let input = JevLiveInput {
+            source_doc_id: "FT911-1234".to_string(),
+            context,
+            // A distinctive marker: a leaked payload would otherwise be
+            // invisible (`{}` looks like any struct braces).
+            payload: b"PAYLOAD-MARKER-MUST-NOT-PRINT".to_vec(),
+            payload_sha256: "abc123".to_string(),
+        };
+
+        let shown = format!("{input:?}");
+        for leaked in [
+            "FT911-1234",
+            "FT911-9999",
+            "FT911-8888",
+            "the body text that must never be printed",
+            "PAYLOAD-MARKER-MUST-NOT-PRINT",
+        ] {
+            assert!(!shown.contains(leaked), "{leaked:?} leaked: {shown}");
+        }
+        assert!(shown.contains("payload_bytes"), "{shown}");
+        assert!(shown.contains("body_included"), "{shown}");
+        assert!(shown.contains("candidate_count"), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+    }
 
     fn row(id: &str, predicted: &str, hit: bool, latency: u64, candidates: usize) -> InputResult {
         InputResult {
@@ -627,6 +1710,7 @@ mod tests {
             hit,
             latency_ms: latency,
             candidate_count: candidates,
+            candidates: Vec::new(),
         }
     }
 
@@ -669,6 +1753,95 @@ mod tests {
     }
 
     #[test]
+    fn hit_at_1_does_not_depend_on_candidate_truncation() {
+        let truth = BTreeSet::from(["T".to_string()]);
+        let prediction = Prediction {
+            doc_id: Some("T".to_string()),
+            candidates: Vec::new(),
+            candidate_count: 10,
+            terms: 1,
+        };
+        assert!(prediction_is_hit(&prediction, &truth));
+        assert!(!prediction_is_hit(&Prediction::default(), &truth));
+    }
+
+    #[test]
+    fn recall_at_k_uses_the_first_ranked_candidates() {
+        let rows = vec![
+            candidate_row("A", &["X", "Y", "TRUTH"], true, 3),
+            candidate_row("B", &["NOPE", "ALSO-NOPE"], false, 2),
+        ];
+        let truths = vec![
+            std::collections::BTreeSet::from(["TRUTH".to_string()]),
+            std::collections::BTreeSet::from(["OTHER".to_string()]),
+        ];
+        let recall = recall_at_k(&rows, &truths, 10);
+        assert_eq!(recall.get("1"), Some(&0.0));
+        assert_eq!(recall.get("5"), Some(&0.5));
+        assert_eq!(recall.get("10"), Some(&0.5));
+        assert!(!recall.contains_key("20"));
+        let results = run_results_with_recall(&rows, recall.clone());
+        assert_eq!(results.recall_at_k, recall);
+        assert_eq!(results.hits, 1);
+        assert_eq!(results.hit_at_1, 0.5);
+    }
+
+    #[test]
+    fn recall_at_one_equals_hit_at_one_for_single_candidate_rows() {
+        let rows = vec![
+            candidate_row("A", &["TRUTH"], true, 1),
+            candidate_row("B", &["NOPE"], false, 1),
+            candidate_row("C", &[], false, 0),
+        ];
+        let truths = vec![
+            std::collections::BTreeSet::from(["TRUTH".to_string()]),
+            std::collections::BTreeSet::from(["TRUTH".to_string()]),
+            std::collections::BTreeSet::from(["TRUTH".to_string()]),
+        ];
+        let recall = recall_at_k(&rows, &truths, 1);
+        let results = run_results_with_recall(&rows, recall.clone());
+        assert_eq!(recall.len(), 1);
+        assert_eq!(results.hit_at_1, recall["1"]);
+        assert_eq!(results.recall_at_k["1"], 1.0 / 3.0);
+    }
+
+    #[test]
+    fn candidate_payload_is_deterministic_and_contains_no_aggregates() {
+        let report = sample_report("tfidf", 0.5);
+        let rows = vec![
+            candidate_row("A", &["B", "C"], true, 2),
+            candidate_row("B", &[], false, 0),
+        ];
+        let first = candidate_payload(&report, &rows);
+        let second = candidate_payload(&report, &rows);
+        assert_eq!(first, second);
+        assert_eq!(first.system, "tfidf");
+        assert_eq!(first.candidate_k, 100);
+        assert_eq!(first.inputs[0].candidates, vec!["B", "C"]);
+        let json_a = serde_json::to_string(&first).unwrap();
+        let json_b = serde_json::to_string(&second).unwrap();
+        assert_eq!(json_a, json_b);
+        assert!(!json_a.contains("hit_at_1"));
+        assert!(!json_a.contains("ground_truth"));
+    }
+
+    fn candidate_row(
+        id: &str,
+        candidates: &[&str],
+        hit: bool,
+        candidate_count: usize,
+    ) -> InputResult {
+        InputResult {
+            source_doc_id: id.to_string(),
+            predicted_doc_id: candidates.first().copied().unwrap_or_default().to_string(),
+            hit,
+            latency_ms: 1,
+            candidate_count,
+            candidates: candidates.iter().map(|id| (*id).to_string()).collect(),
+        }
+    }
+
+    #[test]
     fn distribution_reports_mean_median_p95_and_max() {
         let values: Vec<f64> = (1..=100).map(|value| value as f64).collect();
         let stats = distribution(&values);
@@ -695,15 +1868,20 @@ mod tests {
 
     #[test]
     fn comparison_table_is_ascii_and_lists_every_system() {
-        let runs = vec![sample_report("kaseifu", 0.5), sample_report("bm25", 0.25)];
+        let runs = vec![
+            sample_report("kaseifu", 0.5),
+            sample_report("bm25", 0.25),
+            sample_report("spotlight", 0.1),
+        ];
         let table = comparison_table(&runs);
         assert!(table.is_ascii());
         assert!(table.contains("kaseifu"));
         assert!(table.contains("bm25"));
+        assert!(table.contains("spotlight"));
         assert_eq!(
             table.lines().count(),
-            6,
-            "three borders, a header and two rows"
+            7,
+            "three borders, a header and three rows"
         );
         let widths: Vec<usize> = table.lines().map(|line| line.chars().count()).collect();
         assert!(
@@ -737,6 +1915,7 @@ mod tests {
                 hits: 2,
                 hit_at_1,
                 coverage: 0.75,
+                recall_at_k: BTreeMap::new(),
             },
             auxiliary: Auxiliary {
                 no_result_rate: 0.25,
@@ -755,6 +1934,7 @@ mod tests {
                 inputs_with_empty_terms: 0,
                 inputs_with_zero_candidates: 1,
                 skipped_missing_input: 0,
+                jev_live: None,
             },
             reproducibility: Reproducibility {
                 kaseifu_commit: "test".to_string(),
@@ -807,11 +1987,15 @@ mod tests {
                     search_scope: "/tmp/scope".to_string(),
                     image_metadata_spotlight: true,
                     image_metadata_exif_fallback: true,
+                    candidate_k: 100,
+                    gate_required: false,
+                    index_name: "test".to_string(),
                     bm25: Bm25Settings {
                         k1: 1.2,
                         b: 0.75,
                         indexed_docs: 0,
                     },
+                    tfidf: TfIdfSettings::default(),
                 },
                 information_source: "test".to_string(),
                 started_at: "test".to_string(),
@@ -823,6 +2007,25 @@ mod tests {
                 .map(|line| (*line).to_string())
                 .collect(),
         }
+    }
+
+    /// Issue #34: the document `print_run` writes to stdout in JSON mode is one
+    /// parseable JSON document. The Jev-live and body-only paths both render
+    /// through this function, so one parse covers both.
+    #[test]
+    fn the_json_run_report_is_one_parseable_document() {
+        let report = sample_report("spotlight", 0.5);
+        let document = super::super::cli::run_report_json(&report).expect("the report serializes");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&document).expect("stdout is one json document");
+        assert_eq!(parsed["system"], "spotlight");
+        assert_eq!(parsed["results"]["evaluated"], 4);
+        assert_eq!(parsed["results"]["hit_at_1"], 0.5);
+        assert_eq!(
+            document.trim_end().lines().last(),
+            Some("}"),
+            "no diagnostic line is appended to the document"
+        );
     }
 
     #[test]
@@ -902,10 +2105,11 @@ mod tests {
             scatter: &scatter,
             qrels: &qrels,
             gate: &gate,
-            system: System::Random,
+            system: System::Kaseifu,
             seed: 42,
             bm25: Bm25Params::default(),
             bm25_max_docs: 0,
+            candidate_k: 100,
             timeout_ms: 10,
             timeout_counter: None,
         };

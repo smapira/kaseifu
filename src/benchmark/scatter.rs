@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{BENCHMARK_ID, FIXED_MTIME_UNIX, SplitMix64, Workspace, fnv1a64, sha256_bytes};
 
-/// File name strategy id written into reports.
+/// File name strategy id written into reports for opaque names.
 pub const FILENAME_STRATEGY: &str = "deterministic-opaque";
+/// File name strategy id written into reports for original document ids.
+pub const FILENAME_STRATEGY_DOCNO: &str = "docno";
+/// File name strategy id accepted from the CLI for opaque names.
+pub const FILENAME_OPAQUE: &str = "opaque";
+/// File name strategy id accepted from the CLI for original document ids.
+pub const FILENAME_DOCNO: &str = "docno";
 /// Timestamp strategy id written into reports.
 pub const TIMESTAMP_STRATEGY: &str = "fixed";
 /// Directory layout patterns (request section 15.5).
@@ -203,6 +209,97 @@ fn hex_name(seed: u64, doc_id: &str, width: usize) -> String {
     format!("{:016x}", value)[..width].to_string()
 }
 
+/// Manifest id of a CLI filename strategy.
+fn scatter_filename_strategy(filename: &str) -> Result<&'static str> {
+    match filename {
+        FILENAME_OPAQUE => Ok(FILENAME_STRATEGY),
+        FILENAME_DOCNO => Ok(FILENAME_STRATEGY_DOCNO),
+        other => anyhow::bail!(
+            "unknown filename strategy: {other} (expected {FILENAME_DOCNO} or {FILENAME_OPAQUE})"
+        ),
+    }
+}
+
+/// Validate the layout strategy before the scattered root exists.
+fn validate_scatter_strategy(strategy: &str, directory_count: usize) -> Result<()> {
+    match strategy {
+        STRATEGY_FLAT => Ok(()),
+        STRATEGY_UNIFORM if directory_count > 0 => Ok(()),
+        STRATEGY_UNIFORM => anyhow::bail!("uniform scattering needs at least one directory"),
+        other => anyhow::bail!("unknown scatter strategy: {other}"),
+    }
+}
+
+/// Output file name of every discovered document for the chosen strategy.
+///
+/// The extension is fixed to `.txt` for both strategies, so changing the name
+/// strategy never changes the extension signal. Names are computed before the
+/// scattered root is created, so an invalid document id leaves nothing behind.
+pub fn document_names(docs: &[DiscoveredDoc], filename: &str, seed: u64) -> Result<Vec<String>> {
+    if scatter_filename_strategy(filename)? == FILENAME_STRATEGY {
+        Ok(opaque_names(docs, seed))
+    } else {
+        docno_names(docs)
+    }
+}
+
+/// `<doc_id>.txt` for every document, refusing ids that cannot be a safe,
+/// ASCII, case-insensitively unique file name on APFS.
+///
+/// The rejected set is the one the Spotlight probe has to survive: a name that
+/// reaches a `mdfind` query literal (the gate's name and content probes) must
+/// not carry a `"` or a `\`, and a name used as a path must not carry a
+/// separator, a colon or a control character (issue #38). The gate escapes its
+/// query literals too, so the two sides cannot drift apart again.
+fn docno_names(docs: &[DiscoveredDoc]) -> Result<Vec<String>> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    let mut names = Vec::with_capacity(docs.len());
+    for doc in docs {
+        validate_docno(&doc.doc_id)?;
+        let folded = doc.doc_id.to_lowercase();
+        if let Some(previous) = seen.get(&folded) {
+            anyhow::bail!(
+                "case-insensitive docno collision: {previous} and {} (APFS is case-insensitive)",
+                doc.doc_id
+            );
+        }
+        seen.insert(folded, &doc.doc_id);
+        let id = doc.doc_id.as_str();
+        names.push(format!("{id}.txt"));
+    }
+    Ok(names)
+}
+
+fn validate_docno(doc_id: &str) -> Result<()> {
+    if doc_id.is_empty() {
+        anyhow::bail!("unsafe docno: empty id");
+    }
+    if !doc_id.is_ascii() {
+        anyhow::bail!("unsafe docno {doc_id:?}: non-ASCII");
+    }
+    if doc_id.starts_with('.') {
+        anyhow::bail!("unsafe docno {doc_id:?}: a name must not start with a dot");
+    }
+    if doc_id.trim() != doc_id {
+        anyhow::bail!("unsafe docno {doc_id:?}: leading or trailing whitespace");
+    }
+    if doc_id
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c == ':' || c == '"' || c.is_control())
+    {
+        anyhow::bail!(
+            "unsafe docno {doc_id:?}: path separator, colon, double quote or control character"
+        );
+    }
+    if doc_id.len() > 251 {
+        anyhow::bail!(
+            "unsafe docno {doc_id:?}: {} bytes; at most 251 fit in <docno>.txt",
+            doc_id.len()
+        );
+    }
+    Ok(())
+}
+
 /// Directory of one document for the chosen strategy.
 pub fn scatter_directory(
     strategy: &str,
@@ -225,7 +322,10 @@ pub fn scatter_directory(
 }
 
 /// Copy the corpus into the workspace as scattered, renamed, timestamp-pinned
-/// documents, and write the mapping manifest.
+/// documents using the original opaque names, and write the mapping manifest.
+///
+/// This is the six-argument entry point the earlier callers use; it keeps the
+/// opaque behaviour and the `deterministic-opaque` report id.
 pub fn scatter(
     workspace: &Workspace,
     source: &Path,
@@ -234,21 +334,40 @@ pub fn scatter(
     directory_count: usize,
     known_doc_ids: &[String],
 ) -> Result<ScatterManifest> {
-    let docs = discover_documents(source)?;
-    if docs.is_empty() {
-        anyhow::bail!("no documents found under {}", source.display());
-    }
-    let root = workspace.scattered_dir();
-    std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
-    let names = opaque_names(&docs, seed);
+    scatter_with_filename(
+        workspace,
+        source,
+        strategy,
+        seed,
+        directory_count,
+        FILENAME_OPAQUE,
+        known_doc_ids,
+    )
+}
 
+/// One scatter pass: the written files and the totals the manifest records.
+struct ScatteredCopy {
+    files: Vec<ScatterFile>,
+    total_bytes: u64,
+    birthtime_observed_unix: Option<i64>,
+}
+
+/// Copy every document under the scattered root and collect its manifest row.
+fn copy_scattered_docs(
+    docs: &[DiscoveredDoc],
+    names: &[String],
+    root: &Path,
+    strategy: &str,
+    seed: u64,
+    directory_count: usize,
+) -> Result<ScatteredCopy> {
     let mut files: Vec<ScatterFile> = Vec::with_capacity(docs.len());
     let mut total_bytes: u64 = 0;
     let mut birthtime_observed = None;
     for (doc, name) in docs.iter().zip(names.iter()) {
         let directory = scatter_directory(strategy, seed, &doc.doc_id, directory_count)?;
         let target = root.join(&directory).join(name);
-        super::ensure_inside(&root, &target)?;
+        super::ensure_inside(root, &target)?;
         let bytes = std::fs::read(&doc.source)
             .with_context(|| format!("cannot read {}", doc.source.display()))?;
         let digest = sha256_bytes(&bytes);
@@ -271,31 +390,74 @@ pub fn scatter(
             mtime_unix: FIXED_MTIME_UNIX,
         });
     }
-    files.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    Ok(ScatteredCopy {
+        files,
+        total_bytes,
+        birthtime_observed_unix: birthtime_observed,
+    })
+}
 
-    let placed: BTreeSet<&String> = files.iter().map(|f| &f.doc_id).collect();
-    let missing_doc_ids: Vec<String> = known_doc_ids
+fn missing_known_doc_ids(files: &[ScatterFile], known_doc_ids: &[String]) -> Vec<String> {
+    let placed: BTreeSet<&str> = files.iter().map(|file| file.doc_id.as_str()).collect();
+    known_doc_ids
         .iter()
-        .filter(|doc_id| !placed.contains(doc_id))
+        .filter(|doc_id| !placed.contains(doc_id.as_str()))
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// Copy the corpus into the workspace as scattered, renamed, timestamp-pinned
+/// documents, and write the mapping manifest.
+///
+/// `filename` is the CLI id (`opaque` or `docno`). The manifest records the
+/// report id (`deterministic-opaque` or `docno`). Directory placement depends
+/// only on the strategy, seed and doc id, so it is identical across filename
+/// strategies for the same document set.
+pub fn scatter_with_filename(
+    workspace: &Workspace,
+    source: &Path,
+    strategy: &str,
+    seed: u64,
+    directory_count: usize,
+    filename: &str,
+    known_doc_ids: &[String],
+) -> Result<ScatterManifest> {
+    let docs = discover_documents(source)?;
+    if docs.is_empty() {
+        anyhow::bail!("no documents found under {}", source.display());
+    }
+    let names = document_names(&docs, filename, seed)?;
+    let filename_strategy = scatter_filename_strategy(filename)?;
+    validate_scatter_strategy(strategy, directory_count)?;
+    let root = workspace.scattered_dir();
+    std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
+
+    let ScatteredCopy {
+        files,
+        total_bytes,
+        birthtime_observed_unix,
+    } = copy_scattered_docs(&docs, &names, &root, strategy, seed, directory_count)?;
+    let mut files = files;
+    files.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    let missing_doc_ids = missing_known_doc_ids(&files, known_doc_ids);
+    let manifest_directory_count = if strategy == STRATEGY_FLAT {
+        1
+    } else {
+        directory_count
+    };
 
     let mut manifest = ScatterManifest {
         benchmark: BENCHMARK_ID.to_string(),
         algorithm: "seeded-uniform-random-distribution".to_string(),
         strategy: strategy.to_string(),
         seed,
-        directory_count: if strategy == STRATEGY_FLAT {
-            1
-        } else {
-            directory_count
-        },
-        filename_strategy: FILENAME_STRATEGY.to_string(),
+        directory_count: manifest_directory_count,
+        filename_strategy: filename_strategy.to_string(),
         timestamp_strategy: TIMESTAMP_STRATEGY.to_string(),
         fixed_mtime_unix: FIXED_MTIME_UNIX,
         birthtime_settable: false,
         birthtime_note: "creation time (birthtime) is assigned by the filesystem at copy time and cannot be pinned from user space; modification time is pinned".to_string(),
-        birthtime_observed_unix: birthtime_observed,
+        birthtime_observed_unix,
         root: root.to_string_lossy().to_string(),
         selector: "doc id from the document's <DOCNO> tag, else the file stem".to_string(),
         tree_sha256: tree_checksum(&files),
@@ -392,6 +554,8 @@ pub struct ScatterVerification {
     pub size_mismatch: Vec<String>,
     pub digest_mismatch: Vec<String>,
     pub mtime_mismatch: Vec<String>,
+    #[serde(default)]
+    pub filename_mismatch: Vec<String>,
     pub extra_files: Vec<String>,
 }
 
@@ -401,18 +565,45 @@ impl ScatterVerification {
             && self.size_mismatch.is_empty()
             && self.digest_mismatch.is_empty()
             && self.mtime_mismatch.is_empty()
+            && self.filename_mismatch.is_empty()
             && self.extra_files.is_empty()
     }
+}
+
+/// True when the manifest strategy requires a docno name:
+/// `deterministic-opaque` (and the `opaque` alias) do not.
+fn manifest_uses_docno(filename_strategy: &str) -> Result<bool> {
+    match filename_strategy {
+        FILENAME_STRATEGY | FILENAME_OPAQUE => Ok(false),
+        FILENAME_STRATEGY_DOCNO => Ok(true),
+        other => anyhow::bail!("unknown manifest filename strategy: {other}"),
+    }
+}
+
+/// True when a manifested path breaks the filename contract of its strategy.
+fn filename_mismatch(file: &ScatterFile, docno_manifest: bool) -> bool {
+    if !file.relative_path.ends_with(".txt") {
+        return true;
+    }
+    docno_manifest
+        && Path::new(&file.relative_path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            != Some(file.doc_id.as_str())
 }
 
 /// Re-check every scattered file against the manifest, and report files the
 /// manifest does not know (which the harness must never have created).
 pub fn verify_scatter(manifest: &ScatterManifest) -> Result<ScatterVerification> {
+    let docno_manifest = manifest_uses_docno(&manifest.filename_strategy)?;
     let root = Path::new(&manifest.root);
     let mut report = ScatterVerification::default();
     for file in &manifest.files {
         report.checked += 1;
         let path = root.join(&file.relative_path);
+        if filename_mismatch(file, docno_manifest) {
+            report.filename_mismatch.push(file.relative_path.clone());
+        }
         let Ok(metadata) = std::fs::metadata(&path) else {
             report.missing.push(file.relative_path.clone());
             continue;
@@ -586,6 +777,100 @@ mod tests {
             .map(|doc| scatter_directory(STRATEGY_UNIFORM, 42, &doc.doc_id, 10).unwrap())
             .collect();
         assert_eq!(used.len(), 10, "every directory should be used: {used:?}");
+    }
+
+    fn doc_ids(ids: &[&str]) -> Vec<DiscoveredDoc> {
+        ids.iter()
+            .map(|id| DiscoveredDoc {
+                doc_id: (*id).to_string(),
+                source: PathBuf::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn document_names_docno_maps_ids_and_fixes_the_extension() {
+        let names = document_names(
+            &doc_ids(&["FT911-1", "FR94-2", "LA010189-0001"]),
+            FILENAME_DOCNO,
+            42,
+        )
+        .unwrap();
+        assert_eq!(
+            names,
+            vec!["FT911-1.txt", "FR94-2.txt", "LA010189-0001.txt"]
+        );
+        for name in &names {
+            assert!(name.ends_with(".txt"));
+        }
+        assert_eq!(
+            document_names(&doc_ids(&["FT-1"]), FILENAME_DOCNO, 42).unwrap(),
+            document_names(&doc_ids(&["FT-1"]), FILENAME_DOCNO, 43).unwrap(),
+            "the docno strategy must not depend on the seed"
+        );
+    }
+
+    #[test]
+    fn document_names_docno_accepts_the_length_boundary() {
+        let longest = "A".repeat(251);
+        let names = document_names(&doc_ids(&[longest.as_str()]), FILENAME_DOCNO, 42).unwrap();
+        assert_eq!(names[0].len(), 255, "<docno>.txt must fit in 255 bytes");
+        let too_long = "A".repeat(252);
+        assert!(document_names(&doc_ids(&[too_long.as_str()]), FILENAME_DOCNO, 42).is_err());
+    }
+
+    /// Issue #38: `A"B` is added to the refused set because the same name is
+    /// written into a `mdfind` query literal by the gate, where the quote would
+    /// end the string and change what is searched.
+    #[test]
+    fn document_names_docno_rejects_unsafe_ids() {
+        let cases = [
+            "", ".", "..", ".hidden", "A/B", r"A\B", "A:B", "A\"B", "A\u{1}B", " A", "A ", "   ",
+        ];
+        for doc_id in cases {
+            assert!(
+                document_names(&doc_ids(&[doc_id]), FILENAME_DOCNO, 42).is_err(),
+                "unsafe docno must be refused: {doc_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn document_names_docno_rejects_non_ascii_ids() {
+        for doc_id in ["Caf\u{e9}", "Cafe\u{301}"] {
+            let error = document_names(&doc_ids(&[doc_id]), FILENAME_DOCNO, 42)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("non-ASCII"), "{error}");
+        }
+        assert!(
+            document_names(&doc_ids(&["Caf\u{e9}"]), FILENAME_OPAQUE, 42).is_ok(),
+            "the opaque strategy still hashes any id"
+        );
+    }
+
+    #[test]
+    fn document_names_docno_rejects_case_insensitive_collisions() {
+        let error = document_names(&doc_ids(&["ABC-1", "abc-1"]), FILENAME_DOCNO, 42)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ABC-1"), "{error}");
+        assert!(error.contains("abc-1"), "{error}");
+        assert!(error.contains("case-insensitive"), "{error}");
+    }
+
+    #[test]
+    fn document_names_opaque_is_the_existing_default() {
+        assert_eq!(
+            document_names(&docs(), FILENAME_OPAQUE, 42).unwrap(),
+            opaque_names(&docs(), 42)
+        );
+        assert_ne!(
+            document_names(&docs(), FILENAME_OPAQUE, 42).unwrap(),
+            document_names(&docs(), FILENAME_OPAQUE, 43).unwrap(),
+            "the seed must still shape opaque names"
+        );
+        assert!(document_names(&docs(), "bogus", 42).is_err());
     }
 
     #[test]

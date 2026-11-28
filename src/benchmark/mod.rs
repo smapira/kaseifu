@@ -4,7 +4,7 @@
 //! `documents/plans/user/20261014b.md` (kaseifu TREC Benchmark): derive a
 //! document-to-document (D2D) ground truth from the official TREC Robust04
 //! qrels, run kaseifu's existing Discovery to pick one related document, and
-//! measure Hit@1.
+//! measure Hit@1 plus candidate recall@K.
 //!
 //! Design boundaries (see `documents/plans/dev/20261014g-trec-benchmark-d2d.md`):
 //!
@@ -40,6 +40,9 @@ pub const BENCHMARK_ID: &str = "trec-robust04-derived-d2d";
 /// Default seed for every deterministic choice (sampling, scattering,
 /// Random baseline).
 pub const DEFAULT_SEED: u64 = 42;
+
+/// Default number of candidate document ids kept per input.
+pub const DEFAULT_CANDIDATE_K: usize = 100;
 
 /// Default number of evaluated inputs (see `prepare --max-inputs`).
 pub const DEFAULT_MAX_INPUTS: usize = 200;
@@ -268,15 +271,121 @@ pub fn sha256_json<T: Serialize>(value: &T) -> Result<String> {
     Ok(sha256_bytes(text.as_bytes()))
 }
 
-/// Pretty-print a value to a file, creating parent directories.
+/// Create or replace a file only its owner can read (`0600`).
+///
+/// Every run artifact in this module names documents: the run JSON and CSV name
+/// a source and a predicted doc id, the candidate sidecar names whole candidate
+/// sets, and a payload or manifest can name a body mode. TREC-derived
+/// per-document information stays private (issue #36), so the mode is set
+/// explicitly instead of following the caller's umask, and an existing loose
+/// file is tightened before its content is replaced.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_file_with(path, bytes, false)
+}
+
+/// The same, but refusing to replace a file that already exists (`create_new`),
+/// for artifacts a second run must never overwrite (a reviewed payload).
+pub fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_file_with(path, bytes, true)
+}
+
+#[cfg(unix)]
+fn write_private_file_with(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).mode(0o600);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+        // A file written by an earlier version is `0644`; close it before the
+        // new bytes (which may name documents) reach it.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot restrict {}", path.display()))?;
+        }
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    // The creation mode above is subject to the umask; this is not.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot restrict {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_private_file_with(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Create `dir` (and its parents) readable only by the owner (`0700`).
+///
+/// An existing directory is tightened rather than left as it is, so a tree
+/// created by an earlier version does not keep handing its contents to other
+/// local users just because the directory mode was never revisited.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    grow_private_dir(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    tighten_private_dir(dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn grow_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn grow_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Best-effort `0700` on an existing directory.
+pub fn tighten_private_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Pretty-print a value to a file only its owner can read, creating the parent
+/// directory as `0700`.
+///
+/// Every JSON this writes is a run artifact (report, candidate sidecar,
+/// manifest, preflight): each names documents or is tied to a run that does, so
+/// they share the private treatment instead of each caller remembering it
+/// (issue #36).
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+        ensure_private_dir(parent)?;
     }
     let text = serde_json::to_string_pretty(value).context("cannot serialize JSON")?;
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(())
+    write_private_file(path, text.as_bytes())
 }
 
 /// Read and parse a JSON file.
@@ -404,6 +513,68 @@ pub fn keyed_rng(seed: u64, key: &str) -> SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #36: every run artifact names documents, so the mode is `0600`
+    /// regardless of the umask, the directory is `0700`, and a file an earlier
+    /// version wrote as `0644` is closed before its content is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn run_artifacts_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-sandboxes")
+            .join(format!("bench-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("sandbox");
+
+        let report = root.join("runs/spotlight-20260101T000000Z.json");
+        write_json(&report, &serde_json::json!({"source_doc_id": "DOC-1"})).expect("write report");
+        assert_eq!(mode(&report), 0o600, "the report is owner-only");
+        assert_eq!(
+            mode(&root.join("runs")),
+            0o700,
+            "the directory holding it is owner-only"
+        );
+
+        // An earlier version's `0644` file is tightened before being replaced.
+        std::fs::set_permissions(&report, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen like an old artifact");
+        write_json(&report, &serde_json::json!({"source_doc_id": "DOC-2"}))
+            .expect("rewrite report");
+        assert_eq!(mode(&report), 0o600, "a loose file is closed on rewrite");
+
+        // The dry-run path creates the run root through `ensure_private_dir`
+        // before any report exists, so the root is owner-only there too (the
+        // review of #36 found it left at 0755 on that path).
+        let dry_root = root.join("runs-dry");
+        ensure_private_dir(&dry_root).expect("dry-run root");
+        assert_eq!(mode(&dry_root), 0o700, "the dry-run root is owner-only");
+
+        // The CSV path shares the helper, so it cannot drift apart.
+        let csv = root.join("runs/spotlight-20260101T000000Z.csv");
+        write_private_file(&csv, b"DOC-1,DOC-2\n").expect("write csv");
+        assert_eq!(mode(&csv), 0o600);
+
+        // An exclusive write refuses to touch a file that exists.
+        let reviewed = root.join("runs/payload.json");
+        create_private_file(&reviewed, b"{}").expect("create payload");
+        assert!(
+            create_private_file(&reviewed, b"{}").is_err(),
+            "a reviewed payload is never overwritten"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn splitmix64_is_reproducible_and_varies_by_seed() {

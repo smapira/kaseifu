@@ -119,6 +119,24 @@ const DESTINATION_INSTRUCTIONS: &str = "Select the existing directory that best 
 /// Description of the mandatory `NONE` choice.
 const NONE_DESCRIPTION: &str = "No suitable destination among the offered candidates.";
 
+/// Name of the choice question for the file-choice rerank task (benchmark
+/// only). The answer is read back from `answers.candidate_file`.
+pub const FILE_CHOICE_QUESTION: &str = "candidate_file";
+
+/// Instructions sent with the file-choice question.
+pub const FILE_CHOICE_INSTRUCTIONS: &str = "Select the candidate file that is most likely to serve the same information need as the target file. Select NONE if none of the candidates is a good fit.";
+
+/// Maximum candidates offered to one file-choice request (approved cap).
+pub const FILE_CHOICE_MAX_CANDIDATES: usize = 20;
+
+/// Description of the mandatory `NONE` choice for the file-choice task.
+const FILE_CHOICE_NONE_DESCRIPTION: &str = "No suitable candidate file.";
+
+/// Description of one file-choice candidate (basename only, never a path).
+fn describe_file_candidate(basename: &str) -> String {
+    format!("File: {basename}")
+}
+
 /// HTTP adapter for the TypeSafe (`/v1/systemone`) API.
 ///
 /// Scope: map `DecisionContext` to the API request schema, perform the HTTP
@@ -258,6 +276,125 @@ pub fn systemone_url(endpoint: &str) -> String {
     }
 }
 
+/// File-choice answer from one `/v1/systemone` call (benchmark rerank):
+/// the model's choice (a positional id, `NONE`, or `None` when absent) plus
+/// the full choice distribution and the reported input tokens, if any.
+#[derive(Debug, Clone, Default)]
+pub struct FileChoiceAnswer {
+    pub choice: Option<String>,
+    pub probabilities: BTreeMap<String, f64>,
+    pub input_tokens: Option<u64>,
+}
+
+/// Resolve only the model alias (process env → checkout `.env` → user
+/// TOML → built-in default), mirroring the resolver's model precedence
+/// without its CLI override. Reads no credential and never touches the
+/// Keychain: the API key and the secret store are not consulted, so this
+/// is safe for offline preflight. The live path must send the same alias.
+pub fn resolve_jev_model() -> String {
+    if let Ok(value) = std::env::var(JEV_MODEL_ENV) {
+        return value;
+    }
+    if let Some(value) = crate::config::resolver::dotenv_value(JEV_MODEL_ENV) {
+        return value;
+    }
+    let file = crate::config::loader::load_user().unwrap_or_default();
+    if let Some(model) = file.jev.model {
+        return model;
+    }
+    DEFAULT_JEV_MODEL.to_string()
+}
+
+impl RealJevIntegration {
+    /// POST pre-serialized JSON bytes and parse the response envelope.
+    /// Shared by the directory decision and the file-choice rerank so both
+    /// speak the same endpoint, auth, timeout, and error contract. The
+    /// file-choice caller passes the shared preflight bytes, so the wire
+    /// body is byte-identical to what the offline hash/size measured.
+    async fn post_bytes(&self, body: &[u8]) -> Result<SystemOneResponse, JevError> {
+        let url = self.request_url();
+        let mut http_request = self
+            .client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec());
+        if let Some(api_key) = &self.api_key {
+            http_request = http_request.bearer_auth(api_key);
+        }
+
+        let response = http_request
+            .send()
+            .await
+            .map_err(|error| JevError::TransportError(error.to_string()))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| JevError::TransportError(error.to_string()))?;
+
+        if !status.is_success() {
+            return Err(map_http_error(status.as_u16(), &body));
+        }
+
+        serde_json::from_str(&body).map_err(|error| {
+            JevError::InvalidResponse(format!("{error}; body: {}", body_snippet(&body)))
+        })
+    }
+
+    /// POST one request envelope and parse the response envelope (directory
+    /// decision path; serializes the struct directly).
+    async fn post(&self, request: &SystemOneRequest) -> Result<SystemOneResponse, JevError> {
+        let body = serde_json::to_vec(request).map_err(|error| {
+            JevError::InvalidResponse(format!("cannot serialize request: {error}"))
+        })?;
+        self.post_bytes(&body).await
+    }
+
+    /// Send one pre-serialized file-choice payload and parse the answer.
+    ///
+    /// The live pilot passes the reviewed preflight bytes, so the wire body is
+    /// exactly what was dry-run and reviewed; nothing is rebuilt at call time.
+    pub async fn decide_file_choice_payload(
+        &self,
+        body: &[u8],
+    ) -> Result<FileChoiceAnswer, JevError> {
+        let response = self.post_bytes(body).await?;
+        let answer = response.answer_for(FILE_CHOICE_QUESTION).ok_or_else(|| {
+            JevError::InvalidResponse(format!(
+                "response is missing the '{FILE_CHOICE_QUESTION}' answer"
+            ))
+        })?;
+        if answer.kind != "choice" {
+            return Err(JevError::InvalidResponse(format!(
+                "answer '{FILE_CHOICE_QUESTION}' has unexpected type '{}'",
+                answer.kind
+            )));
+        }
+        Ok(FileChoiceAnswer {
+            choice: answer.choice.clone(),
+            probabilities: answer
+                .probabilities
+                .iter()
+                .map(|(id, value)| (id.clone(), *value))
+                .collect(),
+            input_tokens: response.input_tokens(),
+        })
+    }
+
+    /// Benchmark file-choice rerank built from `context` with the configured
+    /// model alias. Convenience for callers without a preflight; the live pilot
+    /// uses [`RealJevIntegration::decide_file_choice_payload`] with the reviewed
+    /// bytes.
+    pub async fn decide_file_choice(
+        &self,
+        context: &DecisionContext,
+    ) -> Result<FileChoiceAnswer, JevError> {
+        let body = SystemOneRequest::file_choice_request_bytes(context, &self.model);
+        self.decide_file_choice_payload(&body).await
+    }
+}
+
 impl JevIntegration for RealJevIntegration {
     fn decide(
         &self,
@@ -271,35 +408,8 @@ impl JevIntegration for RealJevIntegration {
             self.send_capture_time_to_jev,
             self.send_gps_to_jev,
         );
-        let url = self.request_url();
 
-        Box::pin(async move {
-            let mut http_request = self.client.post(&url).json(&request);
-            if let Some(api_key) = &self.api_key {
-                http_request = http_request.bearer_auth(api_key);
-            }
-
-            let response = http_request
-                .send()
-                .await
-                .map_err(|error| JevError::TransportError(error.to_string()))?;
-
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|error| JevError::TransportError(error.to_string()))?;
-
-            if !status.is_success() {
-                return Err(map_http_error(status.as_u16(), &body));
-            }
-
-            let api_response: SystemOneResponse = serde_json::from_str(&body).map_err(|error| {
-                JevError::InvalidResponse(format!("{error}; body: {}", body_snippet(&body)))
-            })?;
-
-            api_response.into_jev_response()
-        })
+        Box::pin(async move { self.post(&request).await?.into_jev_response() })
     }
 }
 
@@ -308,11 +418,29 @@ impl JevIntegration for RealJevIntegration {
 // into the API schema and the API schema never leaks into the domain model)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct SystemOneRequest {
     state: StateDto,
     model: String,
-    questions: QuestionsDto,
+    /// One entry per question, keyed by question name (`destination` for
+    /// the directory decision, `candidate_file` for the file-choice rerank).
+    /// A map (not a fixed struct) so the live request and the offline
+    /// dry-run serialize byte-identical payloads.
+    questions: BTreeMap<String, ChoiceQuestionDto>,
+}
+
+impl std::fmt::Debug for SystemOneRequest {
+    /// Redacted: `state.target.body` is reduced to a character count by
+    /// `TargetDto`'s Debug, so dumping a request can never print document text.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SystemOneRequest")
+            .field("model", &self.model)
+            .field("questions", &self.questions.keys().collect::<Vec<_>>())
+            .field("target", &self.state.target)
+            .field("semantic_signals", &self.state.semantic_signals.len())
+            .finish()
+    }
 }
 
 /// The content all questions refer to: the target file plus the semantic
@@ -324,13 +452,18 @@ struct StateDto {
     semantic_signals: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct TargetDto {
     filename: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     extension: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     file_type: Option<String>,
+    /// Body text of the target document; present only when the caller attached
+    /// it (benchmark `--jev-include-body`). Candidate bodies never travel.
+    /// The directory decision path always leaves this absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
     /// Capture time (`YYYY-MM-DDTHH:MM:SS[ zone]`); sent only when the
     /// privacy flags allow it. Never a guessed value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,6 +477,26 @@ struct TargetDto {
     /// Pixel dimensions, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<DimensionsDto>,
+}
+
+impl std::fmt::Debug for TargetDto {
+    /// Redacted: `body` is printed as a character count, never as text.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TargetDto")
+            .field("filename", &self.filename)
+            .field("extension", &self.extension)
+            .field("file_type", &self.file_type)
+            .field(
+                "body_chars",
+                &self.body.as_deref().map_or(0, |body| body.chars().count()),
+            )
+            .field("capture_date", &self.capture_date)
+            .field("camera", &self.camera)
+            .field("location", &self.location)
+            .field("dimensions", &self.dimensions)
+            .finish()
+    }
 }
 
 /// GPS coordinates inside `state.target` (v3.2; gated by privacy).
@@ -363,11 +516,6 @@ struct DimensionsDto {
 }
 
 #[derive(Debug, Serialize)]
-struct QuestionsDto {
-    destination: ChoiceQuestionDto,
-}
-
-#[derive(Debug, Serialize)]
 struct ChoiceQuestionDto {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -377,7 +525,22 @@ struct ChoiceQuestionDto {
 
 #[derive(Debug, Deserialize)]
 struct SystemOneResponse {
+    #[serde(default)]
     answers: HashMap<String, ChoiceAnswerDto>,
+    /// Token usage reported by the API (optional; kept for budget
+    /// telemetry, never for decisions).
+    #[serde(default)]
+    usage: Option<UsageDto>,
+}
+
+/// Token usage for one `/v1/systemone` response. All fields are optional so
+/// older or slimmer responses still parse; unknown fields are ignored.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+struct UsageDto {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,6 +588,7 @@ impl SystemOneRequest {
                     filename: target.filename.clone(),
                     extension: target.extension.clone(),
                     file_type: target.file_type.clone(),
+                    body: None,
                     capture_date: capture_date_for(image, send_capture_time),
                     camera: camera_for(image),
                     location: location_for(image, send_gps),
@@ -433,14 +597,98 @@ impl SystemOneRequest {
                 semantic_signals: signals_for_jev(context, send_capture_time, send_gps),
             },
             model: model.to_string(),
-            questions: QuestionsDto {
-                destination: ChoiceQuestionDto {
+            questions: BTreeMap::from([(
+                DESTINATION_QUESTION.to_string(),
+                ChoiceQuestionDto {
                     kind: "choice",
                     instructions: DESTINATION_INSTRUCTIONS.to_string(),
                     criteria,
                 },
-            },
+            )]),
         }
+    }
+
+    /// Build the file-choice rerank request (benchmark only): the target
+    /// carries filename/extension/type and, when the caller attached one via
+    /// [`DecisionContext::with_target_body`], the target document's body. Every
+    /// choice description carries only `File: <basename>`. No candidate body,
+    /// full path, qrels, topic, ground truth, or semantic signal is attached.
+    /// The model alias is the default; the live path applies the configured
+    /// model afterwards.
+    pub(crate) fn from_file_choice(context: &DecisionContext) -> Self {
+        let mut criteria: BTreeMap<String, String> = context
+            .candidates()
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.id.clone(),
+                    describe_file_candidate(&candidate.path),
+                )
+            })
+            .collect();
+        criteria.insert("NONE".to_string(), FILE_CHOICE_NONE_DESCRIPTION.to_string());
+        let target = context.target();
+        Self {
+            state: StateDto {
+                target: TargetDto {
+                    filename: target.filename.clone(),
+                    extension: target.extension.clone(),
+                    file_type: target.file_type.clone(),
+                    body: context.target_body().map(str::to_string),
+                    capture_date: None,
+                    camera: None,
+                    location: None,
+                    dimensions: None,
+                },
+                semantic_signals: Vec::new(),
+            },
+            model: DEFAULT_JEV_MODEL.to_string(),
+            questions: BTreeMap::from([(
+                FILE_CHOICE_QUESTION.to_string(),
+                ChoiceQuestionDto {
+                    kind: "choice",
+                    instructions: FILE_CHOICE_INSTRUCTIONS.to_string(),
+                    criteria,
+                },
+            )]),
+        }
+    }
+
+    /// The exact bytes sent on the wire for one file-choice request, built
+    /// with the configured model alias. Shared by the live HTTP body and the
+    /// offline preflight hash/size.
+    pub(crate) fn file_choice_request_bytes(context: &DecisionContext, model: &str) -> Vec<u8> {
+        let mut request = Self::from_file_choice(context);
+        request.model = model.to_string();
+        serde_json::to_vec(&request).expect("file-choice request serializes")
+    }
+}
+
+/// Request value for unit tests that inspect the payload shape (the body
+/// appears only when the context carries one).
+#[cfg(test)]
+pub(crate) fn file_choice_payload_value(context: &DecisionContext) -> serde_json::Value {
+    let request = SystemOneRequest::from_file_choice(context);
+    serde_json::to_value(&request).expect("file-choice request serializes")
+}
+
+/// The exact wire bytes for a file-choice request with the given model alias.
+pub(crate) fn file_choice_request_bytes(context: &DecisionContext, model: &str) -> Vec<u8> {
+    SystemOneRequest::file_choice_request_bytes(context, model)
+}
+
+impl SystemOneResponse {
+    /// The answer for one question name (`destination` or `candidate_file`).
+    /// Used by the live file-choice path (follow-up); the directory path
+    /// keeps reading `answers.destination` directly.
+    fn answer_for(&self, question: &str) -> Option<&ChoiceAnswerDto> {
+        self.answers.get(question)
+    }
+
+    /// Reported input tokens, when the API returned usage. Used by the live
+    /// file-choice path for budget telemetry (follow-up).
+    fn input_tokens(&self) -> Option<u64> {
+        self.usage.as_ref().and_then(|usage| usage.input_tokens)
     }
 }
 
@@ -632,4 +880,368 @@ fn map_http_error(status: u16, body: &str) -> JevError {
 
 fn body_snippet(body: &str) -> String {
     body.chars().take(200).collect()
+}
+
+/// File-choice adapter tests: compact shape, opt-in target body, redaction,
+/// determinism, unchanged directory mode, and usage parsing.
+#[cfg(test)]
+mod file_choice_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn file_choice_context() -> DecisionContext {
+        DecisionContext::from_file_choice(
+            "DOC-0001.txt".to_string(),
+            Some("txt".to_string()),
+            Some("text/plain".to_string()),
+            &["DOC-0002.txt".to_string(), "DOC-0003.txt".to_string()],
+        )
+    }
+
+    #[test]
+    fn file_choice_request_has_the_approved_compact_shape() {
+        let value = file_choice_payload_value(&file_choice_context());
+        let expected = json!({
+            "model": "jev-latest",
+            "state": {
+                "target": {
+                    "filename": "DOC-0001.txt",
+                    "extension": "txt",
+                    "type": "text/plain"
+                },
+                "semantic_signals": []
+            },
+            "questions": {
+                "candidate_file": {
+                    "type": "choice",
+                    "instructions": FILE_CHOICE_INSTRUCTIONS,
+                    "criteria": {
+                        "C01": "File: DOC-0002.txt",
+                        "C02": "File: DOC-0003.txt",
+                        "NONE": "No suitable candidate file."
+                    }
+                }
+            }
+        });
+        assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn file_choice_payload_is_deterministic() {
+        let first = serde_json::to_string(&file_choice_payload_value(&file_choice_context()))
+            .expect("serialize");
+        let second = serde_json::to_string(&file_choice_payload_value(&file_choice_context()))
+            .expect("serialize");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn file_choice_payload_carries_no_body_paths_or_signals() {
+        let context = DecisionContext::from_file_choice(
+            "target.txt".to_string(),
+            Some("txt".to_string()),
+            Some("text/plain".to_string()),
+            &["cand-one.txt".to_string()],
+        );
+        let value = file_choice_payload_value(&context);
+        let text = serde_json::to_string(&value).expect("serialize");
+        assert!(text.contains("File: cand-one.txt"));
+        assert_eq!(
+            value["state"]["semantic_signals"],
+            serde_json::json!([]),
+            "no semantic signals on the wire: {text}"
+        );
+        for (_, description) in value["questions"]["candidate_file"]["criteria"]
+            .as_object()
+            .expect("criteria object")
+        {
+            let description = description.as_str().unwrap_or_default();
+            assert!(
+                !description.contains('/') && !description.contains('\\'),
+                "basename only: {description}"
+            );
+        }
+        let target = &value["state"]["target"];
+        let mut keys: Vec<&str> = target
+            .as_object()
+            .expect("target object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["extension", "filename", "type"]);
+    }
+
+    #[test]
+    fn file_choice_body_is_opt_in_and_target_only() {
+        let base = DecisionContext::from_file_choice(
+            "target.txt".to_string(),
+            Some("txt".to_string()),
+            Some("text/plain".to_string()),
+            &["cand-one.txt".to_string()],
+        );
+        assert!(
+            file_choice_payload_value(&base)["state"]["target"]
+                .get("body")
+                .is_none(),
+            "no body unless the caller attaches one"
+        );
+        let value = file_choice_payload_value(
+            &base.with_target_body(Some("alpha target body".to_string())),
+        );
+        assert_eq!(value["state"]["target"]["body"], json!("alpha target body"));
+        let text = serde_json::to_string(&value).expect("serialize");
+        assert_eq!(
+            text.matches("alpha target body").count(),
+            1,
+            "the target body appears exactly once: {text}"
+        );
+        assert!(text.contains("File: cand-one.txt"));
+        assert_eq!(value["state"]["semantic_signals"], json!([]));
+    }
+
+    #[test]
+    fn directory_request_ignores_an_attached_target_body() {
+        let context = DecisionContext::from_candidates(vec!["D1".to_string()])
+            .with_target_body(Some("product path must not send this".to_string()));
+        let request =
+            SystemOneRequest::from_context_with_privacy(&context, DEFAULT_JEV_MODEL, false, false);
+        let value = serde_json::to_value(&request).expect("serialize");
+        assert!(
+            value["state"]["target"].get("body").is_none(),
+            "the directory decision path never sends a body: {value}"
+        );
+    }
+
+    #[test]
+    fn request_debug_never_prints_the_body() {
+        let context = DecisionContext::from_file_choice(
+            "target.txt".to_string(),
+            Some("txt".to_string()),
+            Some("text/plain".to_string()),
+            &["cand-one.txt".to_string()],
+        )
+        .with_target_body(Some("SECRET-BODY-TEXT".to_string()));
+        let request = SystemOneRequest::from_file_choice(&context);
+        for debug in [
+            format!("{request:?}"),
+            format!("{:?}", request.state),
+            format!("{:?}", request.state.target),
+        ] {
+            assert!(!debug.contains("SECRET-BODY-TEXT"), "body leaked: {debug}");
+            assert!(debug.contains("body_chars"), "redacted marker: {debug}");
+        }
+        assert!(
+            format!("{request:?}").contains("target.txt"),
+            "the redacted Debug still identifies the request"
+        );
+    }
+
+    #[test]
+    fn directory_request_shape_is_unchanged() {
+        let context = DecisionContext::from_candidates(vec!["D1".to_string()]);
+        let request =
+            SystemOneRequest::from_context_with_privacy(&context, DEFAULT_JEV_MODEL, false, false);
+        let value = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(value["questions"]["destination"]["type"], json!("choice"));
+        assert_eq!(
+            value["questions"]["destination"]["instructions"],
+            json!(DESTINATION_INSTRUCTIONS)
+        );
+        assert!(
+            value["questions"]["destination"]["criteria"]["D1"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Directory: "),
+            "directory descriptions keep the Directory prefix"
+        );
+        assert!(
+            value
+                .get("questions")
+                .expect("questions")
+                .get("candidate_file")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn model_override_resolves_without_credentials() {
+        // Process env wins; no Keychain or key value is consulted.
+        // SAFETY: the process-wide env is mutated only for this lookup and
+        // restored immediately; no other test reads JEV_MODEL_ENV.
+        let previous = std::env::var(JEV_MODEL_ENV).ok();
+        unsafe {
+            std::env::set_var(JEV_MODEL_ENV, "env-model-test");
+        }
+        assert_eq!(resolve_jev_model(), "env-model-test");
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(JEV_MODEL_ENV, value),
+                None => std::env::remove_var(JEV_MODEL_ENV),
+            }
+        }
+        // The fallback chain (checkout `.env`, user TOML, built-in
+        // default) always yields a non-empty alias.
+        assert!(!resolve_jev_model().trim().is_empty());
+    }
+
+    /// Captured request bodies from the mock server, in arrival order.
+    type Captured = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// One-shot `/v1/systemone` mock server: base URL, captured request
+    /// bodies, and the server thread.
+    fn mock_systemone(reply: &'static str) -> (String, Captured, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let logged = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut data = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while data.len() < body_start + length {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => data.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    logged
+                        .lock()
+                        .expect("request log")
+                        .push(data[body_start..body_start + length].to_vec());
+                    break;
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => data.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{address}"), captured, handle)
+    }
+
+    fn current_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn live_file_choice_sends_only_the_compact_shape() {
+        let body = r#"{"model":"jev-latest","answers":{"candidate_file":{"type":"choice","choice":"C02","probabilities":{"C01":0.2,"C02":0.7,"NONE":0.1}}},"usage":{"input_tokens":966,"output_tokens":0}}"#;
+        let (base, captured, handle) = mock_systemone(body);
+        let adapter =
+            RealJevIntegration::new(base, Some("test-key".to_string())).with_model("jev-1.14.0");
+        let answer = current_runtime()
+            .block_on(adapter.decide_file_choice(&file_choice_context()))
+            .expect("answer");
+        handle.join().expect("server finished");
+        assert_eq!(answer.choice.as_deref(), Some("C02"));
+        assert_eq!(answer.probabilities.get("C02").copied().unwrap_or(0.0), 0.7);
+        assert_eq!(answer.input_tokens, Some(966));
+        let sent = captured.lock().expect("request log");
+        assert_eq!(sent.len(), 1);
+        // The wire body is byte-identical to the shared preflight bytes
+        // built with the configured (non-default) model alias.
+        let expected =
+            SystemOneRequest::file_choice_request_bytes(&file_choice_context(), "jev-1.14.0");
+        assert_eq!(
+            sent[0], expected,
+            "wire body must equal the preflight bytes"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&sent[0]).expect("request is JSON");
+        assert_eq!(value["model"], json!("jev-1.14.0"));
+        assert_eq!(
+            value["questions"]["candidate_file"]["criteria"]["C01"],
+            json!("File: DOC-0002.txt")
+        );
+        assert_eq!(
+            value["state"]["semantic_signals"],
+            json!([]),
+            "no signals on the wire"
+        );
+        assert!(
+            !sent[0].windows(8).any(|w| w == b"test-key"),
+            "the credential travels in the auth header, never the body"
+        );
+        assert!(
+            value["state"]["target"].get("body").is_none(),
+            "the default request sends no body"
+        );
+        assert!(
+            !sent[0].windows(5).any(|w| w == b"qrels"),
+            "no qrels on the wire"
+        );
+    }
+
+    #[test]
+    fn live_file_choice_sends_provided_payload_bytes_verbatim() {
+        let reply = r#"{"answers":{"candidate_file":{"type":"choice","choice":"C01","probabilities":{"C01":1.0}}}}"#;
+        let (base, captured, handle) = mock_systemone(reply);
+        // Deliberately non-canonical JSON: the reviewed bytes must travel
+        // exactly as reviewed, never re-serialized.
+        let reviewed = br#"{ "model" : "jev-1.14.0", "state" : { "target" : { "filename" : "t.txt", "body" : "alpha" } } }"#.to_vec();
+        let adapter = RealJevIntegration::new(base, Some("test-key".to_string()))
+            .with_model("a-different-model-is-irrelevant");
+        let answer = current_runtime()
+            .block_on(adapter.decide_file_choice_payload(&reviewed))
+            .expect("answer");
+        handle.join().expect("server finished");
+        assert_eq!(answer.choice.as_deref(), Some("C01"));
+        assert_eq!(
+            *captured.lock().expect("request log"),
+            vec![reviewed],
+            "the adapter posts the reviewed bytes verbatim"
+        );
+    }
+
+    #[test]
+    fn response_usage_parses_with_and_without_usage() {
+        let with: SystemOneResponse = serde_json::from_str(
+            r#"{"answers": {"candidate_file": {"type": "choice", "choice": "C01", "probabilities": {"C01": 0.7, "NONE": 0.3}}}, "model": "jev-1.14.0", "usage": {"input_tokens": 966, "output_tokens": 0}}"#,
+        )
+        .expect("parse with usage");
+        assert_eq!(with.input_tokens(), Some(966));
+        assert_eq!(
+            with.answer_for("candidate_file")
+                .expect("answer")
+                .choice
+                .as_deref(),
+            Some("C01")
+        );
+        let without: SystemOneResponse = serde_json::from_str(
+            r#"{"answers": {"destination": {"type": "choice", "choice": "NONE", "probabilities": {"NONE": 1.0}}}}"#,
+        )
+        .expect("parse without usage");
+        assert_eq!(without.input_tokens(), None);
+        assert!(without.answer_for("candidate_file").is_none());
+    }
 }

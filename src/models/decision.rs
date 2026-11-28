@@ -4,7 +4,7 @@ use crate::models::candidate::{CandidateDestination, CandidateOrigin};
 use crate::models::file_context::{ImageMetadata, NormalizedFileContext};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DecisionContext {
     #[serde(default)]
     target: DecisionTarget,
@@ -26,6 +26,37 @@ pub struct DecisionContext {
     /// the real `/v1/systemone` `state` fields with privacy gating).
     #[serde(default, skip_serializing)]
     image_metadata: Option<ImageMetadata>,
+    /// Body text of the target document, attached only by callers that
+    /// explicitly opt in to sending it (benchmark `--jev-include-body`).
+    ///
+    /// Skipped in this struct's own serialization: the adapter decides when
+    /// the text reaches the wire, and `None` keeps the request metadata-only.
+    /// Candidate bodies never travel here; candidates carry basenames only.
+    #[serde(default, skip_serializing)]
+    target_body: Option<String>,
+}
+
+impl std::fmt::Debug for DecisionContext {
+    /// Redacted: the target body is never printed, only its length. Debug
+    /// output can reach logs, panic messages, and test failures, so a body
+    /// attached for the Jev payload must not travel that way.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecisionContext")
+            .field("target", &self.target)
+            .field("semantic_signals", &self.semantic_signals.len())
+            .field("candidates", &self.candidates.len())
+            .field("user_keywords", &self.user_keywords.len())
+            .field("image_metadata", &self.image_metadata.is_some())
+            .field(
+                "target_body_chars",
+                &self
+                    .target_body
+                    .as_deref()
+                    .map_or(0, |body| body.chars().count()),
+            )
+            .finish()
+    }
 }
 
 impl DecisionContext {
@@ -81,6 +112,43 @@ impl DecisionContext {
         Self::from_parts(DecisionTarget::default(), Vec::new(), candidates)
     }
 
+    /// File-choice task (benchmark rerank): positional candidate ids with
+    /// basenames only. The caller owns the approved cap (at most 20
+    /// candidates); ids are `C01`, `C02`, ... in the given order. No full
+    /// path, qrels, topic, ground truth, semantic signal, or candidate body
+    /// is attached: the target carries filename/extension/type and every
+    /// candidate carries only its basename with zero evidence.
+    ///
+    /// The target body starts absent (metadata-only request); a caller that
+    /// may send it attaches it with [`DecisionContext::with_target_body`].
+    pub fn from_file_choice(
+        target_filename: String,
+        extension: Option<String>,
+        file_type: Option<String>,
+        candidate_basenames: &[String],
+    ) -> Self {
+        let candidates = candidate_basenames
+            .iter()
+            .enumerate()
+            .map(|(index, basename)| DecisionCandidate {
+                id: format!("C{:02}", index + 1),
+                path: basename.clone(),
+                evidence_count: 0,
+                reasons: Vec::new(),
+                origin: CandidateOrigin::default(),
+            })
+            .collect();
+        Self::from_parts(
+            DecisionTarget {
+                filename: target_filename,
+                extension,
+                file_type,
+            },
+            Vec::new(),
+            candidates,
+        )
+    }
+
     /// Single construction path: ids are kept verbatim (deduplicated, order
     /// preserved). `NONE` is always a valid choice and is never a candidate.
     fn from_parts(
@@ -109,7 +177,17 @@ impl DecisionContext {
             candidates: decision_candidates,
             user_keywords: Vec::new(),
             image_metadata: None,
+            target_body: None,
         }
+    }
+
+    /// Attach the target document's body text (replaces any previous value).
+    ///
+    /// Only the adapter that opted in serializes this; nothing else reads it,
+    /// and the domain never derives signals from it.
+    pub fn with_target_body(mut self, body: Option<String>) -> Self {
+        self.target_body = body;
+        self
     }
 
     /// Attach image metadata (v3.2; builder for tests and redaction checks).
@@ -174,6 +252,11 @@ impl DecisionContext {
     /// Normalized image metadata, if the target is an image with any.
     pub fn image_metadata(&self) -> Option<&ImageMetadata> {
         self.image_metadata.as_ref()
+    }
+
+    /// Target body text, when the caller attached it (opt-in).
+    pub fn target_body(&self) -> Option<&str> {
+        self.target_body.as_deref()
     }
 }
 
