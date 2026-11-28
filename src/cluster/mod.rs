@@ -183,8 +183,9 @@ pub struct ClusterPlan {
     pub groups: Vec<PlannedGroup>,
     /// Members below `--min` (only a run that creates folders has a threshold).
     pub ungrouped: Vec<Member>,
-    /// Members already under their kind root, so filing them would only move
-    /// them inside the folder they are in. Left where they are and reported.
+    /// Members already inside the folder they would be filed into (the type
+    /// folder, or the kind root for a group nothing types), so filing them would
+    /// move nothing. Left where they are and reported.
     pub already_placed: Vec<Member>,
     /// Direct child directories that were not members and stay where they are.
     pub directories: Vec<PathBuf>,
@@ -385,13 +386,23 @@ struct PlannedRun {
 /// single file is worth filing, so `--min` has no say here. A kind root that does
 /// not exist stops the run before anything moves, naming every missing one so the
 /// caller sees the whole picture rather than one kind at a time.
+///
+/// A member counts as already filed when it is inside that destination folder, not
+/// when it is merely somewhere under the kind root (#29): `~/Downloads/<file>.zip`
+/// still has to move into `~/Downloads/zip`.
 fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Result<PlannedRun> {
     let mut buckets: BTreeMap<(PathBuf, Category, Option<String>), Vec<Member>> = BTreeMap::new();
     let mut already_placed = Vec::new();
     let mut missing: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
     for member in members {
         let base = kind_root(destination, member.category)?;
-        if crate::benchmark::is_inside(&base, &member.source) {
+        let extension = member.extension.clone();
+        let directory = existing_destination(&base, extension.as_deref());
+        // The already-filed check is about the folder this file would land in
+        // (`R/<extension>`, or `R` itself when nothing types it), never the kind
+        // root: a file directly under `~/Downloads` is not yet in
+        // `~/Downloads/zip`, so it still has to move (#29).
+        if crate::benchmark::is_inside(&directory, &member.source) {
             already_placed.push(member);
             continue;
         }
@@ -399,8 +410,6 @@ fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Re
             missing.insert(base, default_dir(member.category).label());
             continue;
         }
-        let extension = member.extension.clone();
-        let directory = existing_destination(&base, extension.as_deref());
         buckets
             .entry((directory, member.category, extension))
             .or_default()
@@ -488,7 +497,7 @@ struct Prepared {
 }
 
 /// Resolve each group's kind root and leave out the members that are already
-/// there.
+/// filed in the folder they would move into.
 fn prepare_groups(
     groups: Vec<Group>,
     mut ungrouped: Vec<Member>,
@@ -501,7 +510,13 @@ fn prepare_groups(
     let mut bases: Vec<PathBuf> = Vec::with_capacity(groups.len());
     for group in groups {
         let base = create_base(destination, root, group.category)?;
-        let members = filed_members(group.members, destination, &base, &mut already_placed);
+        let members = filed_members(
+            group.members,
+            destination,
+            &base,
+            group.extension.as_deref(),
+            &mut already_placed,
+        );
         // The threshold is about the folder that would be made, so it is
         // re-applied after the ones already in place have left the group.
         if members.len() < min.max(1) {
@@ -523,12 +538,13 @@ fn prepare_groups(
     })
 }
 
-/// The members that still have to move; the ones under the base go to
-/// `already_placed`.
+/// The members that still have to move; the ones already in the folder they
+/// would be filed into go to `already_placed`.
 fn filed_members(
     members: Vec<Member>,
     destination: &DestinationBase,
     base: &Path,
+    extension: Option<&str>,
     already_placed: &mut Vec<Member>,
 ) -> Vec<Member> {
     // In place, every member is inside the scanned directory by definition, and
@@ -536,10 +552,15 @@ fn filed_members(
     if *destination == DestinationBase::InPlace {
         return members;
     }
+    // A created group files into `R/<extension>` (the named folder sits below
+    // it), so that is the folder a member has to be inside to count as already
+    // filed. Testing the kind root instead would leave every file directly under
+    // `~/Downloads` in place (#29).
+    let target = filed_destination(base, extension);
     members
         .into_iter()
         .filter(|member| {
-            let placed = crate::benchmark::is_inside(base, &member.source);
+            let placed = crate::benchmark::is_inside(&target, &member.source);
             if placed {
                 already_placed.push(member.clone());
             }
@@ -611,6 +632,16 @@ fn plan_folders(
 /// in the kind root.
 fn type_folder(group: &Group, base: &Path) -> Option<PathBuf> {
     Some(base.join(group.extension.as_deref()?))
+}
+
+/// The folder a group's files land in, always resolved: the type folder, or the
+/// kind root for a group nothing types. This is the folder the already-filed
+/// check asks about (#29).
+fn filed_destination(base: &Path, extension: Option<&str>) -> PathBuf {
+    match extension {
+        Some(extension) => base.join(extension),
+        None => base.to_path_buf(),
+    }
 }
 
 /// The name a group was given: the namer's, or the group's own first candidate
@@ -1045,6 +1076,131 @@ mod tests {
         assert_eq!(group.name, None);
         assert_eq!(group.directory, base.join("png"));
         assert!(group.batch.missing_directories.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A scanned folder that _is_ a standard folder: the files sit directly in
+    /// `~/Downloads`, and the type folder `~/Downloads/zip` exists (#29).
+    fn standard_folder_sandbox(tag: &str) -> (PathBuf, PathBuf) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-sandboxes")
+            .join(format!("cluster-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(downloads.join("zip")).expect("Downloads/zip");
+        std::fs::write(downloads.join("bulk.zip"), b"x").expect("file");
+        (root, downloads)
+    }
+
+    /// Issue #29: the already-filed test used to look at the kind root, so every
+    /// file directly under `~/Downloads` was reported as already in the
+    /// destination and never filed into `~/Downloads/zip`.
+    #[tokio::test]
+    async fn a_file_directly_in_the_standard_folder_still_moves_into_the_type_folder() {
+        let (root, downloads) = standard_folder_sandbox("standard-default");
+        let options = ClusterOptions {
+            destination: DestinationBase::Directory(downloads.clone()),
+            ..ClusterOptions::default()
+        };
+
+        let plan = plan(&downloads, &options, &FixedName("never-asked"))
+            .await
+            .expect("plan");
+        assert!(
+            plan.already_placed.is_empty(),
+            "a file at the kind root is not yet in the type folder"
+        );
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].directory, downloads.join("zip"));
+        assert_eq!(
+            plan.groups[0].members.len(),
+            1,
+            "the zip at the root is the member"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same folder in `--create-dir` mode takes the same route: the group's
+    /// type folder is the target, so a file at the kind root is not already filed.
+    #[tokio::test]
+    async fn creating_directories_also_starts_from_the_type_folder() {
+        let (root, downloads) = standard_folder_sandbox("standard-created");
+        let options = ClusterOptions {
+            destination: DestinationBase::Directory(downloads.clone()),
+            create_dir: true,
+            min: 1,
+            ..ClusterOptions::default()
+        };
+
+        let plan = plan(&downloads, &options, &FixedName("zip"))
+            .await
+            .expect("plan");
+        assert!(plan.already_placed.is_empty());
+        assert_eq!(plan.groups[0].directory, downloads.join("zip"));
+        assert_eq!(plan.groups[0].members.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The other half of #29: a file already inside the type folder stays put.
+    #[tokio::test]
+    async fn a_file_inside_the_type_folder_is_already_filed() {
+        let (root, downloads) = standard_folder_sandbox("standard-placed");
+        std::fs::write(downloads.join("zip/old.zip"), b"x").expect("file");
+        let options = ClusterOptions {
+            destination: DestinationBase::Directory(downloads.clone()),
+            recursive: true,
+            ..ClusterOptions::default()
+        };
+
+        let plan = plan(&downloads, &options, &FixedName("never-asked"))
+            .await
+            .expect("plan");
+        let placed: Vec<String> = plan
+            .already_placed
+            .iter()
+            .filter_map(|member| {
+                member
+                    .source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .collect();
+        assert_eq!(placed, vec!["old.zip".to_string()]);
+        assert_eq!(plan.groups[0].directory, downloads.join("zip"));
+        assert_eq!(
+            plan.groups[0].members.len(),
+            1,
+            "only the zip at the kind root is planned"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An extension with no type folder files flat into the kind root, where the
+    /// file already is, so it stays put (the pre-#29 behaviour for that case).
+    #[tokio::test]
+    async fn an_untyped_folder_still_reports_the_kind_root_as_filed() {
+        let (root, downloads) = standard_folder_sandbox("standard-untyped");
+        std::fs::write(downloads.join("README"), b"x").expect("file");
+        let options = ClusterOptions {
+            destination: DestinationBase::Directory(downloads.clone()),
+            ..ClusterOptions::default()
+        };
+
+        let plan = plan(&downloads, &options, &FixedName("never-asked"))
+            .await
+            .expect("plan");
+        let placed: Vec<String> = plan
+            .already_placed
+            .iter()
+            .filter_map(|member| {
+                member
+                    .source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .collect();
+        assert_eq!(placed, vec!["README".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
