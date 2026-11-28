@@ -420,7 +420,7 @@ CROSS-CHECK: PASS
 
 ```
 $ kaseifu-bench check-index
-corpus root: /Users/bookair18/Documents/kaseifu-benchmark/workspace/scattered
+corpus root: $HOME/Documents/kaseifu-benchmark/workspace/scattered
 documents: 0 (corpus present: false)
 macOS: 26.4.1 (build 25E253) aarch64
 spotlight indexing: Some(true) / mdutil volume root: /: Indexing enabled. / data volume: /System/Volumes/Data: Indexing enabled.

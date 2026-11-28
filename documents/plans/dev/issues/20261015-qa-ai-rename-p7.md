@@ -18,7 +18,7 @@ QA 方式: 本環境に `/qa` スキルが無いため、`.github/agents/qa.agen
 | 新モジュールの副作用 | `grep -cE "fs::(write|remove_file|remove_dir|rename|copy)|File::create"` | `src/context/directory.rs` の実装部 0（全 12 件は `#[cfg(test)]` 内）、`src/rename/directory.rs` の実装部 0（全 3 件はテスト内） |
 | 追加行の書き込み呼び出し | `git diff -U0` の追加行を目視 | すべて `src/rename/{service,validate}.rs` の `#[cfg(test)]` 内。実装部に新しい書き込みなし |
 | テストの隔離 | v096 / 新規単体の書き込み先を `grep` | `std::env::temp_dir()` 配下（`work_dir(tag)`）と CLI の隔離 `HOME` のみ。`OperationHistory::open_in_memory` 21 箇所、実 journal を使うテスト 0 |
-| 実ユーザーパス | 追加行・新規ファイルで `/Users/bookair18`、`/home/` を `grep` | 0 件（拒否規則のテストにある `/Users/test/...` は文字列であり、実パスを読まない） |
+| 実ユーザーパス | 追加行・新規ファイルで `/Users/<user>`、`/home/` を `grep` | 0 件（拒否規則のテストにある `/Users/test/...` は文字列であり、実パスを読まない） |
 | 出力の ASCII / em dash | 追加行と新規ソースで `—` を `grep` | 0 件。CLI の guidance / help は ASCII（v096 の CLI テスト + 既存 v070 の全 help 走査が PASS） |
 | 内部語の漏れ | `cargo test --test v070_zero_config_p1_help_test` | PASS（`rename --help` を含む全 help 面を自動走査。`Phase` / `TargetKind` / `DirectoryFacts` などの漏れなし） |
 | JSON の互換性 | 実機 `--format json` + v096 | 既存 10 キーを保持し `directory` を追加（null を含めてキー集合は常に 11）。削除・型変更なし |

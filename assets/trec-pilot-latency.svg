@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="552" viewBox="0 0 920 552" role="img" aria-labelledby="chartTitle chartDesc">
+  <title id="chartTitle">TREC Robust04-derived D2D pilot: per-input latency by method</title>
+  <desc id="chartDesc">Horizontal grouped bar chart on a log scale of mean and p95 per-input latency in milliseconds over the 100 condition-A inputs. Random mean 4.0, p95 7.0. Kaseifu Discovery 228.8, 265.0. Jev 107.5, 173.0. TF-IDF 83.7, 104.0. Spotlight 491.0, 1082.0. BM25 1473.0, 2463.0. Latency was measured at one corpus size only; multi-corpus-size latency was not measured.</desc>
+
+  <rect width="920" height="552" fill="#ffffff"/>
+  <text x="32" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="700" fill="#10232e">TREC Robust04-derived D2D pilot: per-input latency</text>
+  <text x="32" y="70" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#55636d">100 inputs · condition A (flat, docno) · log scale · lower is better</text>
+  <rect x="32" y="89" width="18" height="10" rx="1" fill="#0072b2"/>
+  <text x="58" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">mean</text>
+  <rect x="116" y="89" width="18" height="10" rx="1" fill="#56b4e9"/>
+  <text x="142" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">p95</text>
+  <text x="206" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">log scale, 1–5000 ms</text>
+  <g stroke="#e1e7eb" stroke-width="1">
+    <line x1="214.0" y1="135" x2="214.0" y2="462"/>
+    <line x1="357.3" y1="135" x2="357.3" y2="462"/>
+    <line x1="500.6" y1="135" x2="500.6" y2="462"/>
+    <line x1="643.8" y1="135" x2="643.8" y2="462"/>
+    <line x1="744.0" y1="135" x2="744.0" y2="462"/>
+  </g>
+  <line x1="214" y1="462" x2="744" y2="462" stroke="#aebcc5" stroke-width="1.5"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#6b7a83" text-anchor="middle">
+    <text x="214.0" y="482">1 ms</text>
+    <text x="357.3" y="482">10 ms</text>
+    <text x="500.6" y="482">100 ms</text>
+    <text x="643.8" y="482">1000 ms</text>
+    <text x="744.0" y="482">5000 ms</text>
+  </g>
+  <text x="770" y="131" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#6b7a83">mean / p95 (ms)</text>
+  <text x="198" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">Random</text>
+  <rect x="214" y="148" width="86.3" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="164" width="121.1" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">4 / 7</text>
+  <text x="198" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">Kaseifu Discovery</text>
+  <rect x="214" y="198" width="338.1" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="214" width="347.2" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">228.8 / 265</text>
+  <text x="198" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">Jev (body rerank)</text>
+  <rect x="214" y="248" width="291.1" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="264" width="320.7" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">107.5 / 173</text>
+  <text x="198" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">TF-IDF</text>
+  <rect x="214" y="298" width="275.5" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="314" width="289.0" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">83.7 / 104</text>
+  <text x="198" y="370" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">Spotlight</text>
+  <rect x="214" y="348" width="385.6" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="364" width="434.8" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="370" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">491 / 1082</text>
+  <text x="198" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1b2b36" text-anchor="end">BM25</text>
+  <rect x="214" y="398" width="454.0" height="13" rx="2" fill="#0072b2"/>
+  <rect x="214" y="414" width="485.9" height="13" rx="2" fill="#56b4e9"/>
+  <text x="770" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#1b2b36">1473 / 2463</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#55636d">
+    <text x="32" y="500">Per-input wall time over the 100 condition-A inputs, measured on the 4-vCPU guest; absolute values are environment-specific.</text>
+    <text x="32" y="520">Host cross-check of the body-only methods (identical retrieval metrics): BM25 mean 1557 ms, TF-IDF 87.7 ms, random 2.8 ms.</text>
+    <text x="32" y="540">One corpus size only (528,155 documents): latency across other corpus sizes was not measured.</text>
+  </g>
+</svg>

@@ -9,7 +9,7 @@
 ## Objective (as requested)
 
 Add a function that emits skill files, referring to
-`/Users/bookair18/OS/home/Codes/github.com/routeflags/netloom`'s
+`$HOME/OS/home/Codes/github.com/routeflags/netloom`'s
 `netloom skill install` / `skill check` family.
 
 ## What changed

@@ -4,7 +4,7 @@
 - milestone: M3 - Workflow semantics
 - next owner: implementer
 - blocker: actionable
-- 出典: シナリオA実測（`/Users/bookair18/Desktop/stash`、2026-11-09）。オーナー判断により今回のリリース必須修正にはしない
+- 出典: シナリオA実測（`~/Desktop/stash`、2026-11-09）。オーナー判断により今回のリリース必須修正にはしない
 - 優先度: 低（実データを変更せず、失敗は安全側）
 
 ## 現状
@@ -12,7 +12,7 @@
 `cluster <dir>` は「直下に regular file がない」と即エラー終了する。
 
 ```text
-Error: no files to cluster directly under /Users/bookair18/Desktop/stash
+Error: no files to cluster directly under $HOME/Desktop/stash
 （exit 1）
 ```
 

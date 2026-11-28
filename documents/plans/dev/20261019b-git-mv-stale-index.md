@@ -65,7 +65,7 @@ mdfind query: 'Markdown ai text generated'
 Spotlight raw results: 744
 SimilarFile candidates (after dedup + filter): 576
 Candidate destinations: 459 (returned 50)
-D1 /Users/bookair18/OS/home/Codes/github.com/routeflags/seo-operations
+D1 $HOME/OS/home/Codes/github.com/routeflags/seo-operations
    score=1.00  reasons: found 1 items / established: ~14 days /
    exact normalized filename / extension: md / match: ai, generated, text
 ```

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="580" viewBox="0 0 920 580" role="img" aria-labelledby="chartTitle chartDesc">
+  <title id="chartTitle">TREC Robust04-derived D2D pilot: Candidate Hit@K by method</title>
+  <desc id="chartDesc">Line chart of Candidate Hit@K at K = 1, 5, 10, 20, 50 and 100 over the same 100 qrels-derived inputs, seed 42, condition A (flat layout, docno file names), candidate depth 100. BM25: 44, 65, 72, 81, 89, 93 percent. TF-IDF: 40, 60, 68, 71, 82, 84 percent. Spotlight: 16, 26, 33, 40, 44, 46 percent. Random and Kaseifu Discovery: 0 percent at every K. Jev: 0, 4, 5, 5, 5, 5 percent, eligible on 71 of 100 inputs.</desc>
+
+  <rect width="920" height="580" fill="#ffffff"/>
+  <text x="32" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="700" fill="#10232e">TREC Robust04-derived D2D pilot: Candidate Hit@K by method</text>
+  <text x="32" y="70" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#55636d">100 qrels-derived inputs · seed 42 · condition A (flat, docno) · candidate depth K = 100 · higher is better</text>
+  <line x1="32" y1="94" x2="50" y2="94" stroke="#0072b2" stroke-width="3"/>
+  <text x="58" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">BM25</text>
+  <line x1="168" y1="94" x2="186" y2="94" stroke="#009e73" stroke-width="3"/>
+  <text x="194" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">TF-IDF</text>
+  <line x1="300" y1="94" x2="318" y2="94" stroke="#e69f00" stroke-width="3"/>
+  <text x="326" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">Spotlight</text>
+  <line x1="32" y1="118" x2="50" y2="118" stroke="#8c8c8c" stroke-width="3"/>
+  <text x="58" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">Random</text>
+  <line x1="150" y1="118" x2="168" y2="118" stroke="#cc79a7" stroke-width="3" stroke-dasharray="7 4"/>
+  <text x="176" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">Kaseifu Discovery</text>
+  <line x1="330" y1="118" x2="348" y2="118" stroke="#d55e00" stroke-width="3"/>
+  <text x="356" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#55636d">Jev (body rerank)</text>
+  <g stroke="#e1e7eb" stroke-width="1">
+    <line x1="84" y1="430.0" x2="724" y2="430.0"/>
+    <line x1="84" y1="365.0" x2="724" y2="365.0"/>
+    <line x1="84" y1="300.0" x2="724" y2="300.0"/>
+    <line x1="84" y1="235.0" x2="724" y2="235.0"/>
+    <line x1="84" y1="170.0" x2="724" y2="170.0"/>
+    <line x1="84.0" y1="170" x2="84.0" y2="430"/>
+    <line x1="212.0" y1="170" x2="212.0" y2="430"/>
+    <line x1="340.0" y1="170" x2="340.0" y2="430"/>
+    <line x1="468.0" y1="170" x2="468.0" y2="430"/>
+    <line x1="596.0" y1="170" x2="596.0" y2="430"/>
+    <line x1="724.0" y1="170" x2="724.0" y2="430"/>
+  </g>
+  <line x1="84" y1="430" x2="724" y2="430" stroke="#aebcc5" stroke-width="1.5"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#6b7a83" text-anchor="end">
+    <text x="74" y="434.0">0%</text>
+    <text x="74" y="369.0">25%</text>
+    <text x="74" y="304.0">50%</text>
+    <text x="74" y="239.0">75%</text>
+    <text x="74" y="174.0">100%</text>
+  </g>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#6b7a83" text-anchor="middle">
+    <text x="84.0" y="452">K=1</text>
+    <text x="212.0" y="452">K=5</text>
+    <text x="340.0" y="452">K=10</text>
+    <text x="468.0" y="452">K=20</text>
+    <text x="596.0" y="452">K=50</text>
+    <text x="724.0" y="452">K=100</text>
+  </g>
+  <polyline points="84.0,315.6 212.0,261.0 340.0,242.8 468.0,219.4 596.0,198.6 724.0,188.2" fill="none" stroke="#0072b2" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="84.0" cy="315.6" r="3.3" fill="#0072b2"/>
+  <circle cx="212.0" cy="261.0" r="3.3" fill="#0072b2"/>
+  <circle cx="340.0" cy="242.8" r="3.3" fill="#0072b2"/>
+  <circle cx="468.0" cy="219.4" r="3.3" fill="#0072b2"/>
+  <circle cx="596.0" cy="198.6" r="3.3" fill="#0072b2"/>
+  <circle cx="724.0" cy="188.2" r="3.3" fill="#0072b2"/>
+  <polyline points="84.0,326.0 212.0,274.0 340.0,253.2 468.0,245.4 596.0,216.8 724.0,211.6" fill="none" stroke="#009e73" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="84.0" cy="326.0" r="3.3" fill="#009e73"/>
+  <circle cx="212.0" cy="274.0" r="3.3" fill="#009e73"/>
+  <circle cx="340.0" cy="253.2" r="3.3" fill="#009e73"/>
+  <circle cx="468.0" cy="245.4" r="3.3" fill="#009e73"/>
+  <circle cx="596.0" cy="216.8" r="3.3" fill="#009e73"/>
+  <circle cx="724.0" cy="211.6" r="3.3" fill="#009e73"/>
+  <polyline points="84.0,388.4 212.0,362.4 340.0,344.2 468.0,326.0 596.0,315.6 724.0,310.4" fill="none" stroke="#e69f00" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="84.0" cy="388.4" r="3.3" fill="#e69f00"/>
+  <circle cx="212.0" cy="362.4" r="3.3" fill="#e69f00"/>
+  <circle cx="340.0" cy="344.2" r="3.3" fill="#e69f00"/>
+  <circle cx="468.0" cy="326.0" r="3.3" fill="#e69f00"/>
+  <circle cx="596.0" cy="315.6" r="3.3" fill="#e69f00"/>
+  <circle cx="724.0" cy="310.4" r="3.3" fill="#e69f00"/>
+  <polyline points="84.0,430.0 212.0,430.0 340.0,430.0 468.0,430.0 596.0,430.0 724.0,430.0" fill="none" stroke="#8c8c8c" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="84.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <circle cx="212.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <circle cx="340.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <circle cx="468.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <circle cx="596.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <circle cx="724.0" cy="430.0" r="3.3" fill="#8c8c8c"/>
+  <polyline points="84.0,430.0 212.0,430.0 340.0,430.0 468.0,430.0 596.0,430.0 724.0,430.0" fill="none" stroke="#cc79a7" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7 4"/>
+  <circle cx="84.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <circle cx="212.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <circle cx="340.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <circle cx="468.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <circle cx="596.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <circle cx="724.0" cy="430.0" r="3.3" fill="#cc79a7"/>
+  <polyline points="84.0,430.0 212.0,419.6 340.0,417.0 468.0,417.0 596.0,417.0 724.0,417.0" fill="none" stroke="#d55e00" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="84.0" cy="430.0" r="3.3" fill="#d55e00"/>
+  <circle cx="212.0" cy="419.6" r="3.3" fill="#d55e00"/>
+  <circle cx="340.0" cy="417.0" r="3.3" fill="#d55e00"/>
+  <circle cx="468.0" cy="417.0" r="3.3" fill="#d55e00"/>
+  <circle cx="596.0" cy="417.0" r="3.3" fill="#d55e00"/>
+  <circle cx="724.0" cy="417.0" r="3.3" fill="#d55e00"/>
+  <text x="733" y="192.2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#0072b2">93%</text>
+  <text x="733" y="215.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#009e73">84%</text>
+  <text x="733" y="314.4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#e69f00">46%</text>
+  <text x="733" y="421.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#d55e00">5%</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#55636d">
+    <text x="32" y="500">Candidate Hit@K = share of evaluated inputs with at least one judged-relevant document in the top K — not conventional Recall@K.</text>
+    <text x="32" y="520">Random and Kaseifu Discovery stay at 0.00 at every K; Jev (eligible on 71 of 100 inputs) is 0.00 at K=1 and 0.04–0.05 from K=5, with at most 20 candidates offered.</text>
+    <text x="32" y="540">BM25 and TF-IDF score every corpus document positive, so their candidate set is all 528,154 and top-K is a slice of it.</text>
+    <text x="32" y="560">Condition A only: Spotlight and Kaseifu for conditions B–D were not measurable after the Spotlight index was lost.</text>
+  </g>
+</svg>

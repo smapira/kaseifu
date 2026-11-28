@@ -4,7 +4,7 @@
 - milestone: M3 - Workflow semantics
 - next owner: implementer（ただし設計はオーナー判断待ち）
 - blocker: 閾値と探索深さの裏付けデータが不足
-- 出典: #27 / #28 のシナリオA実測（`/Users/bookair18/Desktop/stash`、130 ファイル、2026-11-09）と、オーナーの「今回は既定に入れない」判断
+- 出典: #27 / #28 のシナリオA実測（`~/Desktop/stash`、130 ファイル、2026-11-09）と、オーナーの「今回は既定に入れない」判断
 - 優先度: 低（既定の挙動を変えずに opt-in で追加できる）
 
 ## 現状
