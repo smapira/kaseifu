@@ -144,7 +144,8 @@ stays where it is and is reported as `ungrouped` (a measured Desktop folder:
 130 files by default, 62 with `--create-dir` and most types one file each).
 A leading `~` in <dir> or `--to` means the home directory, so a
 quoted `--to "~/Archive"` does not create a folder named `~` (`~someone` is
-left to the shell). A file already under its standard folder is listed as
+left to the shell). A file already in the folder it would be filed into - its
+type folder, or its standard folder when there is no type folder - is listed as
 `already in the destination`. Membership is decided without a model (type and
 name tokens); the model only picks a folder name among deterministic candidates,
 and the command works with no key and no network (the type-based name is used).
@@ -184,11 +185,20 @@ reason = "content filed under a site folder belongs to that site"
 angle form in a destination: `{site}` there would be a literal directory name
 and is refused). `match_glob` must match the whole path, and `match_contains`
 (optional) requires its strings to appear in the same relative path - directory
-names and the file name, never the file body. The report names the rule (the
-`rule` object in `--format json`). A rule destination must exist, must not
-collide and must stay inside the workspace that holds the policy file, and
-kaseifu never writes that file. `--to` and `--select` still win over a rule; a
-rule the owner committed is a decision, not a suggestion, so report it instead
+names and the file name, never the file body. `match_text_contains` (optional,
+one literal string) adds the file's own text as one more AND condition: it is
+opt-in per rule, so a rule without it reads nothing; only UTF-8 plain text and
+Markdown (`.txt`, `.md`, `.markdown`) are read, the match is a case-sensitive
+substring, and PDF, images, video and OCR are out of scope. A file that cannot
+be read (unsupported format, unreadable, over 1 MiB, empty) makes the rule miss -
+it never falls back to the path alone. The text is read at most once per decision
+and never printed: the report shows the rule, its pattern, the destination and
+the `reason`, so put the content condition in `reason`. An older kaseifu refuses
+a policy that sets the field (unknown key) and moves nothing. The report names
+the rule (the `rule` object in `--format json`). A rule destination must exist,
+must not collide and must stay inside the workspace that holds the policy file,
+and kaseifu never writes that file. `--to` and `--select` still win over a rule;
+a rule the owner committed is a decision, not a suggestion, so report it instead
 of overriding it.
 
 ## Naming a file or folder

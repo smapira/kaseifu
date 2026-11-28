@@ -283,8 +283,9 @@ type folder, and the file goes **flat into its standard folder**
 (`~/Documents/noto-a.ttf`). Its extension still names the group, so `.xlsx` lands
 in `~/Documents/xlsx/` when that folder exists and in `~/Documents/` when it does
 not. A kind whose standard folder does not exist is an error that names the
-path and asks for `--create-dir`; nothing moves. A file that already sits under
-its standard folder is left where it is and listed as
+path and asks for `--create-dir`; nothing moves. A file that already sits in the
+folder it would be filed into - its type folder when that exists, its standard
+folder otherwise - is left where it is and listed as
 `already in the destination`.
 
 A type is a chain of one folder: the extension under the standard folder. A run
@@ -483,6 +484,34 @@ match_glob = "content/cannabis-rescheduling-hearing-2026/**"
 destination = "sites/thch-vape/content/"
 reason = "this project is commissioned for thch-vape"
 ```
+
+If the project is only recognisable from the document's own words, one rule can
+opt in to reading the file: `match_text_contains` takes one literal string that
+the text must contain. It is an extra condition, so the pattern (and any
+`match_contains`) still has to match first, and a rule without the field reads
+nothing at all:
+
+```toml
+[[rule]]
+name = "hearing-blog-to-thch-vape"
+match_glob = "content/cannabis-rescheduling-hearing-2026/**"
+match_text_contains = "commissioned for thch-vape"
+destination = "sites/thch-vape/content/"
+reason = "this project is commissioned for thch-vape"
+```
+
+The text condition is deliberately narrow. It applies to UTF-8 plain text and
+Markdown only (`.txt`, `.md`, `.markdown`); PDF, images and video are not read,
+and OCR is not involved. The comparison is a case-sensitive literal substring -
+no trimming, case folding or Unicode normalisation. A file it cannot read (an
+unsupported format, an unreadable file, one larger than 1 MiB, an empty one)
+means the rule does not match: it never falls back to the pattern alone, and the
+next rule is tried. The file is read at most once per decision, and the text is
+never printed, logged or reported - the output still shows the rule, its pattern,
+the destination and the `reason` you wrote, so say in `reason` that the content
+condition is what decides it. A kaseifu that predates this field refuses a policy
+that uses it (unknown key) and moves nothing, so upgrade every machine that runs
+against the repository before committing the rule.
 
 Everything a rule may do stays bounded like a classifier move: the destination
 must already exist, must not be a folder kaseifu never moves into
@@ -1004,6 +1033,9 @@ The document corpus comes from NIST (the qrels are public). When a dataset is
 missing the harness stops and says so; it never fabricates or substitutes data,
 and it only ever reads the corpus.
 
+The 100-input pilot that compares methods on this harness is charted in
+[TREC benchmark pilot](#trec-benchmark-pilot).
+
 The same binary carries the Phase 9 measurements (`kaseifu-bench perf`): the
 FFI round trip, one generation per call with and without a reused inference
 session, whether reuse bleeds one file into the next, folder sampling cost, a
@@ -1017,6 +1049,81 @@ cargo build --release --bin kaseifu-bench
 ./target/release/kaseifu-bench perf --generations 5 --reuse-session --bleed
 ./target/release/kaseifu-bench perf --video ~/Movies/clip.mov
 ```
+
+## TREC benchmark pilot
+
+The first chart compares related-document ranking by Hit@1: the share of
+evaluated inputs whose top pick is a judged-relevant document. All six systems
+ran on the same **condition-A** workspace — one flat directory with the
+document's `DOCNO` as the file name — over the 100-input, seed-42 qrels-derived
+D2D pilot at candidate depth `K = 100`; Spotlight and the Jev rerank used the
+top 20 candidates.
+
+The four-condition scatter matrix also covers a 100-directory layout (B, D) and
+opaque file names (C, D). BM25, TF-IDF and Random produced byte-identical
+candidate sets on all four conditions, but Spotlight, Kaseifu Discovery and Jev
+could only be measured on condition A: the host Spotlight index was erased
+mid-run and the test VM holds a single condition-A workspace. The table below
+is therefore a condition-A result, not an A–D average. See the
+[aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
+for the gate timeline, the per-K comparison and the measured costs.
+
+![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Random 0%, Kaseifu Discovery 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
+
+Each bar is the share of the 100 inputs whose first result was a known
+qrels-derived positive. Kaseifu Discovery's 0% means no first result matched a
+known positive; its Candidate Hit@100 was also 0, with candidates returned for
+24 inputs and none for 76. This is a Discovery-stage result, not a test of
+Kaseifu's full destination decision.
+
+| Method | Hit@1 | Percent | Information source |
+|---|---:|---:|---|
+| BM25 | 0.44 | 44% | Input and corpus body text |
+| TF-IDF | 0.40 | 40% | Input and corpus body text (cosine similarity) |
+| Spotlight | 0.16 | 16% | Body terms against the Spotlight index |
+| Random | 0.00 | 0% | One seeded draw; no text |
+| Kaseifu Discovery | 0.00 | 0% | File name and metadata terms over Spotlight candidates |
+| Jev | 0.00 | 0% | Target `<TEXT>` body; reranks the Spotlight top-20 candidates |
+
+- **Sample:** 100 inputs from the frozen D2D manifest, seed 42, candidate depth
+  `K = 100`. Ground truth is qrels-derived positive judgments; unjudged
+  documents are not counted as negative.
+- **Information sources differ** (table, right column): BM25 and TF-IDF read
+  corpus bodies, Spotlight queries its own full-text index, Kaseifu Discovery
+  sees file names and metadata, and Jev reranks a Spotlight candidate set. These
+  are end-to-end pipeline results, not retrieval quality under equal
+  information, and this is an exploratory pilot, not full-population
+  performance. BM25 and TF-IDF read body text only and Random draws without
+  text, so all three produced byte-identical candidate sets across the four A–D
+  scatter conditions (verified by sidecar hash); only condition A is charted.
+- **Jev eligibility:** the run was eligible on 71 of 100 inputs (those with a
+  non-empty Spotlight top-20 candidate set). It returned `NONE` on 64 of the 71
+  requests and never failed; the live run reported 189,287 input tokens and
+  $0.007950054 of actual cost.
+- **Empty candidate sets:** Kaseifu Discovery produced no candidate for 76 of
+  100 inputs (coverage 0.24) and Spotlight for 29 (coverage 0.71).
+
+Candidate Hit@K shows how deep the first judged-relevant document sits; BM25 and
+TF-IDF score every corpus document positive, so their top-K is a slice of the
+whole corpus, while Jev can offer at most 20 candidates.
+
+![Line chart of Candidate Hit@K at K = 1, 5, 10, 20, 50 and 100 on the condition-A pilot: BM25 44-93%, TF-IDF 40-84%, Spotlight 16-46%, Random and Kaseifu Discovery 0%, Jev 0-5%.](assets/trec-pilot-candidate-hitk.svg)
+
+Each point is the share of inputs with at least one known positive in the first
+K candidates. Higher values mean a positive appeared within a shorter candidate
+list; this is Candidate Hit@K, not conventional Recall@K. Jev stops at K=20
+because it receives at most 20 candidates.
+
+Per-input latency on the same condition-A run, log scale. Latency was measured
+at one corpus size only (528,155 documents) and on a 4-vCPU test VM; this is not
+a scaling curve and the absolute values are environment-specific.
+
+![Grouped horizontal bar chart on a log scale of mean and p95 per-input latency: random 4/7 ms, Kaseifu Discovery 228.8/265 ms, Jev 107.5/173 ms, TF-IDF 83.7/104 ms, Spotlight 491/1082 ms, BM25 1473/2463 ms.](assets/trec-pilot-latency.svg)
+
+For each system, the two bars show mean and p95 time per input; lower is
+faster. The log scale means equal visual distances represent ratios, not equal
+millisecond increments. These measurements are from one 528,155-document corpus
+on a 4-vCPU test VM, not a multi-size scaling comparison.
 
 ## Safety
 

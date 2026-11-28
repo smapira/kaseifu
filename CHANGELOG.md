@@ -5,6 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A repository policy rule can opt in to the file's own text (issue #41).**
+  `match_text_contains` takes one literal string and adds it to the rule's
+  conditions: `match_glob` (and any `match_contains`) must still match first, so
+  a rule only looks at the body once its path already fits. It is opt-in per
+  rule - a policy that never uses the field performs no I/O, exactly as before.
+  The text condition is deliberately narrow: UTF-8 plain text and Markdown only
+  (`.txt`, `.md`, `.markdown`), a case-sensitive substring with no trimming or
+  Unicode normalisation, at most 1 MiB, and no PDF, image, video or OCR support.
+  A file that cannot be read is a non-match rather than a path-only match, so the
+  next rule is tried and a wrong destination is never used silently. The body is
+  read at most once per decision and never printed: the report keeps the rule
+  label, pattern, destination and the author's `reason`, so the policy says in
+  `reason` that the content condition decides it. A kaseifu that predates the
+  field refuses the policy (unknown key) and moves nothing.
+  `tests/v125_repo_policy_content_test.rs`.
+
+### Fixed
+
+- **Benchmark artifacts name documents, so they are owner-only (issue #36).**
+  The run JSON, the per-input CSV and the candidate sidecar were written with
+  `std::fs::write`, leaving them `0644` under the usual umask even though they
+  name source and predicted doc ids; only the payloads were `0600`. Every run
+  artifact now goes through one helper that sets `0600`, tightens a file an
+  earlier version left loose before replacing it, and creates `runs/` as `0700`.
+  Confirmed against a real run: `runs/candidates-spotlight-*.json` was `0644`.
+- **A `--jev-*` flag outside `--system jev` is a usage error (issue #37).**
+  `--jev-dry-run` with `--jev-live`, and `--jev-preflight` without `--jev-live`
+  or with `--jev-dry-run`, are refused by clap; a Jev flag given to another
+  system is refused before anything is read, naming every flag and the system.
+- **A docno cannot break the Spotlight probe (issue #38).** The gate built
+  `kMDItemFSName == "<name>"` from the scattered file name without escaping, and
+  the scatter step allowed `"`, so a docno could end the query literal and change
+  what the gate looked at. Query literals are escaped in one place and the
+  scatter name check now refuses `"` alongside `\\`, `:` and the separators.
+- **`--format json` keeps stdout for the document (issue #34).** The run
+  diagnostics (gate, auth, model, payload, preflight, each live call, the
+  summary) and the text report went to stdout, so `kaseifu-bench run ... --format
+  json` could not be parsed as one JSON document. They now go through one
+  channel that writes to stderr in JSON mode and to stdout in text mode; the
+  document is still written to stdout exactly once.
+- **`<TEXT>` body extraction and `JevLiveInput`'s `Debug` say what they do
+  (issue #40).** The doc comment claimed no `<HEADLINE>` could reach a body,
+  which only holds when the headline sits beside `<TEXT>`; inner markup is
+  returned as written and a nested `<TEXT>` is not tracked. The comment now
+  states the real guarantee, and tests pin the nested and inner-markup shapes.
+  `JevLiveInput`'s `Debug` printed the per-document id and the whole context; it
+  now prints only the payload size and digest, the payload mode and the
+  candidate count.
+- **`tools/trec` containment folds case in one place (issue #39).** The
+  repository guard compared raw strings while the output guard compared
+  `casefold`ed ones, so on APFS a path spelled with different capitalisation
+  could pass the repository check. Both now use one helper.
+- **A benchmark test fixture no longer collides with itself.** Two unit tests
+  shared `kaseifu-bench-lossy-<pid>` in the temp directory, so one deleted the
+  other's files and the suite failed intermittently.
+
+- **`cluster` files the files that sit directly in a standard folder (issue #29).**
+  The already-filed test asked about the kind root (`~/Downloads`), not the folder
+  the file would land in (`~/Downloads/<extension>`), so every file directly under
+  a standard folder counted as "already in the destination" and never moved: on the
+  owner's real `~/Downloads` four zips stayed put although `~/Downloads/zip`
+  existed, and `cluster ~/Documents` / `cluster ~/Pictures` were no-ops. A member
+  now counts as already filed only when it is inside the folder it would move into
+  - the type folder, or the kind root itself for a group nothing types, which keeps
+  the old answer for untyped files. `--recursive` on a standard folder therefore
+  gathers from its subdirectories instead of doing nothing. `tests/v124_cluster_placed_test.rs`.
+
 ## [0.16.0] - 2026-11-10
 
 > **Breaking for `cluster`.** Up to v0.15.0 a run created `<dir>/<name>/`
