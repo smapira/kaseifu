@@ -5,9 +5,9 @@
 #
 # Steps: rustfmt, Clippy (-D warnings), cargo test, complexity analysis
 # (rust-code-analysis-cli + scripts/complexity_report.py), report self-test,
-# best-effort coverage. Every step keeps its exit code, failures are
-# aggregated, remaining checks still run, and a final summary decides
-# OVERALL PASS/FAIL. Exit 0 on pass, 1 on failure.
+# TREC ingest tool tests, best-effort coverage. Every step keeps its exit code,
+# failures are aggregated, remaining checks still run, and a final summary
+# decides OVERALL PASS/FAIL. Exit 0 on pass, 1 on failure.
 #
 # Complexity tool setup (once):
 #   cargo install rust-code-analysis-cli --version 0.0.25 --locked
@@ -119,7 +119,14 @@ else
     record "report-tests" "FAIL" "self-test failure (see $LOG_DIR/report-selftest.log)" y
 fi
 
-# 7. Coverage: report-only, never gates (cargo-llvm-cov staged rollout per plan).
+# 7. TREC ingest tool tests (Python standard library only; synthetic archives).
+if run_step "$LOG_DIR/trec-ingest-tests.log" python3 -m unittest discover -s tools/trec/tests -p 'test_*.py'; then
+    record "trec-ingest-tests" "PASS" "ingest_trec_shards tests green" y
+else
+    record "trec-ingest-tests" "FAIL" "ingest_trec_shards failure (see $LOG_DIR/trec-ingest-tests.log)" y
+fi
+
+# 8. Coverage: report-only, never gates (cargo-llvm-cov staged rollout per plan).
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
     if [ -z "${LLVM_COV:-}" ]; then
         # Non-rustup toolchains ship no llvm-tools; fall back to Xcode's.
