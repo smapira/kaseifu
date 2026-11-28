@@ -19,6 +19,13 @@
 //! `destination = "sites/<site>/content/"`; the capture is written with angle
 //! brackets there - `{site}` would be a literal directory name and is refused);
 //! `match_contains` is the optional filter for a site the path does not name.
+//!
+//! An optional `match_text_contains` lets one rule use the candidate file's own
+//! text as evidence (issue #41). It is opt-in per rule: a rule without it reads
+//! nothing. Only UTF-8 plain text and Markdown are supported, the value is one
+//! literal string matched case-sensitively, and a format it cannot read makes the
+//! rule miss - never a path-only match. PDF, images, video and OCR are out of
+//! scope for this first implementation.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -47,6 +54,16 @@ pub(super) struct RuleEntry {
     /// Substrings the same relative path must contain (all of them).
     #[serde(default)]
     pub match_contains: Option<OneOrMany>,
+    /// One literal string the file's own text must contain.
+    ///
+    /// Only a rule that sets this reads text (issue #41): a rule without the
+    /// field never opens the candidate file, so an existing policy keeps its
+    /// zero-I/O behaviour. Only UTF-8 plain text and Markdown are supported, a
+    /// format it cannot read makes the rule miss rather than fall back to its
+    /// path, and the value is matched literally (no trim, no case folding, no
+    /// Unicode normalisation).
+    #[serde(default)]
+    pub match_text_contains: Option<String>,
     /// Destination directory relative to the policy root.
     pub destination: String,
     /// Why the rule exists (shown in the proposal).

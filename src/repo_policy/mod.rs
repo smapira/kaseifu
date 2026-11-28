@@ -28,6 +28,55 @@
 //! path at all; a project that belongs to one site pins that destination in its
 //! own rule instead.
 //!
+//! # Content matching (issue #41)
+//!
+//! `match_text_contains` (optional; one literal string) lets a single rule use
+//! the candidate file's own text as one more condition:
+//!
+//! ```toml
+//! [[rule]]
+//! name = "hearing-notes-to-thch-vape"
+//! match_glob = "content/cannabis-rescheduling-hearing-2026/**"
+//! match_text_contains = "commissioned for thch-vape"
+//! destination = "sites/thch-vape/content/"
+//! reason = "this project is commissioned for thch-vape"
+//! ```
+//!
+//! The rules of that field, as decided in #41:
+//!
+//! - **Opt-in per rule.** A rule without it reads nothing: the reader is only
+//!   consulted after that rule's path conditions hold and only because the rule
+//!   asked. An existing policy keeps its zero-I/O behaviour exactly.
+//! - **AND with the path conditions.** `match_glob` stays required, and every
+//!   `match_contains` entry still has to appear; the text must also contain the
+//!   literal string. All conditions or no match.
+//! - **A literal, case-sensitive substring.** No trimming, case folding, token
+//!   boundaries or Unicode normalisation: the needle is compared byte-for-byte
+//!   against the decoded text.
+//! - **Plain text and Markdown only** (`.txt`, `.md`, `.markdown`, extension
+//!   compared case-insensitively). PDF, images, video and OCR are out of scope
+//!   here; another issue covers them. The bytes are read as UTF-8 with invalid
+//!   bytes replaced (the source file is untouched), which is what the body-
+//!   reading systems do too.
+//! - **A refused extraction is a non-match, never a path-only match.** An
+//!   unsupported format, an unreadable path, a path that is not a regular file
+//!   (a symbolic link is followed to its target), a file above
+//!   [`MATCH_TEXT_MAX_BYTES`] or an empty body all mean "this rule did not
+//!   match"; the next rule is tried and a path-only reading of the same rule
+//!   never happens.
+//! - **No body in diagnostics.** A hit reports the rule label, its pattern, the
+//!   destination and the author's `reason`, exactly as before; the text is
+//!   evidence for the decision and is never printed, logged or written. The
+//!   author who wants the output to explain a content match says so in `reason`.
+//! - **Read once per evaluation, no persistent cache.** One `evaluate` call
+//!   reads the file at most once even when several rules opt in, and keeps
+//!   nothing afterwards.
+//!
+//! A policy that sets the field cannot be read by a kaseifu that predates it:
+//! the parser rejects unknown keys, so an older binary fails to load the policy
+//! and moves nothing. That is the intended fail-closed behaviour; no schema
+//! version marker is involved.
+//!
 //! # Workspace
 //!
 //! The workspace of a file is the nearest directory at or above the file's own
@@ -51,6 +100,7 @@ mod glob;
 mod toml;
 
 use anyhow::{Context, Result, bail};
+use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 
 pub use glob::{Captures, Glob, Template};
@@ -75,6 +125,11 @@ pub struct Rule {
     pub match_glob: Glob,
     /// Substrings the relative path must contain (all of them, case-sensitive).
     pub match_contains: Vec<String>,
+    /// One literal substring the file's text must contain (case-sensitive).
+    ///
+    /// `None` for a rule that reads nothing: the only rules that open the
+    /// candidate file are the ones that set this (issue #41).
+    pub match_text_contains: Option<String>,
     /// Destination directory template, relative to the workspace root.
     pub destination: Template,
     /// Why the rule exists.
@@ -89,6 +144,11 @@ impl Rule {
             .unwrap_or_else(|| format!("rule #{}", self.index))
     }
 
+    /// Whether this rule reads the candidate file at all (issue #41).
+    pub fn reads_text(&self) -> bool {
+        self.match_text_contains.is_some()
+    }
+
     /// Compile and validate one `[[rule]]` table.
     fn compile(index: usize, entry: toml::RuleEntry) -> Result<Self> {
         let match_glob = Glob::compile(entry.match_glob.trim())
@@ -101,7 +161,15 @@ impl Rule {
             .match_contains
             .map(toml::OneOrMany::into_vec)
             .unwrap_or_default();
-        validate_contains(&match_contains)?;
+        validate_contains("match_contains", &match_contains)?;
+        // The needle is kept exactly as written (no trim): the comparison is
+        // literal. A value that is empty or only whitespace cannot say anything
+        // about a file, so it is a policy error rather than a silent no-match.
+        if let Some(needle) = entry.match_text_contains.as_deref()
+            && needle.trim().is_empty()
+        {
+            bail!("match_text_contains is empty; a rule that reads text needs a substring");
+        }
         Ok(Self {
             index,
             name: entry
@@ -110,13 +178,24 @@ impl Rule {
                 .filter(|name| !name.is_empty()),
             match_glob,
             match_contains,
+            match_text_contains: entry.match_text_contains,
             destination,
             reason: entry.reason.filter(|reason| !reason.trim().is_empty()),
         })
     }
 
-    /// True when this rule matches one relative path.
-    fn matches(&self, relative: &str) -> Option<Captures> {
+    /// True when this rule matches one file.
+    ///
+    /// The path conditions are tested first, so a rule that opts in to text
+    /// matching still reads nothing when its path already fails. Only then is
+    /// [`RuleText::read`] called, and only when the rule set
+    /// `match_text_contains` (issue #41): a rule without the field performs no
+    /// I/O at all.
+    ///
+    /// `None` means the rule does not match - including "the text could not be
+    /// read or is not a supported format". A refused extraction never degrades
+    /// into a path-only match.
+    fn matches(&self, file: &Path, relative: &str, text: &dyn RuleText) -> Option<Captures> {
         if !self
             .match_contains
             .iter()
@@ -124,7 +203,12 @@ impl Rule {
         {
             return None;
         }
-        self.match_glob.matches(relative)
+        let captures = self.match_glob.matches(relative)?;
+        let Some(needle) = self.match_text_contains.as_deref() else {
+            return Some(captures);
+        };
+        let body = text.read(file)?;
+        body.contains(needle).then_some(captures)
     }
 }
 
@@ -138,12 +222,111 @@ pub struct RepoPolicy {
 }
 
 impl RepoPolicy {
-    /// The first rule that matches `relative`, with its captures.
-    pub fn matching_rule(&self, relative: &str) -> Option<(&Rule, Captures)> {
-        self.rules
-            .iter()
-            .find_map(|rule| rule.matches(relative).map(|captures| (rule, captures)))
+    /// The first rule that matches `file`, with its captures.
+    ///
+    /// `file` is the candidate (absolute), `relative` its spelling under the
+    /// policy root, and `text` the reader a rule may opt into. The reader is
+    /// consulted only by a rule that sets `match_text_contains` and whose path
+    /// conditions already hold, and the same reader reuses the text it already
+    /// read, so a file behind several opted-in rules is read once.
+    pub fn matching_rule(
+        &self,
+        file: &Path,
+        relative: &str,
+        text: &dyn RuleText,
+    ) -> Option<(&Rule, Captures)> {
+        self.rules.iter().find_map(|rule| {
+            rule.matches(file, relative, text)
+                .map(|captures| (rule, captures))
+        })
     }
+}
+
+/// The body text a rule opted in to match (issue #41).
+///
+/// Implementations are only asked for a rule that sets `match_text_contains`
+/// and whose path conditions already hold, so a policy written the pre-#41 way
+/// performs no I/O. `None` means "this text is not available" - an unsupported
+/// format, an unreadable or oversized file, an empty body - and the rule that
+/// asked does not match rather than falling back to its path.
+///
+/// Implementations must not log the body or carry it into a report: the text is
+/// only evidence for the decision, and diagnostics name the rule and its author
+/// reason, never the body or a matched snippet.
+pub trait RuleText {
+    fn read(&self, file: &Path) -> Option<String>;
+}
+
+/// The largest file `match_text_contains` will read (1 MiB).
+///
+/// A rule is written about a committed note or document, so the cap keeps a
+/// stray large file from being read at all; a larger file simply does not match.
+/// The size is checked from metadata, before the file is opened.
+pub const MATCH_TEXT_MAX_BYTES: u64 = 1 << 20;
+
+/// Extensions this reader understands (lowercase, compared against the file's
+/// extension case-insensitively). Anything else is an unsupported format - PDF,
+/// images, video and OCR are out of scope for this first implementation (#41).
+const MATCH_TEXT_EXTENSIONS: [&str; 3] = ["txt", "md", "markdown"];
+
+/// The production reader: UTF-8 plain text and Markdown, read at most once per
+/// evaluation.
+///
+/// One `evaluate` call is about one file and several rules may opt in, so the
+/// text is kept in memory for the length of that call (no persistent cache, no
+/// invalidation to reason about). If the file key differs, the text is read
+/// again: the struct never answers for a file it was not asked about.
+#[derive(Default)]
+pub struct LocalRuleText {
+    loaded: RefCell<Option<(PathBuf, Option<String>)>>,
+}
+
+impl RuleText for LocalRuleText {
+    fn read(&self, file: &Path) -> Option<String> {
+        if let Some((known, body)) = self.loaded.borrow().as_ref()
+            && known == file
+        {
+            return body.clone();
+        }
+        let body = read_supported_text(file);
+        *self.loaded.borrow_mut() = Some((file.to_path_buf(), body.clone()));
+        body
+    }
+}
+
+/// Read one supported file, or `None` when it cannot be evidence.
+fn read_supported_text(file: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    if !supported_text_file(file) {
+        return None;
+    }
+    // Size first: an oversized file is refused from metadata, so its bytes are
+    // not read at all.
+    let metadata = std::fs::metadata(file).ok()?;
+    if !metadata.is_file() || metadata.len() > MATCH_TEXT_MAX_BYTES {
+        return None;
+    }
+    // The cap is enforced on the read as well, so a file that grew between the
+    // two calls (or a link repointed at a huge file) cannot be read past it: one
+    // byte over the limit means "not evidence" rather than a larger match.
+    let mut bytes: Vec<u8> = Vec::with_capacity(metadata.len() as usize + 1);
+    let mut reader = std::fs::File::open(file)
+        .ok()?
+        .take(MATCH_TEXT_MAX_BYTES + 1);
+    reader.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MATCH_TEXT_MAX_BYTES {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    (!body.is_empty()).then_some(body)
+}
+
+/// Whether a path carries an extension this reader can extract text from.
+fn supported_text_file(file: &Path) -> bool {
+    file.extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|extension| MATCH_TEXT_EXTENSIONS.contains(&extension.as_str()))
 }
 
 /// A rule that matched one file, with its destination already resolved.
@@ -249,7 +432,10 @@ pub fn evaluate(file: &Path, home: Option<&Path>) -> Result<Option<RuleMatch>> {
         return Ok(None);
     };
     let relative = relative.to_string_lossy().into_owned();
-    let Some((rule, captures)) = policy.matching_rule(&relative) else {
+    // One reader per evaluation: the file is read at most once even when
+    // several rules opt in, and nothing is kept beyond this call (#41).
+    let text = LocalRuleText::default();
+    let Some((rule, captures)) = policy.matching_rule(&source, &relative, &text) else {
         return Ok(None);
     };
     let resolved = root.join(rule.destination.expand(&captures));
@@ -329,12 +515,12 @@ fn describe_captures(match_glob: &Glob) -> String {
 }
 
 /// `match_contains` entries are non-empty substrings.
-fn validate_contains(match_contains: &[String]) -> Result<()> {
+fn validate_contains(field: &str, match_contains: &[String]) -> Result<()> {
     if let Some(empty) = match_contains
         .iter()
         .find(|needle| needle.trim().is_empty())
     {
-        bail!("match_contains has an empty entry `{empty}`");
+        bail!("{field} has an empty entry `{empty}`");
     }
     Ok(())
 }
@@ -356,6 +542,49 @@ mod tests {
         })
     }
 
+    /// A reader that fails the test the moment any rule asks for text. Used to
+    /// prove the no-I/O promise structurally instead of inferring it from the
+    /// output (issue #41 acceptance).
+    struct NoRead;
+
+    impl RuleText for NoRead {
+        fn read(&self, file: &Path) -> Option<String> {
+            panic!("a rule must not read text here: {}", file.display());
+        }
+    }
+
+    /// A reader that hands back a fixed body and counts how often it was asked.
+    struct Recorded {
+        body: Option<String>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Recorded {
+        fn new(body: Option<&str>) -> Self {
+            Self {
+                body: body.map(str::to_string),
+                calls: std::cell::Cell::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl RuleText for Recorded {
+        fn read(&self, _file: &Path) -> Option<String> {
+            self.calls.set(self.calls.get() + 1);
+            self.body.clone()
+        }
+    }
+
+    /// A fixed absolute file for the tests that keep the matcher pure (nothing
+    /// is opened).
+    fn file_of(relative: &str) -> PathBuf {
+        PathBuf::from("/repo").join(relative)
+    }
+
     const SITE_RULE: &str = r#"
         [[rule]]
         name = "site-owned-content"
@@ -368,8 +597,9 @@ mod tests {
     #[test]
     fn a_matching_rule_resolves_captures_into_the_destination() {
         let policy = compile(SITE_RULE).expect("policy compiles");
+        let relative = "content/hearing/sites/thch-vape/brief.md";
         let (rule, captures) = policy
-            .matching_rule("content/hearing/sites/thch-vape/brief.md")
+            .matching_rule(&file_of(relative), relative, &NoRead)
             .expect("rule matches");
         assert_eq!(rule.label(), "site-owned-content");
         assert_eq!(rule.destination.expand(&captures), "sites/hearing/content/");
@@ -391,12 +621,18 @@ mod tests {
     #[test]
     fn every_contains_string_must_appear() {
         let policy = compile(SITE_RULE).expect("policy compiles");
+        let matching = "content/hearing/sites/thch-vape/brief.md";
         assert!(
             policy
-                .matching_rule("content/hearing/sites/thch-vape/brief.md")
+                .matching_rule(&file_of(matching), matching, &NoRead)
                 .is_some()
         );
-        assert!(policy.matching_rule("content/hearing/brief.md").is_none());
+        let other = "content/hearing/brief.md";
+        assert!(
+            policy
+                .matching_rule(&file_of(other), other, &NoRead)
+                .is_none()
+        );
     }
 
     #[test]
@@ -470,7 +706,304 @@ mod tests {
         "#,
         )
         .expect("policy compiles");
-        let (rule, _) = policy.matching_rule("content/a.md").expect("matches");
+        let relative = "content/a.md";
+        let (rule, _) = policy
+            .matching_rule(&file_of(relative), relative, &NoRead)
+            .expect("matches");
         assert_eq!(rule.label(), "first");
+    }
+
+    // -----------------------------------------------------------------
+    // Issue #41: opt-in content matching
+    // -----------------------------------------------------------------
+
+    const TEXT_RULE: &str = r#"
+        [[rule]]
+        name = "commissioned-project"
+        match_glob = "content/{project}/**"
+        match_text_contains = "commissioned for thch-vape"
+        destination = "sites/<project>/content/"
+        reason = "this project is commissioned for thch-vape"
+    "#;
+
+    /// Acceptance: "a rule without the content field keeps current behavior and
+    /// reads nothing". The panicking reader turns any read into a failure.
+    #[test]
+    fn a_rule_without_the_text_field_never_reads_the_file() {
+        let policy = compile(SITE_RULE).expect("policy compiles");
+        let relative = "content/hearing/sites/thch-vape/brief.md";
+        let matched = policy.matching_rule(&file_of(relative), relative, &NoRead);
+        assert!(matched.is_some(), "the path rule still decides");
+        assert!(!policy.rules[0].reads_text());
+    }
+
+    /// Acceptance: "a rule that opts in can decide from extracted text".
+    #[test]
+    fn an_opted_in_rule_matches_when_the_text_contains_the_needle() {
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let relative = "content/hearing/brief.md";
+        let text = Recorded::new(Some("draft\nThis work is commissioned for thch-vape.\n"));
+        let (rule, captures) = policy
+            .matching_rule(&file_of(relative), relative, &text)
+            .expect("the text satisfies the rule");
+        assert_eq!(rule.label(), "commissioned-project");
+        assert_eq!(rule.destination.expand(&captures), "sites/hearing/content/");
+        assert_eq!(text.calls(), 1, "one read for one opted-in rule");
+    }
+
+    /// Acceptance: "content affects the rule decision" - the same path, two
+    /// bodies, only the satisfying one matches.
+    #[test]
+    fn the_same_path_matches_only_when_the_text_satisfies_it() {
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let relative = "content/hearing/brief.md";
+        let yes = Recorded::new(Some("commissioned for thch-vape"));
+        let no = Recorded::new(Some("commissioned for someone else"));
+        assert!(
+            policy
+                .matching_rule(&file_of(relative), relative, &yes)
+                .is_some()
+        );
+        assert!(
+            policy
+                .matching_rule(&file_of(relative), relative, &no)
+                .is_none()
+        );
+    }
+
+    /// The comparison is a literal, case-sensitive substring: no case folding
+    /// and no trimming of the needle.
+    #[test]
+    fn the_text_comparison_is_literal_and_case_sensitive() {
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let relative = "content/hearing/brief.md";
+        for body in [
+            "Commissioned for thch-vape",
+            "commissioned for THCH-VAPE",
+            "acommissioned for thch-vapeb",
+        ] {
+            let text = Recorded::new(Some(body));
+            let expected = body.contains("commissioned for thch-vape");
+            assert_eq!(
+                policy
+                    .matching_rule(&file_of(relative), relative, &text)
+                    .is_some(),
+                expected,
+                "body {body:?}"
+            );
+        }
+    }
+
+    /// Acceptance: "only opted-in rules trigger extraction", and a rule whose
+    /// path already fails does not read either.
+    #[test]
+    fn the_text_is_read_only_after_the_path_conditions_hold() {
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let elsewhere = "other/hearing/brief.md";
+        let text = Recorded::new(Some("commissioned for thch-vape"));
+        assert!(
+            policy
+                .matching_rule(&file_of(elsewhere), elsewhere, &text)
+                .is_none()
+        );
+        assert_eq!(text.calls(), 0, "the path failed, so nothing was read");
+    }
+
+    /// Several opted-in rules each ask the reader; one evaluation means one
+    /// evaluation, so the production reader is what makes the read single.
+    #[test]
+    fn every_opted_in_rule_asks_the_reader() {
+        let policy = compile(
+            r#"
+            [[rule]]
+            name = "wants-a"
+            match_glob = "content/**"
+            match_text_contains = "absent"
+            destination = "one"
+            [[rule]]
+            name = "wants-b"
+            match_glob = "content/**"
+            match_text_contains = "commissioned for thch-vape"
+            destination = "two"
+        "#,
+        )
+        .expect("policy compiles");
+        let relative = "content/brief.md";
+        let text = Recorded::new(Some("commissioned for thch-vape"));
+        let (rule, _) = policy
+            .matching_rule(&file_of(relative), relative, &text)
+            .expect("the second rule matches");
+        assert_eq!(rule.label(), "wants-b");
+        assert_eq!(text.calls(), 2, "one call per opted-in rule");
+    }
+
+    /// Acceptance: a refused extraction is a non-match, not a path-only match.
+    #[test]
+    fn a_refused_extraction_is_not_a_path_only_match() {
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let relative = "content/hearing/brief.md";
+        let unreadable = Recorded::new(None);
+        assert!(
+            policy
+                .matching_rule(&file_of(relative), relative, &unreadable)
+                .is_none(),
+            "a rule that asked for text cannot match without it"
+        );
+        assert_eq!(unreadable.calls(), 1);
+    }
+
+    /// `match_text_contains` takes one string; a list is a policy error, and an
+    /// empty needle is refused rather than silently matching everything.
+    #[test]
+    fn the_text_field_takes_one_non_empty_string() {
+        assert!(
+            compile(
+                r#"
+                [[rule]]
+                match_glob = "a/**"
+                match_text_contains = ["one", "two"]
+                destination = "b"
+            "#
+            )
+            .is_err(),
+            "a list is not the shape of this field"
+        );
+        for empty in ["", "   "] {
+            assert!(
+                compile(&format!(
+                    r#"
+                    [[rule]]
+                    match_glob = "a/**"
+                    match_text_contains = "{empty}"
+                    destination = "b"
+                "#
+                ))
+                .is_err(),
+                "expected a refusal for needle {empty:?}"
+            );
+        }
+        assert!(
+            compile(
+                r#"
+                [[rule]]
+                match_glob = "a/**"
+                match_text_contains = "x"
+                destination = "b"
+            "#
+            )
+            .is_ok()
+        );
+    }
+
+    /// The supported formats are plain text and Markdown, decided by the
+    /// extension without regard to case; everything else is unsupported.
+    #[test]
+    fn only_plain_text_and_markdown_are_supported() {
+        for supported in ["note.txt", "note.md", "note.markdown", "NOTE.TXT"] {
+            assert!(supported_text_file(Path::new(supported)), "{supported}");
+        }
+        for unsupported in [
+            "brief.pdf",
+            "photo.png",
+            "clip.mp4",
+            "sheet.xlsx",
+            "no-extension",
+        ] {
+            assert!(
+                !supported_text_file(Path::new(unsupported)),
+                "{unsupported}"
+            );
+        }
+    }
+
+    /// A directory the test owns, for the cases that have to touch a file.
+    fn sandbox(tag: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-sandboxes")
+            .join(format!("repo-policy-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("sandbox");
+        root
+    }
+
+    /// One evaluation reads a file once and then answers from memory: deleting
+    /// the file between the two calls proves the second answer did not read it
+    /// again.
+    #[test]
+    fn the_local_reader_reuses_the_text_within_one_evaluation() {
+        let root = sandbox("reuse");
+        let dir = root.clone();
+        let file = dir.join("note.md");
+        std::fs::write(&file, b"commissioned for thch-vape").expect("write");
+
+        let reader = LocalRuleText::default();
+        assert_eq!(
+            reader.read(&file).as_deref(),
+            Some("commissioned for thch-vape")
+        );
+        std::fs::remove_file(&file).expect("remove");
+        assert_eq!(
+            reader.read(&file).as_deref(),
+            Some("commissioned for thch-vape"),
+            "the second call is answered from memory, not from disk"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The reader never answers for a file it was not asked about: a second
+    /// path with the same reader reads that path.
+    #[test]
+    fn the_local_reader_does_not_answer_for_another_file() {
+        let root = sandbox("two-files");
+        let dir = root.clone();
+        let first = dir.join("first.md");
+        let second = dir.join("second.md");
+        std::fs::write(&first, b"one").expect("write");
+        std::fs::write(&second, b"two").expect("write");
+
+        let reader = LocalRuleText::default();
+        assert_eq!(reader.read(&first).as_deref(), Some("one"));
+        assert_eq!(reader.read(&second).as_deref(), Some("two"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unsupported format is refused before the file is opened, an empty
+    /// file carries no evidence, and a file above the cap is never read.
+    #[test]
+    fn the_local_reader_refuses_what_cannot_be_evidence() {
+        let root = sandbox("refusals");
+        let dir = root.clone();
+        let reader = LocalRuleText::default();
+
+        let pdf = dir.join("brief.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7 text layer").expect("write");
+        assert_eq!(reader.read(&pdf), None, "PDF is out of scope");
+
+        let empty = dir.join("empty.md");
+        std::fs::write(&empty, b"").expect("write");
+        assert_eq!(reader.read(&empty), None, "an empty body is no evidence");
+
+        let big = dir.join("big.md");
+        std::fs::write(&big, vec![b'x'; (MATCH_TEXT_MAX_BYTES + 1) as usize]).expect("write");
+        assert_eq!(reader.read(&big), None, "over the cap");
+
+        // The cap is enforced on the read too, so a file that grows between the
+        // size check and the read cannot be matched on bytes past the limit.
+        let exact = dir.join("exact.md");
+        std::fs::write(&exact, vec![b'y'; MATCH_TEXT_MAX_BYTES as usize]).expect("write");
+        assert_eq!(
+            reader.read(&exact).map(|body| body.len()),
+            Some(MATCH_TEXT_MAX_BYTES as usize),
+            "exactly at the cap is still evidence"
+        );
+
+        let missing = dir.join("gone.md");
+        assert_eq!(
+            reader.read(&missing),
+            None,
+            "an unreadable path is no match"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
