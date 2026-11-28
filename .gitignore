@@ -1,6 +1,8 @@
 /target
 /data/*.db
 .env
+# Local, ignored rules for one Delta worktree/session; do not commit.
+/SESSION_RULES.md
 .DS_Store
 *.log
 /.serena

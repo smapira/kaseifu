@@ -83,6 +83,8 @@ When a specific file or line is mentioned, inspect it immediately.
 
 Do not guess repository behavior that can be determined from the source.
 
+If a repository-root `SESSION_RULES.md` exists, read it before acting. It is an ignored, worktree-local supplement for the current task; it does not override this file or other applicable instructions. Do not commit it. Because ignored files do not automatically sync to isolated worktrees, include its relevant rules explicitly in delegated prompts when needed.
+
 ---
 
 ## Debugging
@@ -328,6 +330,14 @@ Ask before actions such as:
 
 Prefer reversible local operations.
 
+### Jev/API 認証情報
+
+- `.env` は Git の追跡対象外だが、checkout / worktree ごとに存在するとは限らない。存在確認はしてよいが、内容を表示・転記しない。
+- dotenv の探索先は作業ディレクトリに依存する。Delta worktree に `.env` が無いだけで認証情報なしと判断せず、利用者が指定した canonical checkout があれば、その場所を作業ディレクトリにして `KASEIFU_KEY_SOURCE=env kaseifu auth status` を実行する（鍵の中身は読まない）。canonical checkout の秘密を worktree にコピーしない。
+- 無人の Jev 実験では `KASEIFU_KEY_SOURCE=env` を指定し、`kaseifu auth status` で認証情報が設定済みか確認する。ベンチ実行で Keychain にはフォールバックしない。
+- API キーを画面・ログ・コミット・レポートへ出さない。キーが未設定なら API 呼び出しを行わず、ローカルで完結するシステムだけを続ける。利用者には必要な環境変数名を伝える。
+- TREC 由来データを外部 API へ送る前に、許諾条件が送信する具体的な項目を認めているか確認する。送信項目、リクエスト上限、費用見積もりを記録し、承認範囲で必要最小限だけ送る。
+
 ---
 
 ## Git
@@ -443,3 +453,20 @@ Do not confuse planning with execution.
 Do not confuse explanation with completion.
 
 Do not require the user to repeatedly tell you to continue.
+
+## ユーザーへの報告
+
+ユーザーが読む報告（進捗、完了、判断の依頼、手作業の案内）に適用する。subagent や子セッションが親に返す報告には適用しない。
+
+- 冒頭に現在地を置く。複数の工程がある作業では、全工程を番号つきで並べ、各行に「済み / 進行中 / 未着手」と担当（あなた / エージェント）を付け、今の工程に印を付ける。1 工程で終わる作業では、状態を 1〜2 文で言い切る。どちらも、済ん>だことと、まだしていないこと（マージ、本番反映など）を並べて書く
+- 冒頭だけを読んで、作業が終わったかどうかと、ユーザーの作業が残っているかどうかが分かるようにする
+- 詳細は現在地の後ろに分けて置く。分量は削らなくてよい。ユーザーが困るのは長さではなく、自分の返すものが詳細に混ざることである
+- 残っている作業は中身を書く。件数だけ、内部の記号だけ、「前回の一覧のとおり」「上の 2 の方針」のような他所への参照だけで済ませない
+- 判断の依頼は 1 回に 1 問にする。全部で何問あり、いま何問目かを添える。選択肢には名前を付け、推奨と、選ぶと何が変わるかを書き、返す言葉を示す。コードや資料を調べれば分かることは尋ねない
+- 「必要なら言ってください」のような任意の申し出は書かない。価値があるなら実行するか、推奨つきの判断の依頼にする
+- ユーザーが手を動かす手順は 1 手ずつ案内する。1 回に 1 画面ぶんを、何手中の何手目かとともに示す。開く場所からの道筋、画面に表示されている名前、欄、入れる値を省かない。その操作のあとに見えるはずのものを書き、違ったときの返し
+方を添える。実際の画面で確認していない手順には、そう書く
+- 見た目が変わる変更は、スクリーンショットか動く実物を添える。文章だけで見た目の判断を求めない
+- 判断や作業に関わる語は、初出で「利用者に何が起きるか」の言葉で説明する。作業中に エージェント が付けた記号や呼び名は、説明なしに使わない。造語、直訳、不自然な言い換えを避け、普通に使われる語を選ぶ（「確かめ」ではなく「確認」）
+- 確認ボックスや次の手順の欄も含めて、日本語で書く
+- 過去のやり取りを前提にしない。「前回お伝えしたとおり」ではなく、その内容を書く
