@@ -13,20 +13,24 @@ owner の依頼は「`smapira/kaseifu` の全 open issue の実装を product-ma
 
 したがってこの計画は 2 層になっている。
 
-1. **全 34 open/closed issue の棚卸し・BDD 分解・依存関係**（この文書の 1〜4 章。引き継ぎ用の正本）
+1. **全 36 open/closed issue の棚卸し・BDD 分解・依存関係**（この文書の 1〜4 章。引き継ぎ用の正本）
 2. **今回実装する独立スライス**（5 章。#29 の修正と #27 / #28 の完了検証）
 
 `src/benchmark/**` と `tools/trec/**` に触れる issue（#30〜#40, #23 の計測部分, #24 の計測ハーネス）は
 **計画のみ**を書き、コード変更は benchmark worker の報告後に回す。
 
-## 1. issue 在庫（全 34 件、2026-11-28 時点）
+## 1. issue 在庫（全 36 件、2026-11-28 時点）
 
-`gh issue list --state all` の結果。**open 19 / closed 15**。
+`gh issue list --state all` の結果。**open 20 / closed 16**。
 
 - #27 / #28 は owner の承認を得て `completed` として閉じた（実装済みの確認結果は 8.3）。
 - #41 は本作業中（2026-11-28T07:38:48Z）に、#16 の選択肢 B を実装 issue として切り出したもの。
 - #42（2026-11-28T07:48:31Z）は #41 の続きとして、画像・動画・PDF などのメディアを本文マッチの
   対象に広げる issue。別 worker が作成し、設計判断が必要なので**本作業の対象外**。
+- #43（2026-11-28T08:14:24Z）は条件 A の Discovery 観測（Candidate Hit@100 = 0.00）の記録。原因究明は #47。
+- #46（2026-11-28T08:44:00Z）は guest の索引準備と B〜D 用の容量確保（読み取り専用の事前確認）。#44 の B〜D を塞いでいる。
+- #47（2026-11-28 作成）は Discovery のオフライン反復実験の追跡 issue。**本作業では計画のみ**（8.9）。
+- #38 は別 worker が close 済み（closed 16 件に含む）。#29 は修正済みだが **open のまま**（close は owner の操作）。
 
 ### 1.1 Open（19 件）
 
@@ -37,7 +41,7 @@ owner の依頼は「`smapira/kaseifu` の全 open issue の実装を product-ma
 | 24 | enhancement | prior 候補の提示（並び順・reason・Jev ペイロード） | discovery / models / benchmark | 保留（#23 と順序依存、計測ハーネスが benchmark 配下） |
 | 27 | enhancement | cluster の生成先を既定で OS 標準ディレクトリに | cluster | **closed**（実装済みを確認して完了） |
 | 28 | enhancement | cluster は既定でディレクトリを作らない（`--create-dir` で明示） | cluster | **closed**（実装済みを確認して完了） |
-| 29 | bug | cluster の already-placed 判定が親ディレクトリで行われる | cluster | **今回修正する** |
+| 29 | bug | cluster の already-placed 判定が親ディレクトリで行われる | cluster | **修正済み・検証済み**（close は owner） |
 | 30 | bug | 実行中止時に途中結果と使用量が保存されない | benchmark | **未着手**（次グループの先頭） |
 | 31 | bug | 不正な Jev 応答が transport 失敗として数えられる | benchmark | **未着手**（#30 と同時に直す） |
 | 32 | bug | payload の候補列と rerank の shortlist が別々に作られる | benchmark | **今回実装**（正準ビルダー） |
@@ -46,13 +50,14 @@ owner の依頼は「`smapira/kaseifu` の全 open issue の実装を product-ma
 | 35 | bug | live jev が preflight 検証より先に資格情報を解決する | benchmark | **未着手**（資格情報の扱いを含むため特に慎重に） |
 | 36 | bug | 文書 ID を含む sidecar / run JSON / CSV が 0600 でない | benchmark | **今回修正**（実行で 0644 を実測） |
 | 37 | enhancement | jev フラグの競合と無関係システムでの指定が黙って無視される | benchmark | **今回修正** |
-| 38 | bug | gate の Spotlight クエリに docno 由来のファイル名を無検証で埋め込む | benchmark | **今回修正** |
+| 38 | bug | gate の Spotlight クエリに docno 由来のファイル名を無検証で埋め込む | benchmark | **closed**（別 worker） |
 | 39 | bug | tools/trec のリポジトリ内判定だけ大文字小文字を区別する | tools/trec | **今回修正**（worker の実行完了後） |
 | 40 | bug | `<TEXT>` 抽出の保証と Debug の秘匿範囲が記述と一致しない | benchmark | **今回修正** |
 | 41 | enhancement | repo policy に任意指定の本文マッチを追加（#16 の選択肢 B） | repo_policy | **今回実装**（単一文字列・text/Markdown のみ） |
 | 42 | enhancement | 本文マッチをメディア（画像・動画・PDF）に広げる（#41 の続き） | repo_policy | 対象外（設計判断が必要。別 worker が管理） |
-| 43 | 記録 | 条件 A で Kaseifu Discovery の Candidate Hit@100 が 0.00 | benchmark | 対象外（観測記録。原因究明は別途） |
+| 43 | 記録 | 条件 A で Kaseifu Discovery の Candidate Hit@100 が 0.00 | benchmark | 対象外（観測記録。反復実験は #47） |
 | 44 | 記録 | TREC Robust04 の要求と実測の差分（A〜D マトリクス、同一候補での再順位付け、コーパス規模と遅延） | benchmark | **44-1 実装済み**（同一候補の採点）。測定は guest のみ・容量待ち |
+| 47 | enhancement | Discovery のオフライン反復実験（1 回に 1 信号、qrels は採点のみ、guest のみ） | discovery | **計画済み・待機**（benchmark worker の in-flight 完了後。8.6） |
 
 ### 1.2 Closed（15 件・再オープンしない）
 
@@ -423,3 +428,31 @@ benchmark worker の報告を受けて着手した。重なる変更はなく、
 あり未実施。コード上は run 経路の診断が全て `Diag` を通るので、残るのはテストだけ。
 
 **このグループは独立レビュー未実施**（#41 のレビューは依頼済み・未返答）。
+
+### 8.9 Discovery 反復実験（#47）の計画 — 待機中
+
+追跡 issue **#47**（2026-11-28 作成、別 worker）を受けて、実行計画を
+`documents/plans/dev/20261128d-discovery-iteration-experiment.md` に置いた。規則の正本は #47 の本文で、
+計画書はそれをこのリポジトリの実装に当てはめたもの。
+
+**状態: 着手しない。** benchmark worker の in-flight 作業（同一候補の採点・C / D）が完了するまで、
+Spotlight / 索引に触れる操作をしない（owner の指示）。コード変更もまだ行っていない。
+
+**環境**: guest のみ。host ではベンチマーク・Spotlight・データ配置をしない。qrels は採点のみ。
+既存データ・結果は保持し、新しい private run root に書く。
+
+**Jev の扱い（owner 判断: 2026-11-28）**: 外部 API は利用可。ただし **下流の比較対象としてのみ**使い、
+Discovery の候補生成はローカルのまま。適用条件は、レビュー済み preflight・既存の Spotlight candidate
+sidecar・payload 実バイトの sha256・env のみの資格情報・`<TEXT>` 本文のみ・トークン数と概算費用の記録。
+1 つでも欠けたら not applicable とし、代替経路を使わない。Jev が Discovery の候補を作ったとは書かない。
+
+**最初の統制された 1 回（提案）**: 固定の決定的サブセットで V0（現行）を 2 回 → 一致しなければ
+その事実を記録して語順固定（V2）を前提化 → 一致したら V1（opt-in の本文由来語）を 1 回。
+利得が出たときだけ 100 入力で再実行する。最後に下流の Jev rerank を 1 回だけ測り、別列で報告する。
+C / D の実行と重ならない時刻に行う。
+
+**BDD 受け入れ基準**: 計画書 §8 の B1〜B9（再現性、記録項目、1 変種 1 差分、per-input 比較、
+null 結果も記録、既定経路の不変、host 不使用、Jev は下流比較のみ）。
+
+**実装より先に決めること**: なし（#47 が規則を定めている）。着手時に必要になるのは、サブセットの N、
+対象条件（A〜D のどれか）、および benchmark worker の完了確認だけ。

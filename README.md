@@ -991,10 +991,12 @@ schemas/
 ├── jev-decision-v1.json
 └── fm-rename-v1.json    # Rust <-> Swift Foundation Models contract
 
-docs/
+documents/
 ├── ARCHITECTURE.md
 ├── JEV.md
 ├── MACOS.md
+├── benchmark-environment.md   # Guest VM setup + how to run the TREC benchmark
+├── development.md
 └── design/              # Per-phase design documents
 ```
 
@@ -1051,6 +1053,9 @@ cargo build --release --bin kaseifu-bench
 ```
 
 ## TREC benchmark pilot
+
+How the guest VM is built, how the index is verified, and how the comparison is
+run: [documents/benchmark-environment.md](documents/benchmark-environment.md).
 
 The first chart compares related-document ranking by Hit@1: the share of
 evaluated inputs whose top pick is a judged-relevant document. All six systems
