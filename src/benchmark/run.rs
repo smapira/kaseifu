@@ -16,9 +16,9 @@ use super::gate::IndexReport;
 use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
-    Bm25Index, Bm25Params, Corpus, DocRef, JevRerank, Prediction, System, TfIdfIndex,
-    canonical_shortlist, predict_jev_rerank, predict_kaseifu_with_limit, predict_random,
-    predict_spotlight,
+    Bm25Index, Bm25Params, Corpus, DiscoveryTermSource, DocRef, JevRerank, KASEIFU_BODY_CONSTRAINT,
+    Prediction, System, TfIdfIndex, canonical_shortlist, predict_jev_rerank,
+    predict_kaseifu_with_source, predict_random, predict_spotlight,
 };
 use super::{
     BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
@@ -301,6 +301,10 @@ pub struct RunRequest<'a> {
     pub bm25_max_docs: usize,
     pub candidate_k: usize,
     pub timeout_ms: u64,
+    /// Benchmark-only term source for Kaseifu Discovery (issue #47). `None` and
+    /// `Some(Metadata)` both take the product path; `Some(Body)` is the
+    /// experiment variant.
+    pub discovery_terms: Option<DiscoveryTermSource>,
     /// Timeouts counted by the caller's search, read when the report is built.
     /// `None` when the search does not count them (injected test searches).
     pub timeout_counter: Option<&'a AtomicUsize>,
@@ -537,7 +541,15 @@ where
 {
     if request.system == System::Kaseifu {
         let started = Instant::now();
-        let prediction = predict_kaseifu_with_limit(path, corpus, search, request.candidate_k)?;
+        let prediction = predict_kaseifu_with_source(
+            path,
+            corpus,
+            request
+                .discovery_terms
+                .unwrap_or(DiscoveryTermSource::Metadata),
+            search,
+            request.candidate_k,
+        )?;
         return Ok((prediction, started.elapsed().as_millis() as u64));
     }
     let source_doc_id = corpus
@@ -753,11 +765,21 @@ fn build_report(
             stamps.started_at,
             stamps.finished_at,
         ),
-        constraints: CONSTRAINT_LINES
-            .iter()
-            .map(|line| (*line).to_string())
-            .collect(),
+        constraints: constraints_for(request.discovery_terms),
     }
+}
+
+/// Constraint texts for this run: the fixed five, except that the last line
+/// describes the actual term source when the body variant is used.
+fn constraints_for(discovery_terms: Option<DiscoveryTermSource>) -> Vec<String> {
+    let mut lines: Vec<String> = CONSTRAINT_LINES
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+    if discovery_terms == Some(DiscoveryTermSource::Body) {
+        lines[4] = KASEIFU_BODY_CONSTRAINT.to_string();
+    }
+    lines
 }
 
 /// Constraint texts, owned once so JSON, `compare` and tests agree.
@@ -2313,6 +2335,7 @@ mod tests {
             bm25_max_docs: 0,
             candidate_k: 100,
             timeout_ms: 10,
+            discovery_terms: None,
             timeout_counter: None,
         };
         let error = evaluate(&request, |_, _| Ok(Vec::new()))

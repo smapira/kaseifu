@@ -231,6 +231,50 @@ where
     predict_kaseifu_with_limit(input, corpus, search, super::DEFAULT_CANDIDATE_K)
 }
 
+/// Which terms Kaseifu Discovery searches with in the benchmark.
+///
+/// [`DiscoveryTermSource::Metadata`] is the product behaviour: the same file
+/// name and metadata terms the app builds. [`DiscoveryTermSource::Body`]
+/// replaces only the term source with the document's `<TEXT>` body; the search,
+/// the containment test and the document ranking stay the product machinery, so
+/// a hit is still not a body-only ranking result.
+///
+/// This is a benchmark variant of an experiment (issue #47), not a product
+/// option: `crate::discovery::extract_terms` is untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryTermSource {
+    Metadata,
+    Body,
+}
+
+impl DiscoveryTermSource {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "metadata" => Ok(Self::Metadata),
+            "body" => Ok(Self::Body),
+            other => {
+                anyhow::bail!("unknown discovery term source: {other} (expected metadata or body)")
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Body => "body",
+        }
+    }
+}
+
+/// Information source recorded for the benchmark-only body-term variant. The
+/// search and the document ranking stay the product machinery; only the query
+/// terms change, so a hit is not a body-only ranking result.
+pub const KASEIFU_BODY_INFORMATION_SOURCE: &str = "kaseifu Discovery with document body terms: top body tokens from the existing Spotlight body query builder searched with the product Discovery search; document score from file name and extension";
+
+/// Replacement for the last fixed constraint when the body variant runs: the
+/// generic line says kaseifu has no body-text query terms, which is false here.
+pub const KASEIFU_BODY_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the document body, while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+
 /// kaseifu prediction with an explicit candidate limit; the old entry point
 /// keeps the historical default.
 pub fn predict_kaseifu_with_limit<F>(
@@ -242,13 +286,44 @@ pub fn predict_kaseifu_with_limit<F>(
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
 {
+    predict_kaseifu_with_source(
+        input,
+        corpus,
+        DiscoveryTermSource::Metadata,
+        search,
+        candidate_limit,
+    )
+}
+
+/// kaseifu prediction with an explicit term source. Both variants share the
+/// search, containment, ranking and self-exclusion code below.
+pub fn predict_kaseifu_with_source<F>(
+    input: &Path,
+    corpus: &Corpus,
+    term_source: DiscoveryTermSource,
+    search: F,
+    candidate_limit: usize,
+) -> Result<Prediction>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
     let observed = crate::context::builder::build(input)?;
     let normalized: NormalizedFileContext = crate::normalize::normalize_with_options(
         observed,
         &crate::context::image_metadata::MetadataOptions::default(),
     )?;
-    let raw_terms = crate::discovery::extract_terms(&normalized);
-    let terms = crate::discovery::normalize_terms(&raw_terms);
+    let terms = match term_source {
+        DiscoveryTermSource::Metadata => {
+            let raw_terms = crate::discovery::extract_terms(&normalized);
+            crate::discovery::normalize_terms(&raw_terms)
+        }
+        DiscoveryTermSource::Body => discovery_body_terms(&normalized.target.path)?,
+    };
+    // A body that yields no terms is an empty prediction, not a reason to fall
+    // back to the metadata terms: that would mix the two variants.
+    if term_source == DiscoveryTermSource::Body && terms.is_empty() {
+        return Ok(Prediction::default());
+    }
     // The hit window is enforced inside `find_similar_files_with` through the
     // search closure's limit (the product passes MAX_SPOTLIGHT_HITS there).
     let files = crate::discovery::find_similar_files_with(
@@ -279,6 +354,18 @@ where
         candidate_count,
         terms: terms.len(),
     })
+}
+
+/// Search terms from a document's `<TEXT>` body, reusing the existing body
+/// query builder (top tokens, ties alphabetical).
+pub fn discovery_body_terms(path: &Path) -> Result<Vec<String>> {
+    let Some(body) = corpus_document_body(path)? else {
+        return Ok(Vec::new());
+    };
+    Ok(spotlight_query(&body)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect())
 }
 
 /// Keep only documents of this corpus, without the input document itself.
@@ -1502,6 +1589,33 @@ mod tests {
         std::fs::write(&without, "<DOC>\n<DOCNO>X</DOCNO>\n</DOC>\n").unwrap();
         assert_eq!(corpus_document_body(&without).unwrap(), None);
         assert!(corpus_document_body(&dir.join("missing.txt")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Issue #47: the body variant takes its terms from the document text, so a
+    /// name that carries no content word cannot hide the body, and the same
+    /// document always yields the same terms.
+    #[test]
+    fn discovery_body_terms_come_from_the_body_and_are_deterministic() {
+        let dir = std::env::temp_dir().join(format!("kaseifu-bench-dterms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("DOCNO-1.txt");
+        std::fs::write(
+            &file,
+            "<DOC>\n<TEXT>harbour lantern harbour tide lantern harbour</TEXT>\n</DOC>\n",
+        )
+        .unwrap();
+        let first = discovery_body_terms(&file).unwrap();
+        assert!(!first.is_empty(), "the body must yield terms");
+        assert!(
+            first.iter().all(|term| !term.contains("docno")),
+            "the file name is not a term source here: {first:?}"
+        );
+        assert_eq!(first, discovery_body_terms(&file).unwrap(), "deterministic");
+        let without = dir.join("empty.txt");
+        std::fs::write(&without, "<DOC>\n<DOCNO>X</DOCNO>\n</DOC>\n").unwrap();
+        assert!(discovery_body_terms(&without).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

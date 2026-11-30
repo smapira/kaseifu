@@ -26,7 +26,7 @@ use super::scatter::{
     scatter_with_filename, verify_scatter,
 };
 use super::search::ScopedSearch;
-use super::systems::{Bm25Params, System};
+use super::systems::{Bm25Params, DiscoveryTermSource, System};
 use super::{
     BENCHMARK_ID, DEFAULT_CANDIDATE_K, DEFAULT_INDEX_SAMPLES, DEFAULT_MAX_INPUTS, DEFAULT_SEED,
     DEFAULT_TIMEOUT_MS, Workspace,
@@ -187,6 +187,13 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         shortlist: Option<PathBuf>,
 
+        /// Kaseifu Discovery term source for this benchmark run: `metadata`
+        /// (the product default, explicit only to record query-term counts) or
+        /// `body` (benchmark-only body terms, issue #47). Omit to keep the
+        /// default path byte-identical; rejected for every other system.
+        #[arg(long, value_name = "SOURCE")]
+        discovery_terms: Option<String>,
+
         /// Spotlight candidate sidecar for --system jev (a
         /// candidates-<system>-<tag>.json sidecar mapping source doc ids to
         /// candidate doc ids in rank order).
@@ -336,6 +343,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             candidate_k,
             qrels,
             shortlist,
+            discovery_terms,
             jev_candidates,
             jev_dry_run,
             jev_live,
@@ -352,6 +360,10 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
                 candidate_k: *candidate_k,
                 qrels: qrels.clone(),
                 shortlist: shortlist.clone(),
+                discovery_terms: discovery_terms
+                    .as_deref()
+                    .map(DiscoveryTermSource::parse)
+                    .transpose()?,
                 jev_candidates: jev_candidates.clone(),
                 jev_dry_run: *jev_dry_run,
                 jev_live: *jev_live,
@@ -835,6 +847,7 @@ struct RunOptions {
     candidate_k: usize,
     qrels: Option<PathBuf>,
     shortlist: Option<PathBuf>,
+    discovery_terms: Option<DiscoveryTermSource>,
     jev_candidates: Option<PathBuf>,
     jev_dry_run: bool,
     jev_live: bool,
@@ -856,6 +869,18 @@ fn validate_shortlist(system: System, has_shortlist: bool, has_jev_candidates: b
     }
     if has_jev_candidates {
         anyhow::bail!("--shortlist and --jev-candidates cannot be combined");
+    }
+    Ok(())
+}
+
+/// `--discovery-terms` changes only Kaseifu Discovery's term source, so it is a
+/// usage error for every other system instead of being silently ignored.
+fn validate_discovery_terms(system: System, source: Option<DiscoveryTermSource>) -> Result<()> {
+    if source.is_some() && system != System::Kaseifu {
+        anyhow::bail!(
+            "--discovery-terms is only valid with --system kaseifu, not {}",
+            system.as_str()
+        );
     }
     Ok(())
 }
@@ -919,6 +944,10 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
         return Ok(ExitCode::from(2));
     }
     let diag = Diag::for_format(cli.format);
+    if let Err(error) = validate_discovery_terms(options.system, options.discovery_terms) {
+        diag.say(format!("FAIL discovery-terms: {error}"));
+        return Ok(ExitCode::from(1));
+    }
     if let Err(error) = validate_shortlist(
         options.system,
         options.shortlist.is_some(),
@@ -995,6 +1024,7 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
         bm25_max_docs: options.bm25_max_docs,
         candidate_k: options.candidate_k,
         timeout_ms: options.timeout_ms,
+        discovery_terms: options.discovery_terms,
         timeout_counter: Some(search.timeout_counter()),
     };
     if options.system == System::Jev {
@@ -1538,6 +1568,7 @@ mod tests {
                 candidate_k,
                 qrels,
                 shortlist,
+                discovery_terms,
                 jev_candidates,
                 jev_dry_run,
                 jev_live,
@@ -1551,6 +1582,7 @@ mod tests {
                 assert_eq!(candidate_k, DEFAULT_CANDIDATE_K);
                 assert_eq!(qrels, None);
                 assert_eq!(shortlist, None);
+                assert_eq!(discovery_terms, None);
                 assert_eq!(jev_candidates, None);
                 assert!(!jev_dry_run);
                 assert!(!jev_live);
@@ -1595,6 +1627,41 @@ mod tests {
             "the shortlist and the Jev candidate input are mutually exclusive"
         );
         assert!(validate_shortlist(System::Spotlight, false, true).is_ok());
+    }
+
+    /// Issue #47: the benchmark-only body term source is a Kaseifu option and
+    /// nothing else, so a run for another system is refused instead of quietly
+    /// ignoring the flag.
+    #[test]
+    fn discovery_terms_only_belong_to_the_kaseifu_system() {
+        assert!(validate_discovery_terms(System::Kaseifu, None).is_ok());
+        assert!(validate_discovery_terms(System::Kaseifu, Some(DiscoveryTermSource::Body)).is_ok());
+        assert!(
+            validate_discovery_terms(System::Kaseifu, Some(DiscoveryTermSource::Metadata)).is_ok()
+        );
+        let error = validate_discovery_terms(System::Bm25, Some(DiscoveryTermSource::Body))
+            .expect_err("bm25 has no Discovery terms");
+        assert!(error.to_string().contains("not bm25"), "{error}");
+        assert!(
+            validate_discovery_terms(System::Spotlight, None).is_ok(),
+            "omitting the flag keeps every system valid"
+        );
+
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "kaseifu",
+            "--discovery-terms",
+            "body",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                discovery_terms, ..
+            } => assert_eq!(discovery_terms.as_deref(), Some("body")),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]
@@ -1867,6 +1934,7 @@ mod tests {
             bm25_max_docs: 0,
             candidate_k: DEFAULT_CANDIDATE_K,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            discovery_terms: None,
             timeout_counter: None,
         }
     }
@@ -1943,6 +2011,7 @@ mod tests {
             candidate_k: DEFAULT_CANDIDATE_K,
             qrels: None,
             shortlist: None,
+            discovery_terms: None,
             jev_candidates: None,
             jev_dry_run: false,
             jev_live: false,
@@ -1985,6 +2054,7 @@ mod tests {
             candidate_k: DEFAULT_CANDIDATE_K,
             qrels: None,
             shortlist: None,
+            discovery_terms: None,
             jev_candidates: candidates,
             jev_dry_run: dry_run,
             jev_live: false,

@@ -298,6 +298,7 @@ fn v090_hit_at_1_matches_the_worked_example() {
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k: 100,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -475,6 +476,7 @@ fn v090_a_missing_result_is_a_miss_and_is_not_removed_from_the_denominator() {
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k: 100,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -572,6 +574,7 @@ fn v090_an_evaluation_leaves_every_corpus_file_untouched() {
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k: 100,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -696,6 +699,7 @@ fn v090_an_evaluation_never_starts_on_an_unready_index() {
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k: 100,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -987,6 +991,7 @@ fn v090_the_report_records_metrics_reproducibility_and_constraints() {
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k: 100,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: Some(&timeouts),
     };

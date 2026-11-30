@@ -152,6 +152,7 @@ fn request<'a>(fx: &'a Fixture, manifest: &'a D2dManifest, candidate_k: usize) -
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     }

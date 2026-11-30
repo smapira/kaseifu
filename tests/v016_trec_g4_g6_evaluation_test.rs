@@ -176,6 +176,7 @@ fn request_with_gate<'a>(
         bm25: Bm25Params::default(),
         bm25_max_docs: 0,
         candidate_k,
+        discovery_terms: None,
         timeout_ms: 1000,
         timeout_counter: None,
     }
