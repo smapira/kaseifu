@@ -52,7 +52,7 @@ failure, 2 usage/policy/unsafe path.
 | F1-7 | Existing output | A non-empty output directory or an existing target file aborts before writing; an existing empty directory is replaced only after the staging directory is complete |
 | F1-8 | Duplicate docno (same or different archive) | Fails naming both member/offset locations; nothing written |
 | F1-9 | Case-insensitive collision (`ABC-1` / `abc-1`) | Fails as an APFS case-folding collision; nothing written |
-| F1-10 | Unsafe docno (`../evil`, `A/B`, `A:B`, control char, empty, `.`, `..`, leading/trailing space, overlong) | Each is rejected with the offending value and location; nothing written |
+| F1-10 | Unsafe docno (`../evil`, `A/B`, `A:B`, `A"B`, control char, empty, `.`, `..`, leading/trailing space, overlong) | Each is rejected with the offending value and location; nothing written |
 | F1-11 | Malformed SGML (missing `</DOCNO>`, two real DOCNO, nested `<DOC>`, missing `</DOC>`, no block, arbitrary gap text, unclosed comment or declaration, unsupported `<!...>`) | Fails with member and byte offset; nothing written; a comments-only or declarations-only non-AUX member fails explicitly with `member contains no <DOC> block`; AUX path members are skipped before parsing; comments/declarations inside blocks are preserved and their tag-like text is ignored |
 | F1-12 | Unsafe tar members (symlink, hardlink, device, absolute name, `..` component) | Fails before any write; never calls `extract`/`extractall` |
 | F1-13 | Unsafe output (inside repo, inside archive directory, ancestor of archive, existing file) | Fails before any write |

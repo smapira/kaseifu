@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the scatter step allowed `"`, so a docno could end the query literal and change
   what the gate looked at. Query literals are escaped in one place and the
   scatter name check now refuses `"` alongside `\\`, `:` and the separators.
+  Thanks to [@Aadithya-kl](https://github.com/Aadithya-kl), whose pull request
+  #45 reported the same gap and refused the quote at the scatter and ingest
+  steps.
 - **`--format json` keeps stdout for the document (issue #34).** The run
   diagnostics (gate, auth, model, payload, preflight, each live call, the
   summary) and the text report went to stdout, so `kaseifu-bench run ... --format
