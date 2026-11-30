@@ -55,9 +55,9 @@
 //!   against the decoded text.
 //! - **Plain text and Markdown only** (`.txt`, `.md`, `.markdown`, extension
 //!   compared case-insensitively). PDF, images, video and OCR are out of scope
-//!   here; another issue covers them. The bytes are read as UTF-8 with invalid
-//!   bytes replaced (the source file is untouched), which is what the body-
-//!   reading systems do too.
+//!   here; another issue covers them. The bytes must be valid UTF-8: a file
+//!   that is not is refused rather than decoded with replacements, so bytes
+//!   that merely spell the needle cannot become evidence.
 //! - **A refused extraction is a non-match, never a path-only match.** An
 //!   unsupported format, an unreadable path, a path that is not a regular file
 //!   (a symbolic link is followed to its target), a file above
@@ -261,7 +261,9 @@ pub trait RuleText {
 ///
 /// A rule is written about a committed note or document, so the cap keeps a
 /// stray large file from being read at all; a larger file simply does not match.
-/// The size is checked from metadata, before the file is opened.
+/// The size is checked from metadata before the file is opened, and again on
+/// the read itself (one byte over the limit) so a file that grew in between
+/// cannot be read past it.
 pub const MATCH_TEXT_MAX_BYTES: u64 = 1 << 20;
 
 /// Extensions this reader understands (lowercase, compared against the file's
@@ -318,7 +320,10 @@ fn read_supported_text(file: &Path) -> Option<String> {
     if bytes.len() as u64 > MATCH_TEXT_MAX_BYTES {
         return None;
     }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    // UTF-8 text only: a file that is not valid UTF-8 is not evidence, so the
+    // rule falls through rather than matching bytes that happen to spell the
+    // needle after a lossy decode (decision 4 / 6, and what the docs promise).
+    let body = String::from_utf8(bytes).ok()?;
     (!body.is_empty()).then_some(body)
 }
 
@@ -997,6 +1002,12 @@ mod tests {
             Some(MATCH_TEXT_MAX_BYTES as usize),
             "exactly at the cap is still evidence"
         );
+
+        // Not UTF-8: bytes that merely spell the needle must not become
+        // evidence, or the "UTF-8 text only" contract would be a lie.
+        let binary = dir.join("binary.md");
+        std::fs::write(&binary, b"\xff\xfe needle text \x80").expect("write");
+        assert_eq!(reader.read(&binary), None, "invalid UTF-8 is no evidence");
 
         let missing = dir.join("gone.md");
         assert_eq!(

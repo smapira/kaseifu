@@ -108,3 +108,22 @@
 | 既存の不変 | `tests/v111_repo_policy_test.rs` 17 本がそのまま緑 |
 | red 確認 | 本文比較を一時的に無効化すると、単体 3 本と統合 1 本が失敗することを確認 |
 | 残件（今回の範囲外） | メディア（画像 / 動画 / PDF）対応は #42。永続キャッシュ、一致位置の表示、スキーマバージョン印も未対応 |
+
+## 独立レビューの指摘と修正（2026-11-28）
+
+レビューは 10 項目すべてを実コードで確認し、1 件だけ欠陥を出した（他は合格）。
+
+**D1（修正済み）: 不正な UTF-8 が「置換して読む」になっていた。**
+`read_supported_text` は `String::from_utf8_lossy` で読んでいたため、決定 4（UTF-8 のプレーンテキストのみ）と
+決定 6（読めないものは不一致）に反し、バイナリ混じりの `.md` が針の文字列を含むと内容一致として扱われ得た。
+`String::from_utf8(bytes).ok()?` に変更し、次の 2 本で固定した。
+
+- `the_local_reader_refuses_what_cannot_be_evidence` に `binary.md`（`\xff\xfe needle text \x80`）を追加。
+- `v125_a_file_that_is_not_utf8_is_never_content_matched`（統合）: 内容ルールの後ろにパスのみのルールを置き、
+  不正 UTF-8 ではパスのみのルールが選ばれることを確認。
+
+あわせて、モジュール文書の「invalid bytes replaced」という記述と、`MATCH_TEXT_MAX_BYTES` の
+「metadata で先に判定」という記述を実装に合わせて直した（読み出し側の上限も明記）。
+
+**未対応（意図的）**: レビューの軽微な指摘のうち、`reads_text` の未使用、`validate_contains` の非対称、
+opt-in ルールごとの本文 clone（≤1 MiB）は、挙動に影響しないため今回は触っていない。

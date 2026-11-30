@@ -188,6 +188,25 @@ fn v125_a_body_without_the_phrase_falls_through_to_the_next_rule() {
     assert_eq!(hit.destination, sandbox.path("repo/sites/by-path"));
 }
 
+/// Acceptance: "UTF-8 text only". A `.md` that is not valid UTF-8 is not
+/// evidence, so the content rule must not match bytes that merely spell the
+/// needle and the path-only rule decides instead.
+#[test]
+fn v125_a_file_that_is_not_utf8_is_never_content_matched() {
+    let sandbox = Sandbox::new("not-utf8");
+    sandbox.policy("repo", PATH_THEN_TEXT);
+    sandbox.dir("repo/sites/by-path");
+    let mut bytes = vec![0xffu8, 0xfe];
+    bytes.extend_from_slice(b" commissioned for thch-vape ");
+    bytes.push(0x80);
+    let file = sandbox.file_with("repo/content/binary.md", &bytes);
+
+    let hit = repo_policy::evaluate(&file, Some(&sandbox.root))
+        .expect("evaluation succeeds")
+        .expect("the path-only rule decides");
+    assert_eq!(hit.rule, "path-only-fallback");
+}
+
 /// A format outside plain text and Markdown (here a PDF with a text layer) is
 /// not extracted, so the content rule is refused rather than matched by path.
 #[test]
