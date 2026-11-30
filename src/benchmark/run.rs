@@ -115,6 +115,22 @@ pub struct Diagnostics {
     /// Old reports without this field still parse.
     #[serde(default)]
     pub jev_live: Option<JevLiveStats>,
+    /// Query-term statistics for an explicit `--discovery-terms` run
+    /// (issue #47). `None` keeps every other report byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_terms: Option<DiscoveryTermStats>,
+}
+
+/// Query-term statistics for one explicit `--discovery-terms` run: how many
+/// terms Discovery actually searched with, per input (issue #47).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryTermStats {
+    /// Source recorded for this run: `metadata` or `body`.
+    pub source: String,
+    /// `terms` distribution over the evaluated inputs.
+    pub terms: Distribution,
+    /// Inputs where Discovery produced no query term at all.
+    pub inputs_with_empty_terms: usize,
 }
 
 /// Aggregate Jev live-call telemetry: counts and reported usage only, never
@@ -400,6 +416,7 @@ where
     let mut shortlist_truth: Vec<bool> = Vec::new();
     let mut skipped_missing_input = 0usize;
     let mut inputs_with_empty_terms = 0usize;
+    let mut term_counts: Vec<f64> = Vec::new();
     for entry in &request.manifest.entries {
         let Some(path) = corpus
             .doc_id_of(&entry.source_doc_id)
@@ -427,6 +444,9 @@ where
         )?;
         if request.system == System::Kaseifu && prediction.terms == 0 {
             inputs_with_empty_terms += 1;
+        }
+        if request.discovery_terms.is_some() && request.system == System::Kaseifu {
+            term_counts.push(prediction.terms as f64);
         }
         let predicted_doc_id = prediction.doc_id.clone().unwrap_or_default();
         let hit = prediction_is_hit(&prediction, &truth);
@@ -467,6 +487,7 @@ where
         RunCounts {
             skipped_missing_input,
             inputs_with_empty_terms,
+            term_counts,
         },
         Timestamps {
             started_at,
@@ -714,6 +735,7 @@ pub fn ground_truth_contains(
 struct RunCounts {
     skipped_missing_input: usize,
     inputs_with_empty_terms: usize,
+    term_counts: Vec<f64>,
 }
 
 /// Report timestamps, kept together so the report builder stays readable.
@@ -756,6 +778,11 @@ fn build_report(
             inputs_with_zero_candidates: rows.iter().filter(|row| row.candidate_count == 0).count(),
             skipped_missing_input: counts.skipped_missing_input,
             jev_live: None,
+            discovery_terms: request.discovery_terms.map(|source| DiscoveryTermStats {
+                source: source.as_str().to_string(),
+                terms: distribution(&counts.term_counts),
+                inputs_with_empty_terms: counts.inputs_with_empty_terms,
+            }),
         },
         reproducibility: reproduce(
             request,
@@ -883,6 +910,18 @@ pub fn distribution(values: &[f64]) -> Distribution {
     }
 }
 
+/// What this run actually looked at. The body-term variant is a different
+/// information source from the product path, so the report must say so.
+fn information_source_of(request: &RunRequest<'_>) -> String {
+    if request.system == System::Kaseifu
+        && request.discovery_terms == Some(DiscoveryTermSource::Body)
+    {
+        super::systems::KASEIFU_BODY_INFORMATION_SOURCE.to_string()
+    } else {
+        request.system.information_source().to_string()
+    }
+}
+
 fn scattering_of(scatter: &ScatterManifest) -> ScatteringInfo {
     ScatteringInfo {
         strategy: scatter.strategy.clone(),
@@ -946,7 +985,7 @@ fn reproduce(
                 tokenizer: "ascii-alphanumeric-lowercase".to_string(),
             },
         },
-        information_source: request.system.information_source().to_string(),
+        information_source: information_source_of(request),
         started_at,
         finished_at,
         timeouts,
@@ -1768,6 +1807,7 @@ pub fn evaluate_jev_live(
         RunCounts {
             skipped_missing_input,
             inputs_with_empty_terms: 0,
+            term_counts: Vec::new(),
         },
         Timestamps {
             started_at,
@@ -2159,6 +2199,7 @@ mod tests {
                 inputs_with_zero_candidates: 1,
                 skipped_missing_input: 0,
                 jev_live: None,
+                discovery_terms: None,
             },
             reproducibility: Reproducibility {
                 kaseifu_commit: "test".to_string(),
