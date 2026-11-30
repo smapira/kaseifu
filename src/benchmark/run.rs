@@ -1175,6 +1175,38 @@ pub fn load_jev_preflight(
             preflight_path.display()
         )
     })?;
+    verify_preflight_identity(
+        &preflight,
+        include_body,
+        model,
+        &super::sha256_json(manifest)?,
+        candidates_sha256,
+    )?;
+
+    let mut inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
+    let by_id = verify_preflight_coverage(&preflight, inputs.len())?;
+    let dir = preflight_path.parent().unwrap_or_else(|| Path::new("."));
+    for input in &mut inputs {
+        // Coverage was checked above, so a missing record is a bug, not input.
+        let Some(record) = by_id.get(input.source_doc_id.as_str()) else {
+            anyhow::bail!(
+                "refusing live jev: the preflight does not cover every eligible input; rerun --jev-dry-run"
+            );
+        };
+        apply_reviewed_payload(input, record, dir)?;
+    }
+    Ok(inputs)
+}
+
+/// Refuse a preflight built for another system, model, payload mode, D2D
+/// manifest or candidate sidecar.
+fn verify_preflight_identity(
+    preflight: &JevDryRunManifest,
+    include_body: bool,
+    model: &str,
+    manifest_sha256: &str,
+    candidates_sha256: &str,
+) -> Result<()> {
     if preflight.system != System::Jev.as_str() {
         anyhow::bail!(
             "refusing live jev: the preflight was built for system '{}', not jev",
@@ -1193,7 +1225,6 @@ pub fn load_jev_preflight(
             preflight.include_body
         );
     }
-    let manifest_sha256 = super::sha256_json(manifest)?;
     if preflight.d2d_manifest_sha256 != manifest_sha256 {
         anyhow::bail!(
             "refusing live jev: the D2D manifest changed since the preflight (preflight {}, current {manifest_sha256}); rerun --jev-dry-run",
@@ -1206,19 +1237,26 @@ pub fn load_jev_preflight(
             preflight.candidates_sha256
         );
     }
+    Ok(())
+}
 
-    let mut inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
+/// Refuse a preflight whose payload records do not describe exactly the
+/// current request set, and index the records by source doc id.
+fn verify_preflight_coverage(
+    preflight: &JevDryRunManifest,
+    expected_requests: usize,
+) -> Result<BTreeMap<&str, &JevPayloadRecord>> {
     let recorded_bytes: usize = preflight.payloads.iter().map(|record| record.bytes).sum();
     if preflight.total_bytes != recorded_bytes {
         anyhow::bail!(
             "refusing live jev: the preflight byte total does not match its payload records; rerun --jev-dry-run"
         );
     }
-    if preflight.requests != inputs.len() || preflight.payloads.len() != inputs.len() {
+    if preflight.requests != expected_requests || preflight.payloads.len() != expected_requests {
         anyhow::bail!(
             "refusing live jev: the preflight covers {} request(s) but the current plan has {}; rerun --jev-dry-run",
             preflight.payloads.len(),
-            inputs.len()
+            expected_requests
         );
     }
     let mut by_id: BTreeMap<&str, &JevPayloadRecord> = BTreeMap::new();
@@ -1230,39 +1268,40 @@ pub fn load_jev_preflight(
             anyhow::bail!("refusing live jev: the preflight repeats a source doc id");
         }
     }
-    let dir = preflight_path.parent().unwrap_or_else(|| Path::new("."));
-    for input in &mut inputs {
-        let Some(record) = by_id.get(input.source_doc_id.as_str()) else {
-            anyhow::bail!(
-                "refusing live jev: the preflight does not cover every eligible input; rerun --jev-dry-run"
-            );
-        };
-        if record.payload_file != payload_file_name(&record.source_doc_id) {
-            anyhow::bail!(
-                "refusing live jev: a preflight payload does not use its private file name; rerun --jev-dry-run"
-            );
-        }
-        let path = dir.join(&record.payload_file);
-        let bytes = std::fs::read(&path).with_context(|| {
-            format!("cannot read the preflight payload {}", record.payload_file)
-        })?;
-        let sha256 = super::sha256_bytes(&bytes);
-        if bytes.len() != record.bytes || sha256 != record.sha256 {
-            anyhow::bail!(
-                "refusing live jev: preflight payload {} does not match its recorded size/sha256; rerun --jev-dry-run",
-                record.payload_file
-            );
-        }
-        if bytes != input.payload {
-            anyhow::bail!(
-                "refusing live jev: preflight payload {} differs from the current request serialization; rerun --jev-dry-run",
-                record.payload_file
-            );
-        }
-        input.payload = bytes;
-        input.payload_sha256 = sha256;
+    Ok(by_id)
+}
+
+/// Read one reviewed payload and require it to match its record and the
+/// current serializer byte for byte, so the live run sends nothing new.
+fn apply_reviewed_payload(
+    input: &mut JevLiveInput,
+    record: &JevPayloadRecord,
+    dir: &Path,
+) -> Result<()> {
+    if record.payload_file != payload_file_name(&record.source_doc_id) {
+        anyhow::bail!(
+            "refusing live jev: a preflight payload does not use its private file name; rerun --jev-dry-run"
+        );
     }
-    Ok(inputs)
+    let path = dir.join(&record.payload_file);
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("cannot read the preflight payload {}", record.payload_file))?;
+    let sha256 = super::sha256_bytes(&bytes);
+    if bytes.len() != record.bytes || sha256 != record.sha256 {
+        anyhow::bail!(
+            "refusing live jev: preflight payload {} does not match its recorded size/sha256; rerun --jev-dry-run",
+            record.payload_file
+        );
+    }
+    if bytes != input.payload {
+        anyhow::bail!(
+            "refusing live jev: preflight payload {} differs from the current request serialization; rerun --jev-dry-run",
+            record.payload_file
+        );
+    }
+    input.payload = bytes;
+    input.payload_sha256 = sha256;
+    Ok(())
 }
 
 /// Create a fresh private directory named `<base>` or `<base>-2`, `-3`, ...
