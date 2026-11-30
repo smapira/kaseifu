@@ -1058,20 +1058,23 @@ How the guest VM is built, how the index is verified, and how the comparison is
 run: [documents/benchmark-environment.md](documents/benchmark-environment.md).
 
 The first chart compares related-document ranking by Hit@1: the share of
-evaluated inputs whose top pick is a judged-relevant document. All six systems
+evaluated inputs whose top pick is a judged-relevant document. The six systems
 ran on the same **condition-A** workspace — one flat directory with the
 document's `DOCNO` as the file name — over the 100-input, seed-42 qrels-derived
 D2D pilot at candidate depth `K = 100`; Spotlight and the Jev rerank used the
 top 20 candidates.
 
 The four-condition scatter matrix also covers a 100-directory layout (B, D) and
-opaque file names (C, D). BM25, TF-IDF and Random produced byte-identical
-candidate sets on all four conditions, but Spotlight, Kaseifu Discovery and Jev
-could only be measured on condition A: the host Spotlight index was erased
-mid-run and the test VM holds a single condition-A workspace. The table below
-is therefore a condition-A result, not an A–D average. See the
+opaque file names (C, D). All five retrieval systems were measured on A–D after
+the guest index was rebuilt: BM25, TF-IDF and Random produced byte-identical
+candidate sets on all four conditions, Spotlight stayed within its ±0.02
+ordering noise, and Kaseifu Discovery's coverage fell from 0.24 with `DOCNO`
+names to 0.00 with opaque names (Hit@1 was 0.00 in every condition). Jev and the
+same-candidate comparison were measured on A and B only. The table below is a
+condition-A result, not an A–D average. See the
 [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
-for the gate timeline, the per-K comparison and the measured costs.
+for the gates, the per-K comparison, the B–D compact table and the measured
+costs.
 
 ![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Random 0%, Kaseifu Discovery 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
 
@@ -1103,10 +1106,19 @@ Kaseifu's full destination decision.
   scatter conditions (verified by sidecar hash); only condition A is charted.
 - **Jev eligibility:** the run was eligible on 71 of 100 inputs (those with a
   non-empty Spotlight top-20 candidate set). It returned `NONE` on 64 of the 71
-  requests and never failed; the live run reported 189,287 input tokens and
-  $0.007950054 of actual cost.
+  requests and never failed; the A live run reported 189,286 input tokens and
+  $0.007950012 of actual cost. A second live run on condition B reported
+  189,329 tokens and $0.007951818, also with no Hit@1.
+- **Same-candidate comparison:** on the identical Spotlight top-20, BM25 scored
+  Hit@1 0.23 on A and 0.21 on B, TF-IDF 0.17 on both, and Jev chose a relevant
+  document in neither condition. A perfect reranker of that list could reach
+  0.40/0.39 overall. The option is
+  `kaseifu-bench run --system bm25 --shortlist <sidecar>`; it is rejected for
+  other systems.
 - **Empty candidate sets:** Kaseifu Discovery produced no candidate for 76 of
-  100 inputs (coverage 0.24) and Spotlight for 29 (coverage 0.71).
+  100 inputs under `DOCNO` names (coverage 0.24) and for all 100 under opaque
+  names (coverage 0.00); Spotlight produced none for 29 inputs in every
+  condition (coverage 0.71).
 
 Candidate Hit@K shows how deep the first judged-relevant document sits; BM25 and
 TF-IDF score every corpus document positive, so their top-K is a slice of the
