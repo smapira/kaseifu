@@ -418,6 +418,24 @@ impl Bm25Index {
         rank_by_full_order(&full.candidates, shortlist)
     }
 
+    /// Restrict the prediction to the frozen shortlist (issue #44).
+    ///
+    /// The result keeps every offered document, in this scorer's order, so the
+    /// caller can compare lists position by position.
+    pub fn predict_shortlist(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        shortlist: &[&DocRef],
+        candidate_limit: usize,
+    ) -> Prediction {
+        predict_over_shortlist(
+            |ids| self.rank_shortlist(source_doc_id, corpus, ids),
+            shortlist,
+            candidate_limit,
+        )
+    }
+
     /// Ranked positive BM25 candidates, truncated to `candidate_limit`.
     pub fn predict_with_limit(
         &self,
@@ -647,6 +665,22 @@ impl TfIdfIndex {
         rank_by_full_order(&full.candidates, shortlist)
     }
 
+    /// Restrict the prediction to the frozen shortlist (issue #44); see
+    /// [`Bm25Index::predict_shortlist`].
+    pub fn predict_shortlist(
+        &self,
+        source_doc_id: &str,
+        corpus: &Corpus,
+        shortlist: &[&DocRef],
+        candidate_limit: usize,
+    ) -> Prediction {
+        predict_over_shortlist(
+            |ids| self.rank_shortlist(source_doc_id, corpus, ids),
+            shortlist,
+            candidate_limit,
+        )
+    }
+
     pub fn predict_with_limit(
         &self,
         source_doc_id: &str,
@@ -762,6 +796,23 @@ pub fn canonical_candidates(
     shortlist
 }
 
+/// The frozen candidate list of one input as corpus documents, for a scorer that
+/// has to rank exactly the list another system produced (issue #44).
+///
+/// It applies the same filter as the Jev payload ([`canonical_candidates`] with
+/// the file-choice cap), so a `--shortlist` run and the Jev rerank see the same
+/// documents in the same positions.
+pub fn canonical_shortlist<'a>(
+    corpus: &'a Corpus,
+    source_doc_id: &str,
+    offered: &[String],
+) -> Vec<&'a DocRef> {
+    canonical_candidates(corpus, source_doc_id, offered, FILE_CHOICE_MAX_CANDIDATES)
+        .into_iter()
+        .filter_map(|doc_id| corpus.doc_id_of(&doc_id))
+        .collect()
+}
+
 /// The file-name spellings a file-choice payload offers, in the same order as
 /// [`canonical_candidates`].
 ///
@@ -839,6 +890,32 @@ pub fn rank_by_full_order(full_ranking: &[String], shortlist: &[String]) -> Vec<
         .into_iter()
         .map(|(_, _, doc_id)| doc_id.clone())
         .collect()
+}
+
+/// Build a prediction from a scorer's order over a frozen shortlist.
+///
+/// `rank` receives the offered doc ids and must return a permutation of them,
+/// so the prediction never adds or drops a document (issue #44). The first
+/// element is the top-1; `candidates` is that same order truncated to the
+/// candidate cap; `candidate_count` is the shortlist size, zero scores included.
+fn predict_over_shortlist<F>(rank: F, shortlist: &[&DocRef], candidate_limit: usize) -> Prediction
+where
+    F: FnOnce(&[String]) -> Vec<String>,
+{
+    if shortlist.is_empty() {
+        return Prediction::default();
+    }
+    let offered: Vec<String> = shortlist.iter().map(|doc| doc.doc_id.clone()).collect();
+    let ordered = rank(&offered);
+    let candidate_count = offered.len();
+    let doc_id = ordered.first().cloned();
+    let candidates = ordered.into_iter().take(candidate_limit).collect();
+    Prediction {
+        doc_id,
+        candidates,
+        candidate_count,
+        terms: 0,
+    }
 }
 
 /// Number of body terms used as a standalone Spotlight query.

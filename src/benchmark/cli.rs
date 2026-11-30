@@ -18,8 +18,8 @@ use super::qrels::{
     D2dManifest, DatasetInfo, Qrels, build_manifest, load_manifest, newest_manifest,
 };
 use super::run::{
-    RunOutcome, RunRequest, collect_runs, comparison_table, evaluate, jev_dry_run_payloads,
-    write_candidates, write_outputs,
+    RunOutcome, RunRequest, ShortlistSource, collect_runs, comparison_table, evaluate,
+    evaluate_with_shortlist, jev_dry_run_payloads, write_candidates, write_outputs,
 };
 use super::scatter::{
     FILENAME_DOCNO, FILENAME_OPAQUE, STRATEGY_FLAT, STRATEGY_UNIFORM, ScatterManifest, cleanup,
@@ -178,6 +178,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         qrels: Option<PathBuf>,
 
+        /// Score only a frozen Spotlight candidate list. Valid only with
+        /// --system bm25 or --system tfidf; takes a
+        /// candidates-spotlight-*.json sidecar. The source document, duplicate
+        /// ids and ids outside the corpus are removed by the same canonical
+        /// builder the Jev rerank uses, so the result is a permutation of the
+        /// same top-20 Jev sees.
+        #[arg(long, value_name = "FILE")]
+        shortlist: Option<PathBuf>,
+
         /// Spotlight candidate sidecar for --system jev (a
         /// candidates-<system>-<tag>.json sidecar mapping source doc ids to
         /// candidate doc ids in rank order).
@@ -326,6 +335,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             bm25_max_docs,
             candidate_k,
             qrels,
+            shortlist,
             jev_candidates,
             jev_dry_run,
             jev_live,
@@ -341,6 +351,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
                 bm25_max_docs: *bm25_max_docs,
                 candidate_k: *candidate_k,
                 qrels: qrels.clone(),
+                shortlist: shortlist.clone(),
                 jev_candidates: jev_candidates.clone(),
                 jev_dry_run: *jev_dry_run,
                 jev_live: *jev_live,
@@ -823,11 +834,51 @@ struct RunOptions {
     bm25_max_docs: usize,
     candidate_k: usize,
     qrels: Option<PathBuf>,
+    shortlist: Option<PathBuf>,
     jev_candidates: Option<PathBuf>,
     jev_dry_run: bool,
     jev_live: bool,
     jev_preflight: Option<PathBuf>,
     jev_include_body: bool,
+}
+
+/// `--shortlist` is a body-scoring option only: it needs the BM25/TF-IDF
+/// index, and it must not be confused with the Jev candidate input.
+fn validate_shortlist(system: System, has_shortlist: bool, has_jev_candidates: bool) -> Result<()> {
+    if !has_shortlist {
+        return Ok(());
+    }
+    if !matches!(system, System::Bm25 | System::TfIdf) {
+        anyhow::bail!(
+            "--shortlist is only valid with --system bm25 or --system tfidf, not {}",
+            system.as_str()
+        );
+    }
+    if has_jev_candidates {
+        anyhow::bail!("--shortlist and --jev-candidates cannot be combined");
+    }
+    Ok(())
+}
+
+/// Load a Spotlight candidate sidecar as a frozen shortlist, with the same
+/// sidecar-system check the Jev path applies.
+fn load_shortlist(path: &Path) -> Result<ShortlistSource> {
+    let payload: super::run::CandidatePayload = super::read_json(path)
+        .with_context(|| format!("cannot read shortlist sidecar {}", path.display()))?;
+    anyhow::ensure!(
+        payload.system == System::Spotlight.as_str(),
+        "the shortlist must be a real Spotlight sidecar (candidates-spotlight-<tag>.json), not '{}'",
+        payload.system
+    );
+    let candidates = payload
+        .inputs
+        .into_iter()
+        .map(|input| (input.source_doc_id, input.candidates))
+        .collect();
+    Ok(ShortlistSource {
+        candidates,
+        sha256: super::sha256_file(path)?,
+    })
 }
 
 /// Where one run's diagnostics go.
@@ -868,6 +919,24 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
         return Ok(ExitCode::from(2));
     }
     let diag = Diag::for_format(cli.format);
+    if let Err(error) = validate_shortlist(
+        options.system,
+        options.shortlist.is_some(),
+        options.jev_candidates.is_some(),
+    ) {
+        diag.say(format!("FAIL shortlist: {error}"));
+        return Ok(ExitCode::from(1));
+    }
+    let shortlist_source = match options.shortlist.as_ref() {
+        Some(path) => match load_shortlist(path) {
+            Ok(source) => Some(source),
+            Err(error) => {
+                diag.say(format!("FAIL shortlist: {error:#}"));
+                return Ok(ExitCode::from(1));
+            }
+        },
+        None => None,
+    };
     let (manifest_path, manifest) = load_manifest_for_run(workspace, cli.format)?;
     let Some(scatter_manifest) = load_scatter_manifest(workspace)? else {
         diag.say(format!(
@@ -931,7 +1000,14 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
     if options.system == System::Jev {
         return jev_command(cli, &request, &options, diag);
     }
-    let outcome = evaluate(&request, |query, limit| search.search(query, limit))?;
+    let outcome = match shortlist_source.as_ref() {
+        Some(shortlist) => evaluate_with_shortlist(
+            &request,
+            |query, limit| search.search(query, limit),
+            shortlist,
+        )?,
+        None => evaluate(&request, |query, limit| search.search(query, limit))?,
+    };
     let (json_path, csv_path) = write_outputs(workspace, &outcome.report, &outcome.rows)?;
     let candidates_path = write_candidates(workspace, &outcome.report, &outcome.rows)?;
     print_run(cli, &outcome, &json_path, &csv_path, &candidates_path, diag);
@@ -1322,6 +1398,15 @@ fn print_run(
         report.auxiliary.candidate_count.max,
         report.diagnostics.inputs_with_zero_candidates
     ));
+    if let Some(shortlist) = &report.results.shortlist {
+        println!(
+            "shortlist: {} sidecar inputs / {} with candidates / hit@1 given shortlist {:.4} / ceiling {:.4}",
+            shortlist.sidecar_inputs,
+            shortlist.inputs_with_shortlist,
+            shortlist.hit_at_1_given_shortlist,
+            shortlist.shortlist_ceiling
+        );
+    }
     diag.say(format!(
         "scattering: {} seed {} dirs {} / {} / mtime {}",
         report.scattering.strategy,
@@ -1452,6 +1537,7 @@ mod tests {
                 bm25_max_docs,
                 candidate_k,
                 qrels,
+                shortlist,
                 jev_candidates,
                 jev_dry_run,
                 jev_live,
@@ -1464,6 +1550,7 @@ mod tests {
                 assert_eq!(bm25_max_docs, 0);
                 assert_eq!(candidate_k, DEFAULT_CANDIDATE_K);
                 assert_eq!(qrels, None);
+                assert_eq!(shortlist, None);
                 assert_eq!(jev_candidates, None);
                 assert!(!jev_dry_run);
                 assert!(!jev_live);
@@ -1472,6 +1559,42 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_accepts_shortlist_for_body_systems_only() {
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "tfidf",
+            "--shortlist",
+            "/tmp/candidates-spotlight-x.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                system, shortlist, ..
+            } => {
+                assert_eq!(system, "tfidf");
+                assert_eq!(
+                    shortlist,
+                    Some(PathBuf::from("/tmp/candidates-spotlight-x.json"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(validate_shortlist(System::Bm25, true, false).is_ok());
+        assert!(validate_shortlist(System::TfIdf, true, false).is_ok());
+        assert!(
+            validate_shortlist(System::Spotlight, true, false).is_err(),
+            "only the body-scoring systems accept a shortlist"
+        );
+        assert!(
+            validate_shortlist(System::Jev, true, true).is_err(),
+            "the shortlist and the Jev candidate input are mutually exclusive"
+        );
+        assert!(validate_shortlist(System::Spotlight, false, true).is_ok());
     }
 
     #[test]
@@ -1819,6 +1942,7 @@ mod tests {
             bm25_max_docs: 0,
             candidate_k: DEFAULT_CANDIDATE_K,
             qrels: None,
+            shortlist: None,
             jev_candidates: None,
             jev_dry_run: false,
             jev_live: false,
@@ -1860,6 +1984,7 @@ mod tests {
             bm25_max_docs: 0,
             candidate_k: DEFAULT_CANDIDATE_K,
             qrels: None,
+            shortlist: None,
             jev_candidates: candidates,
             jev_dry_run: dry_run,
             jev_live: false,

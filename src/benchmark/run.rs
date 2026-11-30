@@ -16,8 +16,9 @@ use super::gate::IndexReport;
 use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
-    Bm25Index, Bm25Params, Corpus, JevRerank, Prediction, System, TfIdfIndex, predict_jev_rerank,
-    predict_kaseifu_with_limit, predict_random, predict_spotlight,
+    Bm25Index, Bm25Params, Corpus, DocRef, JevRerank, Prediction, System, TfIdfIndex,
+    canonical_shortlist, predict_jev_rerank, predict_kaseifu_with_limit, predict_random,
+    predict_spotlight,
 };
 use super::{
     BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
@@ -50,6 +51,24 @@ pub struct Distribution {
     pub max: f64,
 }
 
+/// Shortlist-restricted metrics. Present only when `--shortlist` is used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortlistStats {
+    /// SHA-256 of the candidate sidecar that supplied the frozen lists.
+    pub sidecar_sha256: String,
+    /// Source documents the sidecar holds a list for.
+    pub sidecar_inputs: usize,
+    /// Evaluated inputs whose canonical shortlist was non-empty.
+    pub inputs_with_shortlist: usize,
+    /// Inputs whose shortlist contained at least one ground-truth document:
+    /// the best Hit@1 a perfect reranker could reach.
+    pub inputs_with_shortlist_truth: usize,
+    /// Hit@1 over inputs with a non-empty shortlist (0 when none).
+    pub hit_at_1_given_shortlist: f64,
+    /// `inputs_with_shortlist_truth / evaluated`: the shortlist ceiling.
+    pub shortlist_ceiling: f64,
+}
+
 /// The four keys the request fixes for `results`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunResults {
@@ -61,6 +80,10 @@ pub struct RunResults {
     /// thresholds <= the requested candidate K are present.
     #[serde(default)]
     pub recall_at_k: BTreeMap<String, f64>,
+    /// Present only for a `--shortlist` run, so every other report is
+    /// byte-identical to before the option existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortlist: Option<ShortlistStats>,
 }
 
 /// The secondary metrics of the request.
@@ -300,6 +323,14 @@ pub struct JevHooks<'a> {
     pub rerank: &'a dyn Fn(&DecisionContext) -> Result<JevRerank>,
 }
 
+/// A loaded Spotlight candidate sidecar used as a frozen shortlist for
+/// BM25/TF-IDF. The map is the same source-doc-id -> ranked-ids shape the Jev
+/// rerank consumes; `canonical_candidates` applies the identical filtering.
+pub struct ShortlistSource {
+    pub candidates: BTreeMap<String, Vec<String>>,
+    pub sha256: String,
+}
+
 /// Run one system over the frozen manifest.
 ///
 /// The gate is checked here as well as by the caller: a run against an
@@ -321,6 +352,31 @@ pub fn evaluate_with_jev_hooks<F>(
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
 {
+    evaluate_inner(request, search, jev, None)
+}
+
+/// Evaluation restricted to a frozen Spotlight shortlist (BM25/TF-IDF only;
+/// the CLI rejects every other system before reaching this point).
+pub fn evaluate_with_shortlist<F>(
+    request: &RunRequest<'_>,
+    search: F,
+    shortlist: &ShortlistSource,
+) -> Result<RunOutcome>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    evaluate_inner(request, search, None, Some(shortlist))
+}
+
+fn evaluate_inner<F>(
+    request: &RunRequest<'_>,
+    search: F,
+    jev: Option<&JevHooks<'_>>,
+    shortlist: Option<&ShortlistSource>,
+) -> Result<RunOutcome>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
     if request.candidate_k == 0 {
         anyhow::bail!("candidate-k must be at least 1");
     }
@@ -336,6 +392,8 @@ where
 
     let mut rows: Vec<InputResult> = Vec::new();
     let mut truths: Vec<BTreeSet<String>> = Vec::new();
+    let mut shortlist_sizes: Vec<usize> = Vec::new();
+    let mut shortlist_truth: Vec<bool> = Vec::new();
     let mut skipped_missing_input = 0usize;
     let mut inputs_with_empty_terms = 0usize;
     for entry in &request.manifest.entries {
@@ -347,14 +405,31 @@ where
             continue;
         };
         ensure_inside(corpus.root(), &path)?;
-        let (prediction, latency_ms) =
-            predict_one(request, &corpus, &body_index, &path, &search, jev)?;
+        let truth = ground_truth_set(request.qrels, entry)?;
+        let offered: &[String] = shortlist
+            .and_then(|source| source.candidates.get(&entry.source_doc_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let canonical =
+            shortlist.map(|_| canonical_shortlist(&corpus, &entry.source_doc_id, offered));
+        let (prediction, latency_ms) = predict_one(
+            request,
+            &corpus,
+            &body_index,
+            &path,
+            &search,
+            canonical.as_deref(),
+            jev,
+        )?;
         if request.system == System::Kaseifu && prediction.terms == 0 {
             inputs_with_empty_terms += 1;
         }
-        let truth = ground_truth_set(request.qrels, entry)?;
         let predicted_doc_id = prediction.doc_id.clone().unwrap_or_default();
         let hit = prediction_is_hit(&prediction, &truth);
+        if let Some(canonical) = &canonical {
+            shortlist_sizes.push(canonical.len());
+            shortlist_truth.push(canonical.iter().any(|doc| truth.contains(&doc.doc_id)));
+        }
         rows.push(InputResult {
             source_doc_id: entry.source_doc_id.clone(),
             predicted_doc_id,
@@ -373,13 +448,18 @@ where
         );
     }
 
+    let shortlist_stats =
+        shortlist.map(|source| shortlist_stats(&rows, &shortlist_sizes, &shortlist_truth, source));
     let recall = recall_at_k(&rows, &truths, request.candidate_k);
     let report = build_report(
         request,
         &corpus,
         &body_index,
         rows.clone(),
-        recall,
+        ScoreSummary {
+            recall,
+            shortlist: shortlist_stats,
+        },
         RunCounts {
             skipped_missing_input,
             inputs_with_empty_terms,
@@ -390,6 +470,31 @@ where
         },
     );
     Ok(RunOutcome { report, rows })
+}
+
+/// Aggregate shortlist metrics. `sizes` and `has_truth` are in evaluated
+/// input order and aligned with `rows`.
+fn shortlist_stats(
+    rows: &[InputResult],
+    sizes: &[usize],
+    has_truth: &[bool],
+    source: &ShortlistSource,
+) -> ShortlistStats {
+    let inputs_with_shortlist = sizes.iter().filter(|size| **size > 0).count();
+    let inputs_with_shortlist_truth = has_truth.iter().filter(|hit| **hit).count();
+    let hits_given = rows
+        .iter()
+        .zip(sizes)
+        .filter(|(row, size)| **size > 0 && row.hit)
+        .count();
+    ShortlistStats {
+        sidecar_sha256: source.sha256.clone(),
+        sidecar_inputs: source.candidates.len(),
+        inputs_with_shortlist,
+        inputs_with_shortlist_truth,
+        hit_at_1_given_shortlist: ratio(hits_given, inputs_with_shortlist),
+        shortlist_ceiling: ratio(inputs_with_shortlist_truth, rows.len()),
+    }
 }
 
 /// The body index used by the non-Spotlight retrieval systems.
@@ -424,6 +529,7 @@ fn predict_one<F>(
     body_index: &Option<BodyIndex>,
     path: &Path,
     search: &F,
+    shortlist: Option<&[&DocRef]>,
     jev: Option<&JevHooks<'_>>,
 ) -> Result<(Prediction, u64)>
 where
@@ -439,7 +545,15 @@ where
         .context("input document is not part of the corpus")?
         .to_string();
     let started = Instant::now();
-    let prediction = predict_ranked(request, corpus, body_index, &source_doc_id, search, jev)?;
+    let prediction = predict_ranked(
+        request,
+        corpus,
+        body_index,
+        &source_doc_id,
+        search,
+        shortlist,
+        jev,
+    )?;
     Ok((prediction, started.elapsed().as_millis() as u64))
 }
 
@@ -452,6 +566,7 @@ fn predict_ranked<F>(
     body_index: &Option<BodyIndex>,
     source_doc_id: &str,
     search: &F,
+    shortlist: Option<&[&DocRef]>,
     jev: Option<&JevHooks<'_>>,
 ) -> Result<Prediction>
 where
@@ -464,6 +579,7 @@ where
             corpus,
             source_doc_id,
             request.candidate_k,
+            shortlist,
         )),
         System::TfIdf => Ok(predict_body_index(
             body_index,
@@ -471,6 +587,7 @@ where
             corpus,
             source_doc_id,
             request.candidate_k,
+            shortlist,
         )),
         System::Spotlight => predict_spotlight(corpus, source_doc_id, request.candidate_k, search),
         System::Random => Ok(predict_random(corpus, source_doc_id, request.seed)),
@@ -487,14 +604,21 @@ fn predict_body_index(
     corpus: &Corpus,
     source_doc_id: &str,
     candidate_k: usize,
+    shortlist: Option<&[&DocRef]>,
 ) -> Prediction {
     match (want_bm25, body_index) {
-        (true, Some(BodyIndex::Bm25(index))) => {
-            index.predict_with_limit(source_doc_id, corpus, candidate_k)
-        }
-        (false, Some(BodyIndex::TfIdf(index))) => {
-            index.predict_with_limit(source_doc_id, corpus, candidate_k)
-        }
+        (true, Some(BodyIndex::Bm25(index))) => match shortlist {
+            Some(shortlist) => {
+                index.predict_shortlist(source_doc_id, corpus, shortlist, candidate_k)
+            }
+            None => index.predict_with_limit(source_doc_id, corpus, candidate_k),
+        },
+        (false, Some(BodyIndex::TfIdf(index))) => match shortlist {
+            Some(shortlist) => {
+                index.predict_shortlist(source_doc_id, corpus, shortlist, candidate_k)
+            }
+            None => index.predict_with_limit(source_doc_id, corpus, candidate_k),
+        },
         _ => Prediction::default(),
     }
 }
@@ -586,23 +710,32 @@ struct Timestamps {
     finished_at: String,
 }
 
+/// Metrics computed from the finished rows, passed to the report builder as
+/// one value so the builder keeps a readable argument count.
+struct ScoreSummary {
+    recall: BTreeMap<String, f64>,
+    shortlist: Option<ShortlistStats>,
+}
+
 fn build_report(
     request: &RunRequest<'_>,
     corpus: &Corpus,
     body_index: &Option<BodyIndex>,
     rows: Vec<InputResult>,
-    recall: BTreeMap<String, f64>,
+    scores: ScoreSummary,
     counts: RunCounts,
     stamps: Timestamps,
 ) -> RunReport {
     let inputs = rows.len();
     let search_scope = corpus.root().to_string_lossy().to_string();
     let chain = toolchain();
+    let mut results = run_results_with_recall(&rows, scores.recall);
+    results.shortlist = scores.shortlist;
     RunReport {
         benchmark: BENCHMARK_ID.to_string(),
         metric: "hit@1".to_string(),
         system: request.system.as_str().to_string(),
-        results: run_results_with_recall(&rows, recall),
+        results,
         auxiliary: auxiliary_of(&rows),
         scattering: scattering_of(request.scatter),
         diagnostics: Diagnostics {
@@ -653,6 +786,7 @@ pub fn run_results_with_recall(
         hit_at_1: ratio(hits, evaluated),
         coverage: ratio(with_result, evaluated),
         recall_at_k,
+        shortlist: None,
     }
 }
 
@@ -1605,7 +1739,10 @@ pub fn evaluate_jev_live(
         &corpus,
         &None,
         rows.clone(),
-        recall,
+        ScoreSummary {
+            recall,
+            shortlist: None,
+        },
         RunCounts {
             skipped_missing_input,
             inputs_with_empty_terms: 0,
@@ -1845,6 +1982,31 @@ mod tests {
     }
 
     #[test]
+    fn shortlist_stats_separate_conditional_hit_from_the_ceiling() {
+        let rows = vec![
+            candidate_row("A", &["TRUTH", "X"], true, 2),
+            candidate_row("B", &[], false, 0),
+            candidate_row("C", &["X"], false, 1),
+        ];
+        let sizes = vec![2, 0, 1];
+        let has_truth = vec![true, false, true];
+        let source = ShortlistSource {
+            candidates: BTreeMap::from([
+                ("A".to_string(), vec!["TRUTH".to_string(), "X".to_string()]),
+                ("C".to_string(), vec!["X".to_string()]),
+            ]),
+            sha256: "abc".to_string(),
+        };
+        let stats = shortlist_stats(&rows, &sizes, &has_truth, &source);
+        assert_eq!(stats.sidecar_inputs, 2);
+        assert_eq!(stats.inputs_with_shortlist, 2);
+        assert_eq!(stats.inputs_with_shortlist_truth, 2);
+        assert!((stats.hit_at_1_given_shortlist - 0.5).abs() < 1e-12);
+        assert!((stats.shortlist_ceiling - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(stats.sidecar_sha256, "abc");
+    }
+
+    #[test]
     fn candidate_payload_is_deterministic_and_contains_no_aggregates() {
         let report = sample_report("tfidf", 0.5);
         let rows = vec![
@@ -1955,6 +2117,7 @@ mod tests {
                 hit_at_1,
                 coverage: 0.75,
                 recall_at_k: BTreeMap::new(),
+                shortlist: None,
             },
             auxiliary: Auxiliary {
                 no_result_rate: 0.25,
