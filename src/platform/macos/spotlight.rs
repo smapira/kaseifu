@@ -190,6 +190,17 @@ where
     Ok(hits)
 }
 
+/// [`search_in`] captured with a fixed scope.
+///
+/// Both `--roots` (issue #19) and `[discovery] roots` (issue #23) hand the
+/// pipeline a [`Fn`] boundary, so the scope reaches Discovery through the same
+/// seam everywhere and no second discovery implementation exists. An empty
+/// `roots` keeps the historical answer: [`search_in`] falls back to
+/// [`default_roots`].
+pub fn scoped_search(roots: &[PathBuf]) -> impl Fn(&str, usize) -> Result<Vec<String>> + '_ {
+    move |query, limit| search_in(query, limit, roots)
+}
+
 /// One `mdfind` invocation, optionally scoped to one root.
 fn run_mdfind(query: &str, root: Option<&Path>, limit: usize) -> Result<Vec<String>> {
     let output = Command::new("mdfind")

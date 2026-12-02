@@ -101,9 +101,6 @@ recorded in `documents/plans/dev/20261127-trec-verification-runbook.md`.
 
 Remaining work:
 
-* `scan` is a placeholder: it prints the target directory and reports
-  `status: not-implemented` (see `src/main.rs` and the `scan` entry in
-  `README.md`).
 * The context cache in Milestone 6 is not implemented.
 * Source URL normalization in Milestone 2 is not implemented.
 * The current TREC Robust04 verification run has not passed its Spotlight index

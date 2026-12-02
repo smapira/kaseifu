@@ -7,6 +7,12 @@
   the same-candidate comparison. The host index loss described in section 3
   was worked around by re-scattering and indexing on the guest; nothing was
   reset or deleted.
+- Corrected 2026-12-02: the artefact-mode statement is corrected (the `0644`
+  mode and open issue #36 it cited are fixed and measured, section 11 item 12),
+  every cell and required comparison without a measurement is listed as blocked
+  with its failed gate and missing prerequisite (section 9), and the 2026-11-30
+  guest volume expansion carries an unresolved provenance question
+  (section 3.1). No measured value was changed or reinterpreted.
 - Scope: aggregate results only. This document contains no document
   identifiers, corpus text, qrels rows, candidate lists, request payloads or
   credentials; the only identifiers used are counts, scores, timings, byte
@@ -121,7 +127,9 @@ the guest was used for every index-dependent run.
 ### 2026-11-30 guest rebuild
 
 The guest volume was expanded and the missing conditions were re-created from
-condition A's scatter. The scatter copies document bytes, and the proof is the
+condition A's scatter. *(This sentence is preserved as recorded; the volume
+expansion it describes is **not** authorized by #46 and is not confirmed — see
+section 3.1.)* The scatter copies document bytes, and the proof is the
 tree hash, not a claim: B, C and D each reproduce the tree SHA-256 recorded in
 the earlier host manifest. No corpus image, prior index or prior result was
 modified.
@@ -132,6 +140,88 @@ modified.
 | B | `871a66a2…` | 528,155 checked, 0 mismatches | ready, 100/100 + 100/100 | 528,155 / 528,008 |
 | C | `fe9cb2f7…` | 528,155 checked, 0 mismatches | ready, 100/100 + 100/100 | 528,155 / 528,008 |
 | D | `05863b36…` | 528,155 checked, 0 mismatches | ready, 100/100 + 100/100 | 528,155 / 528,008 |
+
+### 3.1 Provenance question: the 2026-11-30 guest volume expansion (unresolved)
+
+The "2026-11-30 guest rebuild" paragraph above is inconsistent with #46, and
+this correction does not settle it. Neither side is edited to match the other.
+
+- **What #46 records.** #46 is the environment-preparation issue for exactly this
+  work. Creating, resizing, reconfiguring or snapshotting a VM is listed as out
+  of scope, "creating this issue does not authorize any of the above", and the
+  2026-11-28 read-only preflight states that "no cleanup, data movement,
+  deletion, index reset or rebuild, VM change, or benchmark/API run" was
+  performed. Its capacity gate is recorded as failing on the guest: 10.73 GiB
+  free against a derived B–D need of 13.79 GiB / 14.81 GB, short 3.06 GiB /
+  3.29 GB before headroom and 6.06 GiB / 6.51 GB with 3 GiB headroom.
+- **What this report records.** That the guest volume was expanded, that B, C and
+  D were re-created from condition A's scatter, and that each condition then
+  passed `verify-scatter`, a 100-sample gate and full scoped coverage (table
+  above). Those values are left exactly as recorded.
+- **What the repository can evidence.** The figures, commands and timestamps in
+  this document, and the code paths it cites. The repository alone cannot
+  establish authorization or the current guest state. The read-only guest
+  observations below establish that a separate benchmark image and its
+  condition directories exist, but do not validate their contents against the
+  recorded run artifacts or settle authorization (section 13).
+- **State: unknown, pending the owner's confirmation.** Two readings stay open
+  and neither is asserted here. (a) The operation was authorized outside #46,
+  in which case #46's scope statement is out of date for that one action and
+  #46 needs the amendment. (b) It was not performed as described, in which case
+  the *provenance* of the B–D values is wrong — not the numbers themselves —
+  and those cells need re-measurement before they can be cited as guest
+  results.
+- **Read-only current guest investigation (2026-12-02).** The first check used
+  the runbook's expected `~/Documents/kaseifu-benchmark`, which is absent. That
+  path assumption was wrong; it was not evidence that the prior data had
+  disappeared. The actual guest root is `~/kaseifu-tart-benchmark`, which has a
+  `kaseifu-bench` 0.16.0 binary and the sparse image
+  `volumes/TartTrecDiscovery.sparseimage`. Its APFS volume has a 48.3 GB virtual
+  capacity and 21.0 GB in use; the sparse backing image occupied about 27.6 GB.
+  The image was not attached at the first check. A temporary read-only attach at
+  the volume's expected `/Volumes/TartTrecDiscovery` mount point exposed the D2D
+  manifest, `workspace/scattered`, runs, and B/C/D condition directories. A
+  second, separate `tart-trec-index.sparseimage` contains a `TartTrecIndex` APFS
+  volume; it too was unmounted. Its read-only mount showed `.Spotlight-V100`, no
+  `.metadata_never_index` marker, and `mdutil` still reported indexing disabled.
+  That index volume has 12.7 GB virtual capacity, 3.4 GB in use, and 8.6 GiB
+  available when mounted. Each of the four scatter manifests lists 528,155
+  files, and a metadata-only sample
+  at five evenly spaced manifest positions per condition found all 5 paths with
+  recorded sizes matching. The manifests record roots below that mount point.
+  Attaching the image at a different path made `verify-scatter` report all
+  528,155 manifested files missing; this was a mount-path mismatch, not accepted
+  evidence of data loss. A full read-only `verify-scatter` at the recorded mount
+  point ran for over six minutes without completing; repeating the same scan was
+  stopped after about two minutes to avoid redundant I/O. Full content integrity
+  is still unverified. A five-sample `check-index` attempt also did not finish;
+  no readiness result was obtained. Both images were detached afterward. The
+  guest Data volume had 10 GiB available. Spotlight indexing reported enabled
+  on `/` but disabled on the Data, Discovery, and Index volumes. No
+  `.metadata_never_index` marker was found at the checked Data-volume root,
+  `/Volumes`, or either image-volume root; the cause remains unknown and
+  indexing was not enabled. Read-only checks of the available guest zsh history
+  found no `mdutil` commands; a seven-day unified-log query for the `mdutil`
+  process had no recognizable `-i on`, `-i off`, or `-E` action. This does not
+  prove who changed the state or why. The current `check-index` code reads
+  `mdutil` status for `/` and `/System/Volumes/Data`, preferring `/`, not the
+  scatter root. Its `indexing_enabled` field can therefore say `true` while the
+  corpus volume is disabled; the separate read-only `mdutil -s` result and
+  scoped `mdfind` probes are needed. The guest binary is version 0.16.0, but
+  its source commit/hash has not been matched to the current worktree. No
+  benchmark run, Jev request, data move, or index change was performed. SSH
+  worked; no Tart Guest Agent installation or configuration was attempted. This
+  explains why the data was not found at the initially searched path, but does
+  not settle whether the historical volume expansion was authorized or whether
+  all current files match the recorded run outputs.
+- **Evidence that would settle it, without a new measurement.** (1) The owner's
+  statement of whether a guest disk/volume operation was authorized, and when.
+  (2) The guest's own read-only record: `diskutil list` / `diskutil apfs list`
+  for the container and volume sizes, plus the modification times of the B, C
+  and D `workspace/manifests/scattering.json` and `runs/` entries. (3) The
+  private B–D run JSONs: `started_at` / `finished_at`, the recorded binary
+  SHA-256 and `reproducibility.manifest.sha256` (`src/benchmark/run.rs`) must
+  agree with section 2 and with the stored scatter manifests.
 
 ## 4. Results — conditions A–D
 
@@ -177,6 +267,12 @@ Hit@1 / Candidate Hit@20 / coverage:
 | TF-IDF | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 |
 | Spotlight | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 |
 | Kaseifu Discovery | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 |
+
+Jev and the `--shortlist` comparison have no C/D data anywhere in this document.
+Those four cells are **blocked**, not left out for space: each needs a guest run
+that has not happened, and Jev additionally needs a reviewed preflight and an
+env-only credential. Section 9 names the failed gate and the missing
+prerequisite for each.
 
 The body systems are exactly invariant: the fresh random, BM25 and TF-IDF
 candidate sidecars are byte-identical across A–D (BM25
@@ -277,9 +373,13 @@ every condition. The effect is on whether any candidate is returned, not on
 relevance ranking; the earlier A/B candidate sets already contained no
 judged-relevant document at any K.
 
-**Not measured:** Jev and the `--shortlist` comparison on C/D. Jev was run on
-A and B only; the shortlist comparison was run on A and B only. No claim is
-made about how Jev or the same-candidate rerank behaves on opaque names.
+**Not measured — blocked cells, not omissions:** Jev and the `--shortlist`
+comparison on C/D. Jev was run on A and B only; the shortlist comparison was
+run on A and B only. The C/D Spotlight sidecars exist, but no Jev run is
+recorded for either and neither C/D comparison has been run (section 6: C/D were
+never sent to Jev). Section 9 records the failed gate and the missing
+prerequisite for each of these four cells. No claim is made about how Jev or
+the same-candidate rerank behaves on opaque names.
 
 One design tradeoff is independent of the scores: `DOCNO` names expose the TREC
 document id in the path (acceptable only inside the private corpus), while
@@ -433,14 +533,224 @@ regression on B produced BM25 sidecar `a5153ab2…` and TF-IDF `86bc869b…`,
 byte-identical to the pre-change runs, and the JSON has no `results.shortlist`
 key when the flag is absent. No commit, push or issue edit was made.
 
-## 9. Limitations
+## 9. Blocked cells and required comparisons with no measurement
+
+Everything in this section has no measurement. None of it is a reporting
+omission: each item needs a guest operation that has not been performed, and the
+failed gate or blocking condition is named. A blocked cell stays unmeasured —
+the #44 completion rule does not accept a limitation statement in its place — so
+these rows are recorded here rather than folded into section 11. The environment
+values quoted below are #46's, not new measurements. "C's/D's Spotlight sidecar
+exists" means the artefact those measured runs wrote — `write_candidates` in
+`src/benchmark/run.rs` writes a `candidates-<system>-<tag>.json` for every run —
+not a new claim.
+
+| Missing item | Where it belongs | Failed gate / exact blocking condition | Missing prerequisite |
+|---|---|---|---|
+| Jev, condition C | sections 4, 6, 8 | No Jev run of either kind is recorded for C: section 6 records that C/D were not sent to Jev and its preflight table has an A and a B column only. Whether a C dry run was ever made is not recorded here | A reviewed `--jev-dry-run --jev-include-body` preflight over C's own sidecar, an env-only credential (`KASEIFU_KEY_SOURCE=env`, no Keychain fallback), then the live run — a guest run that has not happened |
+| Jev, condition D | sections 4, 6, 8 | Same, on D's own sidecar | Same, on D — a guest run that has not happened |
+| `--shortlist` BM25 and TF-IDF, condition C | section 8 | C's Spotlight sidecar exists; the two shortlist runs do not | A guest run that has not happened; no API call and no gate beyond the per-condition index gate already recorded in section 3 |
+| `--shortlist` BM25 and TF-IDF, condition D | section 8 | Same, on D | Same, on D — a guest run that has not happened |
+| Corpus-size latency series | sections 4 (latency), 7 | Only one corpus size (528,155 documents) is measured; no second scatter or index exists for a size series | Guest capacity headroom with a non-destructive workspace: a subset scatter **plus its own Spotlight index** and a `check-index --samples 100` gate on that root. #46 records the guest at 10.73 GiB free against a derived B–D need of 13.79 GiB / 14.81 GB, so the capacity gate is not satisfied. The subset size and the subset's source directory are not defined anywhere in the repository |
+| `--discovery-terms body-sanitized` against `body` and TF-IDF | section 9.1 | The variant is decided, implemented and fixture-tested (`src/benchmark/systems.rs`); no run exists | Guest Spotlight readiness for condition A plus the three runs; every other setting is already fixed in section 9.1 — a guest run that has not happened |
+| Kaseifu Discovery query-term counts for A–D | section 4, "reported separately" | Not in this report | The private run JSONs of the A–D Discovery runs (`DiscoveryTermStats`, `src/benchmark/run.rs`). Whether those runs recorded the field cannot be determined from the repository, so this may instead need a guest run |
+| Self-exclusion evidence for A–D (a #44 validity check: an input must not appear in its own candidate list) | section 2 | No aggregate statement in this report | An aggregate check over the private candidate sidecars, or a guest run. The code excludes the source document (`src/benchmark/systems.rs`) but no recorded result states it |
+
+The guest-wide gates behind the first five rows include #46's historical values,
+not re-measured here: condition A previously passed 100/100 by name and 100/100
+by content (section 3), while B–D readiness was not established in the
+2026-11-28 preflight and its capacity gate failed. The 2026-12-02 read-only check
+found the currently attached VM reports Spotlight indexing disabled on both the
+Data volume and the `TartTrecDiscovery` image; the full `verify-scatter` at the
+manifest's recorded mount path did not finish, so neither the historical
+readiness nor current scatter integrity is accepted as verified for this
+session. Read these facts with section 3.1, which leaves the 2026-11-30 volume
+expansion unresolved: if reading (b) there is the true one, the B–D values still
+need re-measurement before any new C/D row is added to them.
+
+### 9.1 `--discovery-terms body-sanitized` (issue #51)
+
+#51 fixed the rule for benchmark-only body-derived Discovery terms — markup
+removed and replaced by a space, NFKC then lowercase, Unicode-aware tokens,
+English stopwords dropped before the cap, raw-frequency selection with the
+tie-break on term order, 20-term cap, short or empty query rather than a
+fallback to file-name terms — and implemented it as a separate term source,
+`--discovery-terms body-sanitized`, with synthetic-text fixtures
+(`src/benchmark/systems.rs`, `src/benchmark/cli.rs`; decided in
+[20261201b](20261201b-discovery-body-term-normalization.md) sections 3 and 6).
+`--discovery-terms body` (#47's V1) and the product default are unchanged.
+
+It has **no** measurement: no Hit@1, no Candidate Hit@K, no coverage figure
+exists for it in this repository, and the same guest prerequisite that blocks the
+other rows above blocks its comparison. The comparison settings are already
+fixed and must not be changed when the run happens
+([20261201b](20261201b-discovery-body-term-normalization.md) section 7.2):
+
+| Setting | Value |
+|---|---|
+| Venue, condition | `spotlight-test` guest only; condition A (`--strategy flat --filename docno`) |
+| Inputs | the frozen 100-input manifest's first 50 entries, no randomness — the same subset #47's first controlled run used; denominator 50 |
+| seed, candidate cap | 42, `--candidate-k 100` |
+| Arms | `--discovery-terms body`, `--discovery-terms body-sanitized`, `--system tfidf`; everything else identical |
+| Metrics | Hit@1, Candidate Hit@5/10/20/100, coverage, zero-candidate inputs, terms per input, query latency p50/p95 — each with its denominator |
+| qrels | read only after the candidate list for an input is frozen; never for term selection or tuning |
+| Output | a new private run root; existing results are not overwritten; aggregates only |
+| Product default | unchanged (file name and metadata terms) |
+
+The only body-term measurements in the repository are #47's V1 numbers on the
+50-input subset — Hit@1 .20, Candidate Hit@100 .56, coverage .74, 13
+zero-candidate inputs (`20261128d` section 12). They are a `body` result, not a
+`body-sanitized` result, and are not reused as one.
+
+## 10. Next step: the guest commands for the blocked items (not yet run)
+
+**No command in this section has been run.** They are the sequence for the
+`spotlight-test` guest, in order, with the placeholders of section 12 (`$B`,
+`$W`, `<tag>`). Three rules govern every step:
+
+- **The gate comes first.** `check-index --samples 100` plus both scoped `mdfind`
+  counts on that condition must pass before any index-dependent run; a 5-sample
+  pass is a latency probe, not readiness (section 4,
+  `documents/benchmark-environment.md` section 4).
+- **Read the run's own record.** Every run JSON carries
+  `reproducibility.manifest.sha256`, the binary hash and its start/stop time
+  (`src/benchmark/run.rs`), so the input set and build of a row can be checked
+  afterwards instead of assumed.
+- **Order across items:** gates, then the runs that need no API (shortlist, body
+  terms), then the latency series, then Jev last — it costs money and must not
+  overlap a measurement run (`20261128d` section 7).
+
+### 10.1 Gates
+
+```bash
+for C in C D; do
+  $B --workspace $W/cond-$C verify-scatter --format json
+  $B --workspace $W/cond-$C check-index --samples 100 --timeout-ms 30000 --format json
+  mdfind -onlyin $W/cond-$C/workspace/scattered 'kMDItemFSName == "*.txt"' | wc -l
+  mdfind -onlyin $W/cond-$C/workspace/scattered 'kMDItemTextContent == "*"' | wc -l
+done
+```
+
+Expected on this corpus: `ready: true` with 100/100 by name and by content,
+528,155 / 528,155 names and 528,008 / 528,155 bodies
+(`documents/benchmark-environment.md` section 4). If the counts are not those,
+stop: do not re-scatter, do not rebuild the index, record the failed gate.
+
+### 10.2 `--shortlist` on C and D (no API)
+
+```bash
+for C in C D; do
+  for S in bm25 tfidf; do
+    $B --workspace $W/cond-$C run --system $S --seed 42 --candidate-k 100 \
+      --shortlist $W/cond-$C/runs/candidates-spotlight-<tag>.json
+  done
+done
+```
+
+`<tag>` is that condition's own Spotlight sidecar tag, the same one a Jev run on
+that condition would take. Report the four rows beside section 8's A/B rows and
+state the denominator (100 evaluated; 71 with a non-empty list on A and B — the
+C/D figure comes from the run, not from this document).
+
+### 10.3 `body-sanitized` on the 50-input subset (no API)
+
+`run` reads the **newest** `d2d-*.json` in `<workspace>/manifests/`
+(`newest_manifest`, `src/benchmark/qrels.rs`), so the subset manifest must be the
+newest file there and no other manifest may be newer. The file name that #47's
+run used is **not recorded in the repository**, so establish the input set first
+and confirm, per run, which manifest a row actually used:
+
+```bash
+ls -t $W/cond-A/manifests          # newest first; the head is what a run takes
+python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["manifest_sha256"])' \
+  <subset-manifest>
+
+for T in body body-sanitized; do
+  $B --workspace $W/cond-A run --system kaseifu --seed 42 --candidate-k 100 \
+    --discovery-terms $T
+done
+$B --workspace $W/cond-A run --system tfidf --seed 42 --candidate-k 100
+```
+
+`--discovery-terms` is refused for any system other than `kaseifu`
+(`validate_discovery_terms`, `src/benchmark/cli.rs`), which is why the TF-IDF arm
+carries no such flag. If no 50-input manifest exists any more, the only in-tool
+way to build one is `$B --workspace $W/cond-A prepare --seed 42 --max-inputs 50`,
+which writes `manifests/d2d-seed42-50.json` — **rewriting that path if it is
+already there** — and selects its inputs by keyed-hash rank (`select_inputs`,
+`src/benchmark/qrels.rs`): a different set from "the first 50 entries of the
+100-input manifest" that #47 recorded. Record which set was used; the two must
+not be treated as the same inputs.
+
+### 10.4 Latency series (two owner decisions first)
+
+Two inputs are missing and are not invented here: the subset size `N`, and the
+directory holding that subset's documents — `scatter` copies a whole source
+directory and has no per-document limit. Defining them and creating that
+directory is an owner-authorized data operation on the guest, and the scatter
+plus its index must fit under #46's capacity gate. With those fixed:
+
+```bash
+$B --workspace $W/lat-sub scatter --source <subset-source-dir> \
+  --strategy flat --filename docno --seed 42
+$B --workspace $W/lat-sub verify-scatter --format json
+$B --workspace $W/lat-sub check-index --samples 100 --timeout-ms 30000 --format json
+mdfind -onlyin $W/lat-sub/workspace/scattered 'kMDItemFSName == "*.txt"' | wc -l
+for S in random bm25 tfidf spotlight kaseifu; do
+  $B --workspace $W/lat-sub run --system $S --seed 42 --candidate-k 100
+done
+```
+
+Copy the frozen 100-input manifest into `$W/lat-sub/manifests/` and check the
+hash each run records; report the evaluated and skipped counts, because an input
+whose document is absent from the subset is skipped and must not silently leave
+the denominator. Report index build time separately from query latency
+(`20261128c` section 4), and keep the existing one-size point (section 7) as the
+full-size arm.
+
+### 10.5 Jev on C and D (dry run, review, then live)
+
+```bash
+# the key stays in the session environment: export it, never echo it, never
+# write it into the guest or a file (section 6)
+export KASEIFU_KEY_SOURCE=env
+
+for C in C D; do
+  $B --workspace $W/cond-$C run --system jev --seed 42 --candidate-k 100 \
+    --jev-candidates $W/cond-$C/runs/candidates-spotlight-<tag>.json \
+    --jev-dry-run --jev-include-body
+done
+# review both payloads-manifest.json files before the next block: model, payload
+# mode, D2D manifest hash, sidecar hash and every payload size/sha256. No API
+# call has happened yet.
+for C in C D; do
+  $B --workspace $W/cond-$C run --system jev --seed 42 --candidate-k 100 \
+    --jev-candidates $W/cond-$C/runs/candidates-spotlight-<tag>.json \
+    --jev-preflight $W/cond-$C/runs/jev-payloads-<tag>/payloads-manifest.json \
+    --jev-include-body --jev-live
+done
+```
+
+The live run verifies the preflight (model, payload mode, D2D manifest,
+candidate sidecar, every payload hash) **before** it resolves any credential and
+refuses on any mismatch (`run --help`, `src/benchmark/cli.rs`). One condition at
+a time, serially, one attempt per input, no retries; stop on the first fatal
+API, configuration or invalid-response error, or after three consecutive
+transport failures; record payload bytes, reported tokens and reported cost, and
+never log body text (section 6). C/D are new spend: unlike the A/B runs, no
+upper-bound projection for them exists in this repository.
+
+## 11. Limitations
 
 1. **Jev and the shortlist comparison on C/D are missing.** Both were measured
-   on A and B only; no claim is made about opaque names for either.
+   on A and B only; no claim is made about opaque names for either. These are
+   blocked cells with a named missing prerequisite, not accepted omissions:
+   section 9.
 2. **B–D were scattered from A's scatter, not the corpus image.** The scatter
    copies document bytes, and each resulting tree SHA-256 matches the stored
    host manifest (B `871a66a2…`, C `fe9cb2f7…`, D `05863b36…`), so this is a
-   provenance note, not an assumption about the data.
+   provenance note, not an assumption about the data. The volume expansion that
+   made room for those scatters is the unresolved item in section 3.1.
 3. **The host index loss is unexplained.** The whole Data-volume index vanished
    while mdworkers were running; no reset command was issued. The condition-A
    Spotlight run at 07:24Z is invalid and must not be used.
@@ -460,10 +770,23 @@ key when the flag is absent. No commit, push or issue edit was made.
     is an implementation property, not a lower bound.
 11. **Latency is environment-specific** (4-vCPU guest) and was measured at one
     corpus size only.
-12. **New sidecars keep the tool's existing 0644 mode** (open issue #36); the
-    directory is private and nothing is added to Git.
+12. **Run artefacts are owner-only, independent of the umask.** `runs/` is
+    `0700` and every file that names documents — run JSON, per-input CSV,
+    candidate sidecar, Jev payload and payload manifest — is `0600`:
+    `write_private_file`, `create_private_file`, `ensure_private_dir` and
+    `write_json` in `src/benchmark/mod.rs` set the mode explicitly, and a file an
+    earlier version wrote as `0644` is closed before its content is replaced.
+    This is pinned by the unit test `run_artifacts_are_owner_only`
+    (`src/benchmark/mod.rs`) and by `tests/v134_bench_artifact_modes_test.rs`,
+    which spawns the real binary under `umask 000` and reads the modes it leaves
+    behind. **This corrects the 2026-11-30 note that said the sidecars kept the
+    tool's `0644` mode and cited issue #36 as open.** #36's record on GitHub is
+    still open, but the change it asks for is in the tree and measured; neither
+    the mode nor the tracker may be cited as a live defect any more. That test
+    did not exist when the section 2 test count was recorded, so the count stays
+    a figure for that run, not a current total.
 
-## 10. Reproduction
+## 12. Reproduction
 
 Paths are placeholders: `$REPO` is the checkout, `$B` the release binary, `$W`
 the benchmark workspace on the host, `$GUEST_WORKSPACE` the dedicated APFS
@@ -529,7 +852,7 @@ KASEIFU_KEY_SOURCE=env $B --workspace $W/cond-A run --system jev \
   --jev-include-body --jev-live
 ```
 
-## 11. Privacy and artefacts
+## 13. Privacy and artefacts
 
 - The corpus, qrels rows, per-document predictions, candidate sidecars,
   Jev payloads and payload manifests stay in the private benchmark workspace

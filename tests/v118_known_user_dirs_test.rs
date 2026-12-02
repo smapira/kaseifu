@@ -58,7 +58,7 @@ fn v118_an_unindexed_file_still_gets_the_standard_folder() {
         prior
             .reasons
             .iter()
-            .any(|reason| reason == "standard folder for documents (prior)"),
+            .any(|reason| reason == "standard folder for documents (type default for pdf)"),
         "reasons: {:?}",
         prior.reasons
     );

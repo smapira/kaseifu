@@ -1,9 +1,11 @@
-//! v0.9.9 `undo` / `scan` / `watch` `--format json` tests (M1).
+//! v0.9.9 `undo` / `watch` `--format json` tests (M1).
 //!
-//! `undo` and `scan` print one parseable document; `watch` prints JSON Lines
-//! (one object per line). Text output is unchanged. Every child runs with an
-//! isolated HOME in a temporary directory; the developer's real journal is
-//! never opened. Runs are bounded by a deadline so a hang fails the test.
+//! `undo` prints one parseable document; `watch` prints JSON Lines (one object
+//! per line). Text output is unchanged. The `scan` placeholder these tests once
+//! pinned is gone (issue #49), so the removed subcommand is pinned as rejected.
+//! Every child runs with an isolated HOME in a temporary directory; the
+//! developer's real journal is never opened. Runs are bounded by a deadline so
+//! a hang fails the test.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -226,50 +228,41 @@ fn undo_json_keeps_stdout_parseable_when_a_pending_row_exists() {
 }
 
 // ---------------------------------------------------------------------------
-// `scan --format json`
+// `scan` was removed (issue #49): the placeholder banner is not offered
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scan_json_is_one_parseable_honest_document() {
-    let dir = temp_dir("scan");
+fn scan_is_rejected_as_an_unknown_subcommand() {
+    let dir = temp_dir("scan-removed");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let target = dir.join("some-folder");
     std::fs::create_dir_all(&target).expect("target");
+    let target = target.to_str().expect("utf-8 target");
 
-    let output = run(
-        &dir,
-        &home,
-        &["--format", "json", "scan", target.to_str().unwrap()],
-    );
-    assert!(
-        output.status.success(),
-        "scan must exit 0: {}",
-        stderr_of(&output)
-    );
-    let json: serde_json::Value =
-        serde_json::from_str(stdout_of(&output).trim()).expect("stdout is one JSON document");
-    assert_eq!(json["scan"]["status"], "not-implemented", "got: {json}");
-    assert!(
-        json["scan"]["target"]
-            .as_str()
-            .is_some_and(|target| target.ends_with("some-folder"))
-    );
-}
-
-#[test]
-fn scan_text_is_unchanged() {
-    let dir = temp_dir("scan-text");
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-
-    let output = run(&dir, &home, &["scan", "/tmp"]);
-    assert!(output.status.success());
-    assert!(
-        stdout_of(&output).contains("Scanning: /tmp"),
-        "got: {}",
-        stdout_of(&output)
-    );
+    for args in [
+        vec!["scan", target],
+        vec!["scan"],
+        vec!["--format", "json", "scan", target],
+    ] {
+        let output = run(&dir, &home, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} must be a usage error: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stdout_of(&output).is_empty(),
+            "{args:?} prints no banner and no placeholder document: {}",
+            stdout_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("unrecognized subcommand 'scan'"),
+            "{args:?} names the removed subcommand: {stderr}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +271,11 @@ fn scan_text_is_unchanged() {
 
 #[test]
 fn watch_start_json_is_one_single_line_object() {
-    let line = generic::watch_start_json(&["/tmp/a".to_string(), "/tmp/b".to_string()], true);
+    let line = generic::watch_start_json(
+        &["/tmp/a".to_string(), "/tmp/b".to_string()],
+        &["/tmp/search".to_string()],
+        true,
+    );
     assert!(!line.contains('\n'), "JSON Lines: exactly one line");
     let json: serde_json::Value = serde_json::from_str(&line).expect("parses");
     assert_eq!(json["watch"]["event"], "start");
@@ -287,9 +284,16 @@ fn watch_start_json_is_one_single_line_object() {
         json["watch"]["roots"],
         serde_json::json!(["/tmp/a", "/tmp/b"])
     );
-    let execute = generic::watch_start_json(&["/tmp/a".to_string()], false);
+    // What is watched and where the search looks are separate statements
+    // (issue #23): a watched tree is monitored, a scope is searched.
+    assert_eq!(
+        json["watch"]["search_scope"],
+        serde_json::json!(["/tmp/search"])
+    );
+    let execute = generic::watch_start_json(&["/tmp/a".to_string()], &[], false);
     let json: serde_json::Value = serde_json::from_str(&execute).expect("parses");
     assert_eq!(json["watch"]["mode"], "execute");
+    assert_eq!(json["watch"]["search_scope"], serde_json::json!([]));
 }
 
 #[test]

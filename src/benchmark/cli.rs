@@ -188,9 +188,12 @@ pub enum Command {
         shortlist: Option<PathBuf>,
 
         /// Kaseifu Discovery term source for this benchmark run: `metadata`
-        /// (the product default, explicit only to record query-term counts) or
-        /// `body` (benchmark-only body terms, issue #47). Omit to keep the
-        /// default path byte-identical; rejected for every other system.
+        /// (the product default, explicit only to record query-term counts),
+        /// `body` (benchmark-only body terms, issue #47) or `body-sanitized`
+        /// (the reviewed body rule: markup removed, NFKC + lowercase,
+        /// Unicode-aware tokens, English stopwords dropped, issue #51). Omit to
+        /// keep the default path byte-identical; rejected for every other
+        /// system.
         #[arg(long, value_name = "SOURCE")]
         discovery_terms: Option<String>,
 
@@ -212,11 +215,13 @@ pub enum Command {
         /// API/auth/server/invalid-response error or after 3 consecutive
         /// transport failures).
         /// Requires a ready Spotlight index, a real Spotlight candidate
-        /// sidecar, `--jev-preflight`, and a configured API key. The run
-        /// verifies the preflight (model, payload mode, D2D manifest,
-        /// candidate sidecar, every payload hash) and sends exactly the
-        /// reviewed bytes. Credentials are never printed; only payload hashes
-        /// and aggregate usage are logged.
+        /// sidecar, `--jev-preflight`, `--jev-include-body` and
+        /// `KASEIFU_KEY_SOURCE=env` with the key in the environment or the
+        /// checkout `.env` (the Keychain is not used). The run verifies the
+        /// preflight (model, payload mode, D2D manifest, candidate sidecar,
+        /// every payload hash) before it resolves any credential, and sends
+        /// exactly the reviewed bytes. Credentials are never printed; only
+        /// payload hashes and aggregate usage are logged.
         #[arg(long, default_value_t = false)]
         jev_live: bool,
 
@@ -236,9 +241,10 @@ pub enum Command {
 
         /// Include the target document's `<TEXT>` body in each Jev
         /// file-choice request. Off by default: requests carry target
-        /// filename/extension/type and candidate basenames only. Only the
-        /// target body is added; candidate bodies, full paths, qrels and
-        /// topic text never travel.
+        /// filename/extension/type and candidate basenames only. Required by
+        /// `--jev-live`, which only sends the reviewed body-inclusive mode.
+        /// Only the target body is added; candidate bodies, full paths, qrels
+        /// and topic text never travel.
         #[arg(long, default_value_t = false)]
         jev_include_body: bool,
     },
@@ -933,6 +939,14 @@ impl Diag {
             println!("{message}");
         }
     }
+
+    /// A line about a run that did not complete. Always on stderr, both so
+    /// `--format json` keeps stdout as exactly one JSON document (issue #34) and
+    /// so a stop is never mixed into the results a text-format caller reads
+    /// (issue #30).
+    fn fail(&self, message: impl std::fmt::Display) {
+        eprintln!("{message}");
+    }
 }
 
 fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<ExitCode> {
@@ -1085,11 +1099,13 @@ fn reject_jev_flags_for_other_systems(options: &RunOptions) -> std::result::Resu
 ///
 /// The live path hard-refuses unless the Spotlight gate passed (checked by
 /// the caller), a real Spotlight candidate sidecar is given, a reviewed
-/// `--jev-preflight` manifest is given, and an API key resolves.
-/// `--jev-include-body` adds the target document body to every payload;
-/// without it the request is metadata-only. Nothing is capped, and only
-/// payload hashes and aggregate usage are logged, never credentials, bodies,
-/// or per-document choices.
+/// `--jev-preflight` manifest is given, the payload mode is body-inclusive
+/// (`--jev-include-body`, issue #35), and an API key resolves from the
+/// environment. `--jev-include-body` adds the target document body to every
+/// payload; without it the request is metadata-only, which the live path does
+/// not accept, so a metadata-only preview can never be mistaken for an approved
+/// live run. Nothing is capped, and only payload hashes and aggregate usage are
+/// logged, never credentials, bodies, or per-document choices.
 fn jev_command(
     cli: &Cli,
     request: &RunRequest<'_>,
@@ -1147,6 +1163,19 @@ fn jev_command(
         diag.say("note: build and review it with --jev-dry-run first");
         return Ok(ExitCode::from(1));
     };
+    // Issue #35: a live run only sends the reviewed body-inclusive payload mode.
+    // A metadata-only run is refused here, before the preflight is read, so the
+    // refusal names the missing flag rather than only the payload-mode
+    // mismatch it would otherwise surface as.
+    if !options.jev_include_body {
+        diag.say(
+            "FAIL jev: live Jev calls need the body payload mode (--jev-include-body); no call was made",
+        );
+        diag.say(
+            "note: rerun --jev-dry-run --jev-include-body, review that preflight, then pass it with --jev-live",
+        );
+        return Ok(ExitCode::from(1));
+    }
     jev_live_command(
         cli,
         request,
@@ -1171,7 +1200,7 @@ fn jev_dry_run_command(
     // TOML → default); the key and the Keychain are never consulted, so the
     // dry-run stays offline. The live path must match this alias.
     let model = crate::classifier::jev::resolve_jev_model();
-    let (dir, dry) = jev_dry_run_payloads(
+    let prepared = jev_dry_run_payloads(
         workspace,
         scatter_manifest,
         manifest,
@@ -1179,9 +1208,33 @@ fn jev_dry_run_command(
         candidates_sha256,
         include_body,
         &model,
-    )?;
+    );
+    let diag = Diag::for_format(cli.format);
+    // Issue #33: a plan with no eligible input is refused instead of writing a
+    // 0-request preflight and exiting 0.
+    let (dir, dry) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return refuse_nothing_eligible(diag, error),
+    };
     println!("{}", jev_dry_run_report(cli.format, &dry, &dir));
     Ok(ExitCode::SUCCESS)
+}
+
+/// A Jev plan with no eligible input is refused before a preflight is written
+/// or a call is made (issue #33).
+///
+/// The refusal names the reason in the same `FAIL jev:` / `note:` style as the
+/// other Jev gates, exits non-zero, and leaves no artifact. Any other error is
+/// passed through to the ordinary error path.
+fn refuse_nothing_eligible(diag: Diag, error: anyhow::Error) -> Result<ExitCode> {
+    let refusal = error.downcast::<super::run::JevNothingEligible>()?;
+    diag.say(format!(
+        "FAIL jev: {refusal}; this run wrote no artifact and sent no request"
+    ));
+    diag.say(
+        "note: check that the Spotlight candidate sidecar covers the D2D manifest inputs (in body mode also that each document carries a <TEXT> body), then rerun --jev-dry-run",
+    );
+    Ok(ExitCode::from(1))
 }
 
 /// The complete stdout of one dry run.
@@ -1228,20 +1281,46 @@ fn payload_mode(include_body: bool) -> &'static str {
     }
 }
 
+/// The API-key origins a live benchmark run accepts (issue #35).
+///
+/// Only the process environment and the checkout-local `.env` are accepted, so a
+/// Keychain entry can never be sent. `Missing` is not a source at all: the live
+/// path reports it with its own "no API key is configured" message instead of
+/// mislabelling it as a forbidden source.
+fn live_key_origin_allowed(origin: &crate::config::ApiKeyOrigin) -> bool {
+    use crate::config::ApiKeyOrigin;
+    matches!(
+        origin,
+        ApiKeyOrigin::Environment | ApiKeyOrigin::Dotenv | ApiKeyOrigin::Missing
+    )
+}
+
 /// The live Jev pilot: exactly one file-choice attempt per eligible input
 /// against the fixed Spotlight top-20 sets, serially, with no retries,
-/// immediate stop on authentication/API/server errors, and a stop after 3
-/// consecutive transport failures. Request count, bytes, reported tokens and
-/// cost are reported; nothing is capped.
+/// immediate stop on authentication/API/server/invalid-response errors, and a
+/// stop after 3 consecutive transport failures. An answer that arrives but
+/// breaks the file-choice contract is an invalid response and stops the run
+/// too, with only its validation kind printed (issue #31). Request count,
+/// bytes, reported tokens and cost are reported; nothing is capped.
 ///
-/// `preflight` is the reviewed private manifest. The run verifies the model,
-/// payload mode, D2D manifest, candidate sidecar and every payload hash, then
-/// sends exactly those bytes; it never rebuilds a request at call time.
+/// `preflight` is the reviewed private manifest. The gates run in this order,
+/// and the first two never touch a credential (issue #35):
 ///
-/// Credentials resolve from the process environment or the checkout-local
-/// `.env` (run with the canonical checkout as the working directory); the
-/// key is never printed, stored, or logged. Terminal output carries only
-/// per-call payload hashes and the aggregate usage/cost report.
+/// 1. the preflight is verified — model alias (from the credential-free
+///    resolution the dry run used), payload mode, D2D manifest, candidate
+///    sidecar, and every payload hash — so a mismatch fails before anything is
+///    resolved and no `auth:` line is printed;
+/// 2. the key source must be `KASEIFU_KEY_SOURCE=env`; `auto` (which would fall
+///    back to the Keychain) and `keychain` are refused without opening the
+///    Keychain;
+/// 3. the key is resolved, and an origin other than the process environment or
+///    the checkout-local `.env` is refused;
+/// 4. the preflight identity is re-checked against the resolved alias, which is
+///    the alias the call sends.
+///
+/// Then it sends exactly the reviewed bytes and never rebuilds a request at
+/// call time. The key is never printed, stored, or logged; terminal output
+/// carries only per-call payload hashes and the aggregate usage/cost report.
 fn jev_live_command(
     cli: &Cli,
     request: &RunRequest<'_>,
@@ -1252,18 +1331,70 @@ fn jev_live_command(
     diag: Diag,
 ) -> Result<ExitCode> {
     use crate::auth::keychain::KeychainStore;
-    use crate::classifier::jev::{FileChoiceAnswer, JevError, RealJevIntegration};
-    use crate::config::{CliOverrides, loader::load_user, resolve_with_env};
+    use crate::classifier::jev::{
+        FileChoiceAnswer, JevError, RealJevIntegration, resolve_jev_model,
+    };
+    use crate::config::{
+        CliOverrides, KeySourceMode, key_source_setting, loader::load_user, resolve_with_env,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // Gate 1 (issue #35): the preflight is reviewed before any credential is
+    // read. The dry run builds the payloads with the credential-free alias, so
+    // that alias is the one the reviewed bytes carry; a mismatch fails here
+    // without an environment/`.env` key lookup, without a Keychain read, and
+    // without an `auth:` line.
+    let reviewed_model = resolve_jev_model();
+    let prepared = super::run::load_jev_preflight(
+        preflight_path,
+        request.scatter,
+        request.manifest,
+        candidates,
+        candidates_sha256,
+        include_body,
+        &reviewed_model,
+    );
+    // Issue #33: a plan with no eligible input is refused here, still before
+    // any credential is read and before any call, so a run that could send
+    // nothing never reaches the wire or writes a success artifact.
+    let inputs = match prepared {
+        Ok(inputs) => inputs,
+        Err(error) => return refuse_nothing_eligible(diag, error),
+    };
+    // Gate 2 (issue #35): a live benchmark run takes its key from the
+    // environment or the checkout `.env` only. The mode is decided from
+    // `KASEIFU_KEY_SOURCE` + `.env` alone, so a mode that may use the Keychain
+    // is refused without opening it. No opt-in loosens this.
+    let key_source = key_source_setting().context("cannot read KASEIFU_KEY_SOURCE")?;
+    if key_source.mode != KeySourceMode::Env {
+        diag.say(format!(
+            "FAIL jev: live Jev calls need the API key from the environment (KASEIFU_KEY_SOURCE=env), not '{}'; no call was made",
+            key_source.label()
+        ));
+        diag.say(
+            "note: set KASEIFU_KEY_SOURCE=env and provide JEV_API_KEY in the environment or the checkout .env; the Keychain is not used for a live benchmark run",
+        );
+        return Ok(ExitCode::from(1));
+    }
+    // Gate 3: resolve, then refuse a key that did not come from the environment
+    // or `.env`. `env` mode cannot produce a Keychain key, so this is the
+    // invariant that keeps one out of a live run even if that ever changes.
     let store = KeychainStore::production();
     let file = load_user().unwrap_or_default();
     let resolved = resolve_with_env(&CliOverrides::default(), &file, &store)
         .context("cannot resolve Jev configuration; run from the checkout holding .env")?;
+    if !live_key_origin_allowed(&resolved.api_key_origin) {
+        diag.say(format!(
+            "FAIL jev: the API key came from {}; a live run accepts the environment or the checkout .env only; no call was made",
+            resolved.api_key_origin.label()
+        ));
+        diag.say("note: set KASEIFU_KEY_SOURCE=env and provide JEV_API_KEY without the Keychain");
+        return Ok(ExitCode::from(1));
+    }
     let adapter = RealJevIntegration::from_resolved(&resolved.jev);
     if !adapter.has_api_key() {
         diag.say(
-            "FAIL jev: no API key is configured (KASEIFU_KEY_SOURCE=env with a local .env, or the Keychain); no call was made"
+            "FAIL jev: no API key is configured (KASEIFU_KEY_SOURCE=env: JEV_API_KEY in the environment or the checkout .env); no call was made"
         );
         return Ok(ExitCode::from(1));
     }
@@ -1271,22 +1402,21 @@ fn jev_live_command(
         "auth: API key configured (origin: {})",
         resolved.api_key_origin.label()
     ));
-    // The preflight was built with the credential-free model resolution.
-    // `load_jev_preflight` refuses any mismatch with the fully resolved model.
+    // Gate 4: the alias the call sends is the resolved one. Gate 1 verified the
+    // preflight against the credential-free alias; this re-runs the identity
+    // check against the alias that actually goes on the wire.
     let model = resolved.jev.model.clone();
-    diag.say(format!(
-        "model: {model} (the preflight must match this alias)"
-    ));
-    diag.say(format!("payload: {}", payload_mode(include_body)));
-    let inputs = super::run::load_jev_preflight(
+    super::run::verify_jev_preflight_identity(
         preflight_path,
-        request.scatter,
         request.manifest,
-        candidates,
         candidates_sha256,
         include_body,
         &model,
     )?;
+    diag.say(format!(
+        "model: {model} (the preflight must match this alias)"
+    ));
+    diag.say(format!("payload: {}", payload_mode(include_body)));
     let total_bytes: usize = inputs.iter().map(|input| input.payload.len()).sum();
     diag.say(format!(
         "preflight: {} reviewed request(s) / {} payload bytes / token upper bound {} / est spend ${:.5}",
@@ -1324,31 +1454,99 @@ fn jev_live_command(
                 "jev live call {call}: transport error (recorded as a failed input)"
             )),
             Err(_) => diag.say(format!(
-                "jev live call {call}: fatal API/configuration error (stopping the pilot)"
+                "jev live call {call}: fatal API/invalid-response/configuration error (stopping the pilot)"
             )),
         }
         answer
     };
     let outcome =
-        super::run::evaluate_jev_live(request, candidates, &inputs, include_body, &decide)?;
-    let (json_path, csv_path) = write_outputs(request.workspace, &outcome.report, &outcome.rows)?;
-    let candidates_path = write_candidates(request.workspace, &outcome.report, &outcome.rows)?;
-    print_run(cli, &outcome, &json_path, &csv_path, &candidates_path, diag);
-    if let Some(stats) = &outcome.report.diagnostics.jev_live {
-        diag.say(format!(
-            "jev live: {} requests ({} attempts, no retries) / {} failed / {} none / {} without body / reported tokens {} / upper bound {} / est spend ${:.5} / reported spend ${:.5}",
-            stats.requests,
-            stats.requests,
-            stats.failed,
-            stats.none_count,
-            stats.inputs_without_body,
-            stats.input_tokens_reported,
-            stats.token_upper_bound,
-            stats.estimated_spend_usd,
-            stats.reported_spend_usd
-        ));
+        super::run::evaluate_jev_live(request, candidates, &inputs, include_body, &decide);
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        // Issue #30: a run that stopped still has results. `JevLiveStopped`
+        // carries the rows and the aggregate usage completed before the stop; a
+        // refusal that made no call (unready gate, nothing to evaluate) keeps
+        // the plain error path and writes no artifact.
+        Err(error) => return stop_jev_live(cli, request.workspace, inputs.len(), error, diag),
+    };
+    write_jev_live(cli, request.workspace, &outcome, diag)?;
+    if let Some(line) = jev_live_aggregate(&outcome.report) {
+        diag.say(line);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Write the run JSON, the CSV and the candidate sidecar, then print the report.
+///
+/// Shared by the completed and the stopped path, so a stopped run lands at the
+/// same private paths with the same naming and the same `0600` writer a
+/// completed run uses (issue #30).
+fn write_jev_live(
+    cli: &Cli,
+    workspace: &Workspace,
+    outcome: &RunOutcome,
+    diag: Diag,
+) -> Result<()> {
+    let (json_path, csv_path) = write_outputs(workspace, &outcome.report, &outcome.rows)?;
+    let candidates_path = write_candidates(workspace, &outcome.report, &outcome.rows)?;
+    print_run(cli, outcome, &json_path, &csv_path, &candidates_path, diag);
+    Ok(())
+}
+
+/// The aggregate live-call line. Shared so a stopped run reports its partial
+/// usage in exactly the wording a completed run uses (issue #30). The skipped
+/// count is part of it so `evaluated` and the number of inputs that had no
+/// candidate set are never separated (issue #33).
+fn jev_live_aggregate(report: &super::run::RunReport) -> Option<String> {
+    let stats = report.diagnostics.jev_live.as_ref()?;
+    Some(format!(
+        "jev live: {} requests ({} attempts, no retries) / {} transport failures / {} invalid answers / {} none / {} without body / {} skipped (no candidate set) / reported tokens {} / upper bound {} / est spend ${:.5} / reported spend ${:.5}",
+        stats.requests,
+        stats.requests,
+        stats.transport_failures,
+        stats.invalid_responses,
+        stats.none_count,
+        stats.inputs_without_body,
+        stats.inputs_without_candidates,
+        stats.input_tokens_reported,
+        stats.token_upper_bound,
+        stats.estimated_spend_usd,
+        stats.reported_spend_usd
+    ))
+}
+
+/// A live run that stopped before the manifest was exhausted (issue #30).
+///
+/// The artifacts are written first — they are the reason this path exists — then
+/// the stop reason and the partial aggregate go to stderr as an operator
+/// summary, and the exit code stays non-zero. A stopped run is never reported as
+/// a success: the report carries `stop_reason`, and a stop before any request
+/// succeeded leaves `evaluated` at zero.
+fn stop_jev_live(
+    cli: &Cli,
+    workspace: &Workspace,
+    reviewed: usize,
+    error: anyhow::Error,
+    diag: Diag,
+) -> Result<ExitCode> {
+    let stopped = error.downcast::<super::run::JevLiveStopped>()?;
+    write_jev_live(cli, workspace, &stopped.outcome, diag)?;
+    let report = &stopped.outcome.report;
+    let stats = report.diagnostics.jev_live.as_ref();
+    let reason = stats
+        .and_then(|stats| stats.stop_reason)
+        .map(|reason| reason.as_str())
+        .unwrap_or("unknown");
+    diag.fail(format!("FAIL jev: {}", stopped.message));
+    diag.fail(format!(
+        "note: stop reason '{reason}' is recorded in the report; {} of {reviewed} reviewed request(s) completed before the stop and {} row(s) were saved; the exit code stays non-zero",
+        stats.map(|stats| stats.requests).unwrap_or_default(),
+        report.results.evaluated
+    ));
+    if let Some(line) = jev_live_aggregate(report) {
+        diag.fail(line);
+    }
+    Ok(ExitCode::from(1))
 }
 
 fn load_manifest_for_run(workspace: &Workspace, format: Format) -> Result<(PathBuf, D2dManifest)> {
@@ -1437,6 +1635,10 @@ fn print_run(
             shortlist.shortlist_ceiling
         );
     }
+    if let Some(line) = candidate_sidecar_line(report.diagnostics.candidate_normalization.as_ref())
+    {
+        diag.say(line);
+    }
     diag.say(format!(
         "scattering: {} seed {} dirs {} / {} / mtime {}",
         report.scattering.strategy,
@@ -1456,6 +1658,29 @@ fn print_run(
     for line in &report.constraints {
         diag.say(format!("  - {line}"));
     }
+}
+
+/// The candidate-normalization line, printed only when the sidecar this run
+/// consumed actually had to be normalized (issue #32).
+///
+/// The report always records the counts — zeros included — so a clean sidecar is
+/// distinguishable from a run that took none. The operator summary keeps the
+/// wording it had for a clean sidecar (no line), so unchanged runs print what
+/// they always printed. Counts only: a doc id, a basename or a body would be
+/// per-document information and never reaches terminal output.
+fn candidate_sidecar_line(
+    normalization: Option<&super::run::CandidateNormalization>,
+) -> Option<String> {
+    let normalization = normalization?;
+    if normalization.is_clean() {
+        return None;
+    }
+    Some(format!(
+        "candidate sidecar: normalized / {} repeat dropped / {} unknown id dropped / {} input document dropped (see diagnostics.candidate_normalization)",
+        normalization.dropped_duplicates,
+        normalization.dropped_unknown,
+        normalization.dropped_source
+    ))
 }
 
 fn compare_command(cli: &Cli, workspace: &Workspace) -> Result<ExitCode> {
@@ -1647,6 +1872,33 @@ mod tests {
             "omitting the flag keeps every system valid"
         );
 
+        // Issue #51: the sanitized body variant is a Kaseifu option too, and it
+        // does not replace the first body variant.
+        assert!(
+            validate_discovery_terms(System::Kaseifu, Some(DiscoveryTermSource::BodySanitized))
+                .is_ok()
+        );
+        let error =
+            validate_discovery_terms(System::TfIdf, Some(DiscoveryTermSource::BodySanitized))
+                .expect_err("tfidf has no Discovery terms");
+        assert!(error.to_string().contains("not tfidf"), "{error}");
+
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "kaseifu",
+            "--discovery-terms",
+            "body-sanitized",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                discovery_terms, ..
+            } => assert_eq!(discovery_terms.as_deref(), Some("body-sanitized")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         let cli = Cli::try_parse_from([
             "kaseifu-bench",
             "run",
@@ -1662,6 +1914,39 @@ mod tests {
             } => assert_eq!(discovery_terms.as_deref(), Some("body")),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    /// Issue #32: the operator summary names the normalization only when there
+    /// was one, so a clean run prints exactly what it printed before, and the
+    /// wording is counts only.
+    #[test]
+    fn the_candidate_sidecar_line_appears_only_for_a_normalized_sidecar() {
+        assert_eq!(
+            candidate_sidecar_line(None),
+            None,
+            "a run that took no sidecar prints no line"
+        );
+        assert_eq!(
+            candidate_sidecar_line(Some(&super::super::run::CandidateNormalization::default())),
+            None,
+            "a clean sidecar keeps the printed report unchanged"
+        );
+        let line = candidate_sidecar_line(Some(&super::super::run::CandidateNormalization {
+            dropped_duplicates: 2,
+            dropped_unknown: 1,
+            dropped_source: 3,
+        }))
+        .expect("a normalized sidecar is reported");
+        assert!(
+            line.contains("2 repeat")
+                && line.contains("1 unknown id")
+                && line.contains("3 input document"),
+            "{line}"
+        );
+        assert!(
+            line.contains("diagnostics.candidate_normalization"),
+            "the line points at the recorded field: {line}"
+        );
     }
 
     #[test]
@@ -1765,6 +2050,49 @@ mod tests {
             .is_err(),
             "the preflight only means something for --jev-live"
         );
+    }
+
+    /// Issue #35: a live run accepts a key from the process environment or the
+    /// checkout `.env` only. The Keychain origin is produced through the
+    /// resolver with an injected store, so no real keyring is involved.
+    #[test]
+    fn a_live_run_refuses_a_keychain_key_origin() {
+        use crate::auth::keychain::MemoryStore;
+        use crate::config::{
+            ApiKeyOrigin, CliOverrides, KeySourceMode, KeySourceSetting, UserConfig, resolve_with,
+        };
+
+        let store = MemoryStore::with_secret("keychain-secret-not-a-real-key");
+        let file = UserConfig::default();
+        let no_environment = |_: &str| None;
+        let resolved = resolve_with(
+            &CliOverrides::default(),
+            &no_environment,
+            &file,
+            &store,
+            KeySourceSetting::explicit(KeySourceMode::Keychain),
+        )
+        .expect("resolve from the injected store");
+        assert_eq!(resolved.api_key_origin, ApiKeyOrigin::Keychain);
+        assert!(
+            !live_key_origin_allowed(&resolved.api_key_origin),
+            "a Keychain key is never sent by a live run"
+        );
+
+        for origin in [ApiKeyOrigin::Environment, ApiKeyOrigin::Dotenv] {
+            assert!(
+                live_key_origin_allowed(&origin),
+                "{} is the documented live source",
+                origin.label()
+            );
+        }
+        assert!(
+            live_key_origin_allowed(&ApiKeyOrigin::Missing),
+            "a missing key keeps its own message"
+        );
+        assert!(!live_key_origin_allowed(&ApiKeyOrigin::Unavailable(
+            "denied".to_string()
+        )));
     }
 
     #[test]

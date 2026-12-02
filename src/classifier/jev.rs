@@ -16,6 +16,7 @@
 //! - decision construction (`JevDecision::from_selection`)
 
 use crate::classifier::keywords::USER_KEYWORD_PREFIX;
+use crate::models::candidate::CandidateOrigin;
 use crate::models::decision::{DecisionCandidate, DecisionContext};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -115,6 +116,17 @@ const DESTINATION_QUESTION: &str = "destination";
 
 /// Instructions sent with the choice question.
 const DESTINATION_INSTRUCTIONS: &str = "Select the existing directory that best fits this file. Select NONE if none of the candidates is a good fit.";
+
+/// Extra instruction sentence, appended only when a type-default candidate is
+/// offered (issue #24).
+///
+/// Without it, the prior reads like a directory the index searched and found
+/// nothing in, which is the wrong conclusion: it has no evidence rows because
+/// it was never a search result. The note states what the candidate is and how
+/// to weigh it, so a `NONE` answer and a `D<n>` answer both stay explainable
+/// from the payload alone. A request with no prior keeps the bare
+/// [`DESTINATION_INSTRUCTIONS`], so nothing else about the question changes.
+const DESTINATION_PRIOR_NOTE: &str = " One candidate may be the operating system's standard folder for this file's type: it was offered because of the file's extension, not because the index found related files, so its empty evidence says nothing about fit. Choose it when no other candidate fits the file's subject.";
 
 /// Description of the mandatory `NONE` choice.
 const NONE_DESCRIPTION: &str = "No suitable destination among the offered candidates.";
@@ -601,7 +613,7 @@ impl SystemOneRequest {
                 DESTINATION_QUESTION.to_string(),
                 ChoiceQuestionDto {
                     kind: "choice",
-                    instructions: DESTINATION_INSTRUCTIONS.to_string(),
+                    instructions: destination_instructions(context),
                     criteria,
                 },
             )]),
@@ -662,6 +674,14 @@ impl SystemOneRequest {
         request.model = model.to_string();
         serde_json::to_vec(&request).expect("file-choice request serializes")
     }
+
+    /// The exact bytes for one directory-decision request (`destination`
+    /// question) with the given model alias, privacy flags off.
+    pub(crate) fn destination_request_bytes(context: &DecisionContext, model: &str) -> Vec<u8> {
+        let mut request = Self::from_context_with_privacy(context, model, false, false);
+        request.model = model.to_string();
+        serde_json::to_vec(&request).expect("destination request serializes")
+    }
 }
 
 /// Request value for unit tests that inspect the payload shape (the body
@@ -675,6 +695,18 @@ pub(crate) fn file_choice_payload_value(context: &DecisionContext) -> serde_json
 /// The exact wire bytes for a file-choice request with the given model alias.
 pub(crate) fn file_choice_request_bytes(context: &DecisionContext, model: &str) -> Vec<u8> {
     SystemOneRequest::file_choice_request_bytes(context, model)
+}
+
+/// The exact wire bytes for one directory-decision request with the given
+/// model alias (the `destination` question Jev answers by choosing a `D<n>`
+/// or `NONE`).
+///
+/// Exposed like [`file_choice_request_bytes`] so a test can pin what the
+/// classifier reads without a network call: the offered ids, their order, the
+/// per-candidate description and the question instructions are all in here
+/// (issue #24).
+pub fn destination_request_bytes(context: &DecisionContext, model: &str) -> Vec<u8> {
+    SystemOneRequest::destination_request_bytes(context, model)
 }
 
 impl SystemOneResponse {
@@ -694,15 +726,40 @@ impl SystemOneResponse {
 
 /// Description of when a candidate applies (the API's `criteria` values).
 /// Uses only data the domain already provides.
+///
+/// A prior is described by what makes it a candidate - the file's type - rather
+/// than by a related-file count it can never have (issue #24). The alternative
+/// spelling, `0 related file(s)`, reads as "the index looked here and found
+/// nothing", which is exactly the conclusion a standard folder must not invite.
 fn describe_candidate(candidate: &DecisionCandidate) -> String {
-    let mut description = format!(
-        "Directory: {} — {} related file(s)",
-        candidate.path, candidate.evidence_count
-    );
+    let mut description = match candidate.origin {
+        CandidateOrigin::Prior => format!(
+            "Directory: {} — standard folder for this file's type, offered from the file's extension rather than from the index",
+            candidate.path
+        ),
+        CandidateOrigin::Spotlight => format!(
+            "Directory: {} — {} related file(s)",
+            candidate.path, candidate.evidence_count
+        ),
+    };
     if !candidate.reasons.is_empty() {
         description.push_str(&format!("; evidence: {}", candidate.reasons.join("; ")));
     }
     description
+}
+
+/// Instructions for the directory question: the base sentence, plus the
+/// type-default note when (and only when) the offered set contains a prior.
+fn destination_instructions(context: &DecisionContext) -> String {
+    let has_prior = context
+        .candidates()
+        .iter()
+        .any(|candidate| candidate.origin == CandidateOrigin::Prior);
+    if has_prior {
+        format!("{DESTINATION_INSTRUCTIONS}{DESTINATION_PRIOR_NOTE}")
+    } else {
+        DESTINATION_INSTRUCTIONS.to_string()
+    }
 }
 
 /// Capture date for `state.target` (v3.2; gated by privacy).

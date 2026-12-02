@@ -14,6 +14,7 @@ use super::loader::UserConfig;
 use crate::auth::keychain::{AuthError, SecretStore};
 use crate::classifier::jev::{JEV_API_KEY_ENV, JEV_API_URL_ENV, JEV_ENDPOINT_ENV, JEV_MODEL_ENV};
 use anyhow::Result;
+use std::path::PathBuf;
 
 /// A value found for a configuration key, with its origin.
 ///
@@ -96,6 +97,13 @@ pub struct ResolvedConfig {
     pub api_key_origin: ApiKeyOrigin,
     /// Effective rename response language (`en` unless configured).
     pub language: String,
+    /// Directories named by `[discovery] roots` (empty when unset).
+    ///
+    /// This is the file's answer only: `--roots` is per command, and the home
+    /// fallback is applied when the scope is resolved
+    /// ([`crate::discovery::resolve_scope`]), so the precedence stays in one
+    /// place instead of being spread over the callers.
+    pub discovery_roots: Vec<PathBuf>,
 }
 
 /// Fully resolved image metadata and privacy settings (v3.2).
@@ -210,6 +218,7 @@ pub fn resolve_with(
         key_source,
         api_key_origin,
         language: super::loader::effective_language(file),
+        discovery_roots: file.discovery.roots.clone(),
     })
 }
 

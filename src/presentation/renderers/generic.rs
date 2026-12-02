@@ -86,13 +86,16 @@ pub fn watch_line(event: &str, path: &str, dry_run: bool, color: bool) -> String
 /// every line the watcher prints is exactly one newline-terminated object,
 /// never pretty-printed, because the stream has no end to wrap in an array).
 ///
-/// The keys mirror [`watch_line`]: the same roots and the same mode words
-/// (`dry-run` / `execute`).
-pub fn watch_start_json(roots: &[String], dry_run: bool) -> String {
+/// The keys mirror [`watch_line`]: the same watched roots and the same mode
+/// words (`dry-run` / `execute`). `search_scope` is stated separately because
+/// it answers a different question than `roots`: `roots` is what is monitored,
+/// `search_scope` is where the candidate search looks (issue #23).
+pub fn watch_start_json(roots: &[String], search_scope: &[String], dry_run: bool) -> String {
     serde_json::json!({
         "watch": {
             "event": "start",
             "roots": roots,
+            "search_scope": search_scope,
             "mode": if dry_run { "dry-run" } else { "execute" },
         }
     })

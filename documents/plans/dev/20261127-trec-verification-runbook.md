@@ -28,6 +28,12 @@
 (2) 3 条件分 + ヘッドルームが入る空きの確保（owner 承認）、(3) guest 内の readiness ゲート通過が必要。
 容量の見通しが立つまで A〜D の比較は開始しない。
 
+> 2026-12-02 追記: 上のブロッカー記述は 2026-11-28 時点の記録である。以後の経過は集約レポート
+> `20261128-trec-pilot-condition-a-results.md` を正とする。同レポート §3.1 は、B〜D を可能にした
+> guest ボリューム拡張が #46 の認可の範囲外であり、認可の有無は未確定（owner の確認待ち）である
+> ことを記録している。§9 は未測定のセルと比較を blocked として、失敗したゲートと不足している
+> 前提を並べている。
+
 ---
 
 ## 1. 実行前の前提
@@ -219,8 +225,9 @@ Add `--jev-include-body` to send the target document's `<TEXT>` body as well (ow
 
 This writes a new private `runs/jev-payloads-<tag>[-N]/` directory each time (dir `0700`, files `0600`; with `--jev-include-body` they contain corpus text, so keep them out of Git) and makes **no API call**. The text output prints the `preflight:` path of its `payloads-manifest.json`; that file records the model, payload mode, D2D manifest hash, sidecar hash, and every payload's size/sha256. `--format json` prints only one aggregate JSON object (no source doc ids, paths, or body text). There is no request/token/spend cap: the run prints the request count, payload bytes, token upper bound and projected cost, and the live run adds the API-reported tokens and reported cost.
 
-Once the Spotlight gate is ready and the dry-run numbers are reviewed, the live pilot reuses that reviewed plan instead of rebuilding it:
+A plan with no eligible input (no candidate set for any manifest input, or no manifest input with a corpus file) is refused before that directory is created: the command prints `FAIL jev: nothing to evaluate: ...` with the counts, exits non-zero, and writes no preflight. A manifest input without a candidate set is never an evaluated row either: the live run skips it, sends nothing for it and reports it as a skipped input, while the eligible inputs still run.
 
+Once the Spotlight gate is ready and the dry-run numbers are reviewed, the live pilot reuses that reviewed plan instead of rebuilding it:
 ```bash
 cd "$CANONICAL"
 KASEIFU_KEY_SOURCE=env "$B" --workspace "$RUN/cond-A" run \
@@ -230,7 +237,7 @@ KASEIFU_KEY_SOURCE=env "$B" --workspace "$RUN/cond-A" run \
   --jev-live
 ```
 
-The live run refuses unless the model, payload mode, D2D manifest, candidate sidecar, request set and every payload hash match, then sends exactly the reviewed bytes. Keep it serial, allow exactly one attempt per eligible input with no retries, and stop on the first authentication/API/server error, on an invalid-response or configuration error, or after 3 consecutive transport failures. No Jev request has been made yet. Details: `documents/plans/dev/20261127-jev-pilot-preflight.md`.
+The live run refuses unless the model, payload mode, D2D manifest, candidate sidecar, request set and every payload hash match, then sends exactly the reviewed bytes. Keep it serial, allow exactly one attempt per eligible input with no retries, and stop on the first authentication/API/server error, on an invalid-response or configuration error, or after 3 consecutive transport failures. A stop still saves what completed: the run JSON, CSV and candidate sidecar are written at the usual paths for the completed rows only, with `diagnostics.jev_live.stop_reason` recording why (issue #30), so record that partial usage before rerunning instead of sending the same inputs twice. No Jev request has been made yet. Details: `documents/plans/dev/20261127-jev-pilot-preflight.md`.
 
 ## 6. Spotlight troubleshooting (owner operation only)
 
@@ -251,6 +258,12 @@ mdutil -s /System/Volumes/Data
 - GitHub publication is a feature branch/PR with code, methods/limitations and aggregate-only report. Do not push to `main`, merge, tag/release, update Homebrew or attach corpus/data without separate authorization.
 
 ## 8. Current results (local, not published)
+
+> 2026-12-02 追記: この節は 2026-11-28 時点の記録である。以後の測定（条件 B〜D、Jev の live 2 回、
+> 同一候補比較、`--discovery-terms body`）はここに反映していない。現在の集約値は
+> `20261128-trec-pilot-condition-a-results.md`、Discovery の反復は
+> `20261128d-discovery-iteration-experiment.md` を正とする。未測定・未確定の項目は
+> 集約レポート §9（blocked）と §3.1（来歴未確定）にある。
 
 - Phase 1: 528,155 docs; qrels positive coverage 15,940/15,940; archive SHA unchanged; corpus 0700 and files/manifest 0600.
 - Condition A–D scatters verified. Body-only pilot: Random, TF-IDF and BM25 complete on A–D; all use 100 inputs / seed 42 / K=100.

@@ -9,9 +9,9 @@
 //!   S08 by `phase4_real_jev_adapter_test` (17: 401/422/500/transport/malformed
 //!   mappings) + `phase4_full_pipeline_test` (`transport_error_propagated`
 //!   and friends). No new W2 tests: the suites are green below.
-//! - S21 drift: `--format json` now emits a document (M1 `json-for-undo-scan-watch`),
-//!   so the design's "JSON を出さない" expectation is superseded (pinned in
-//!   `v099`; the new scan contract is pinned here).
+//! - S21: `scan` was removed (issue #49), so the scenario is pinned as the
+//!   removal: the name is an unknown subcommand, exits 2 and writes nothing
+//!   (the JSON document `v099` once pinned went with it).
 //! - S25 drift: doctor runs 9 checks now (Platform, Configuration, API Key,
 //!   Jev Endpoint, Spotlight, Storage, Journal, Legacy Journal, Completion),
 //!   not the designed 6.
@@ -283,19 +283,31 @@ fn w3_s27_same_input_ranks_the_same_and_empty_stays_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// W3 / S21: scan contract (new JSON behavior supersedes the design)
+// W3 / S21: `scan` is gone (issue #49); the removed name is a usage error and
+// still writes nothing
 // ---------------------------------------------------------------------------
 
 #[test]
-fn w3_s21_missing_path_still_exits_zero_and_writes_nothing() {
+fn w3_s21_removed_scan_is_rejected_and_writes_nothing() {
     let (dir, home) = cli_fixture("s21-missing");
     let output = run(&dir, &home, &["scan", "/nonexistent-xyz"]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("unrecognized subcommand 'scan'"),
+        "the removal must be named: {}",
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&output).is_empty(), "no banner, no document");
     assert!(!isolated_journal(&home).exists(), "scan writes no journal");
 }
 
 #[test]
-fn w3_s21_missing_argument_is_a_usage_error() {
+fn w3_s21_bare_scan_is_a_usage_error() {
     let (dir, home) = cli_fixture("s21-usage");
     let output = run(&dir, &home, &["scan"]);
     assert_eq!(output.status.code(), Some(2), "clap usage error");

@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`cluster --by-date` files a folder's files into date folders (issue #50).**
+  The mode is opt-in: without the flag, `cluster` is unchanged (same preview,
+  JSON keys and meanings, destination choice, journal rows and exit code). With
+  it, every member goes into `<base>/YYYY/MM/DD`, where `<base>` follows the
+  existing rules (the OS standard folder for the file's kind, `--to <base>`, or
+  the scanned directory with `--in-place`) and the date is the file's own
+  modification time, its creation time when that is unusable, as a local
+  calendar day. Nothing is model-named, so the same members and dates produce
+  the same folders and the same order on every run; a file with no usable date
+  (`1970-01-01` is the "clock was never set" sentinel) is reported as `undated`
+  and left in place instead of being dated with `now`. The mode builds folders
+  by definition, so it does not need `--create-dir`; it reuses an existing date
+  folder rather than making a timestamped sibling, keeps the never-overwrite
+  rule per file, refuses a regular file where a date folder has to go, and
+  journals the run as one batch so `undo --batch <id>` restores the files and
+  removes only the folders that run created and only while they are empty. A
+  directory level two folders of one run share (`<base>`, `<base>/2026/11`) is
+  now journaled once per run instead of once per folder, so `undo` never holds
+  a row for a directory it has already removed; the undo output and the files
+  are unchanged.
+  `--by-type`, `--min`, `--max`, `--include-folders` and
+  `--name-source auto|model` do not apply and are refused instead of being
+  ignored. The JSON gains `by_date`, `groups[].date` and `undated` (additive).
+  `tests/v132_cluster_by_date_test.rs`.
+
 - **A repository policy rule can opt in to the file's own text (issue #41).**
   `match_text_contains` takes one literal string and adds it to the rule's
   conditions: `match_glob` (and any `match_contains`) must still match first, so
@@ -24,9 +49,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reason` that the content condition decides it. A kaseifu that predates the
   field refuses the policy (unknown key) and moves nothing.
   `tests/v125_repo_policy_content_test.rs`.
+- **The standard-folder prior says what it is, in the words the classifier reads
+  (issue #24).** An unindexed PNG produced 21 candidates with the prior last and
+  the classifier answered `NONE`, while an unindexed ZIP produced the prior alone
+  and was answered `REVIEW`; the payload described both as
+  `Directory: … — 0 related file(s); evidence: standard folder for pictures
+  (prior)`, which reads like a folder the index searched and found empty and uses
+  a word (`prior`) that says nothing about the file's type. The prior's reason is
+  now `standard folder for pictures (type default for png)` - the folder it is,
+  and the extension it answers for - and its choice description states its basis
+  instead of a related-file count it can never have. When a prior is offered, the
+  `destination` question gains one instruction sentence saying that its empty
+  evidence says nothing about fit and that it is the choice when no other
+  candidate fits the file's subject. Candidates, ids, order, scores and the
+  `NONE` option are unchanged, so a recorded decision keeps its meaning; a
+  request without a prior is byte-identical to before. Path-shape coefficients
+  and thresholds are untouched (that calibration is issue #23).
+  `tests/v136_prior_presentation_test.rs`, `tests/v118_known_user_dirs_test.rs`.
+
+### Removed
+
+- **The `scan` subcommand is gone (issue #49).** It printed a target banner and,
+  with `--format json`, one document whose status said the scan was not
+  implemented: a public command that advertised a directory scan kaseifu cannot
+  do, while `watch` already monitors a directory. `kaseifu scan <dir>`,
+  `kaseifu scan --help` and `kaseifu --format json scan <dir>` are now an unknown
+  subcommand (usage on stderr, exit 2, no banner and no document). This is a
+  deliberate CLI break for scripts that called it. `watch` is unchanged, and
+  `kaseifu skill install --scan DIR` is a different, implemented flag that stays.
+  `tests/v070_zero_config_p1_help_test.rs`,
+  `tests/v099_json_undo_scan_watch_test.rs`,
+  `tests/v103_debug_scenarios_w2w3_test.rs`,
+  `tests/v106_debug_scenarios_w4w5_test.rs`.
 
 ### Fixed
 
+- **A normalized candidate sidecar says what it dropped (issue #32).** The
+  file-choice payload and the rerank shortlist already came from one canonical
+  builder (manifest order, the input excluded, unknown ids and repeats dropped,
+  then the cap), but the normalization was silent: a sidecar holding repeats or
+  ids the corpus does not have produced a different candidate count with
+  nothing in the output to explain it. The run now records
+  `diagnostics.candidate_normalization` with three counts - repeats, unknown
+  ids, the input document - and prints one operator line when any of them is
+  non-zero. A run that consumed a candidate sidecar always records the field
+  (zeros included), so a clean sidecar is still distinguishable from a run that
+  took none; a report written before the field exists still parses.
+  `tests/v016_trec_jev_file_choice_test.rs`,
+  `tests/v133_bench_json_success_test.rs`.
+- **A Jev run with nothing to send is refused instead of reported as a zero
+  score (issue #33).** `kaseifu-bench run --system jev` skipped every input
+  without a candidate set while building its requests, so a broken candidate
+  sidecar produced a 0-request preflight with exit 0, the live path accepted it
+  (`0 == 0`), and the evaluation loop still recorded a `hit = false` row per
+  manifest input: a success report reading `evaluated > 0` with Hit@1 0.0 for a
+  run that sent nothing. Both the dry run and the live preflight now refuse a
+  plan with no eligible input before writing an artifact or making a call,
+  naming the reason (no candidate set, no corpus file, empty manifest) and
+  exiting non-zero; a preflight that covers no request no longer counts as
+  coverage of a non-empty manifest. A manifest input without a candidate set is
+  no longer an evaluated row either: it is skipped and reported in
+  `diagnostics.jev_live.inputs_without_candidates`, so a run with some eligible
+  inputs still completes and `evaluated` counts only the requests actually
+  sent. A document without a `<TEXT>` body stays eligible in body mode and is
+  still reported through `inputs_without_body`.
+  `tests/v129_jev_no_eligible_input_test.rs`,
+  `tests/v016_trec_jev_file_choice_test.rs`.
+- **A stopped live Jev run keeps what it completed (issue #30).**
+  `kaseifu-bench run --system jev --jev-live` discarded everything it had done
+  when it stopped: a fatal authentication/API/server/configuration/
+  invalid-response error and three consecutive transport failures returned an
+  error, and the run JSON, the CSV and the candidate sidecar were written only
+  after a successful return, so how many requests were sent and what they cost
+  was lost. A stopped run now writes all three artifacts at the same private
+  paths as a completed one, covering exactly the rows it completed, with
+  `diagnostics.jev_live.stop_reason` naming why it stopped (`authentication`,
+  `api`, `server`, `configuration`, `invalid-response`, `transport-failures`).
+  The stop reason and the partial aggregate go to stderr, the exit code stays
+  non-zero, and `--format json` still prints exactly one report document on
+  stdout. A stop before any row completed leaves `evaluated` at zero and is not
+  written as a success. A report written before this change still parses (the
+  field defaults to "completed", which is what it was).
+  `tests/v128_jev_live_stopped_run_test.rs`,
+  `tests/v016_trec_jev_file_choice_test.rs`.
+- **A live Jev run verifies its reviewed payload before it touches a key
+  (issue #35).** `kaseifu-bench run --system jev --jev-live` resolved
+  credentials first - including the Keychain fallback - and compared the
+  reviewed preflight only afterwards, so an unreviewed payload or model was
+  discovered after the key had been read and after an `auth:` line had
+  disclosed where it came from. The preflight (model alias, payload mode, D2D
+  manifest, candidate sidecar, every payload hash) is now verified before any
+  credential is resolved, using the credential-free model alias the dry run
+  builds the bytes with; the identity is re-checked against the resolved alias
+  once the key exists, so the gate still covers the alias the call sends. The
+  live path also refuses a key source other than `KASEIFU_KEY_SOURCE=env`, so
+  `auto` can no longer fall back to the Keychain for a benchmark run, and it
+  refuses a metadata-only run: `--jev-include-body` is required. No secret and
+  no key material is printed on any of these paths.
+  `tests/v127_jev_live_gate_order_test.rs`.
 - **Benchmark artifacts name documents, so they are owner-only (issue #36).**
   The run JSON, the per-input CSV and the candidate sidecar were written with
   `std::fs::write`, leaving them `0644` under the usual umask even though they
@@ -34,6 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   artifact now goes through one helper that sets `0600`, tightens a file an
   earlier version left loose before replacing it, and creates `runs/` as `0700`.
   Confirmed against a real run: `runs/candidates-spotlight-*.json` was `0644`.
+  `tests/v134_bench_artifact_modes_test.rs` runs the binary with `umask 000` and
+  reads the modes back from disk: `0600` for every artifact, `0700` for `runs/`.
 - **A `--jev-*` flag outside `--system jev` is a usage error (issue #37).**
   `--jev-dry-run` with `--jev-live`, and `--jev-preflight` without `--jev-live`
   or with `--jev-dry-run`, are refused by clap; a Jev flag given to another
@@ -52,6 +174,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   json` could not be parsed as one JSON document. They now go through one
   channel that writes to stderr in JSON mode and to stdout in text mode; the
   document is still written to stdout exactly once.
+  `tests/v126_bench_json_stdout_test.rs` covers a refused run, and
+  `tests/v133_bench_json_success_test.rs` a completed body-only run, a completed
+  dry run and a completed live run, parsing the whole of stdout as one document
+  each time and the diagnostics on stderr.
 - **`<TEXT>` body extraction and `JevLiveInput`'s `Debug` say what they do
   (issue #40).** The doc comment claimed no `<HEADLINE>` could reach a body,
   which only holds when the headline sits beside `<TEXT>`; inner markup is
@@ -78,6 +204,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the type folder, or the kind root itself for a group nothing types, which keeps
   the old answer for untyped files. `--recursive` on a standard folder therefore
   gathers from its subdirectories instead of doing nothing. `tests/v124_cluster_placed_test.rs`.
+- **An answer that breaks the file-choice contract is not a transport failure
+  (issue #31).** `rank_live_answer` dropped the `validate_file_choice_answer`
+  error and returned a degraded prediction, and the caller counted every
+  degraded row in the transport streak, so three unoffered choices stopped the
+  live run with "stopping live jev after 3 consecutive transport failures" and
+  the validation reason was lost. `JevLiveStats` now keeps
+  `transport_failures` and `invalid_responses` apart (a report written before
+  this change holds one `failed` count, which reads back as transport), the
+  answer's kind (`unoffered-choice` / `unoffered-probability-key`) is recorded
+  without the value the model sent, and the run stops on the first invalid
+  answer with that reason, as the documented invalid-response contract says.
+  Three consecutive transport failures still stop the run, and the stop reason
+  is recorded on `JevLiveStats` for the change that persists a stopped run
+  (#30). `tests/v016_trec_jev_file_choice_test.rs`.
 
 ## [0.16.0] - 2026-11-10
 

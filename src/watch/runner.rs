@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::classifier::jev::JevIntegration;
 use crate::models::decision::DecisionAction;
-use crate::operations::organize::{OrganizeOutcome, organize_file_with_full};
+use crate::operations::organize::{OrganizeOutcome, organize_file_with_search};
 use crate::operations::plan::PlanError;
 use crate::presentation::renderers::generic;
 use crate::storage::history::OperationHistory;
@@ -90,16 +90,52 @@ pub async fn process_request_with_full(
     thresholds: crate::policy::decision::Thresholds,
     image_options: &crate::context::image_metadata::MetadataOptions,
 ) -> ProcessOutcome {
+    process_request_with_search(
+        request,
+        coordinator,
+        jev,
+        history,
+        execute,
+        thresholds,
+        image_options,
+        crate::platform::macos::spotlight::search,
+    )
+    .await
+}
+
+/// [`process_request_with_full`] with an explicit Spotlight search boundary.
+///
+/// `watch` passes the resolved discovery scope (issue #23): the search range is
+/// the same seam `organize` already exposes, so a watched run and an organising
+/// run can never disagree about what Discovery looked at.
+// The argument list mirrors `organize_file_with_search`, the function this one
+// forwards to; bundling it into a struct would move the same list one level
+// down without removing a parameter.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_request_with_search<F>(
+    request: &ProcessingRequest,
+    coordinator: &mut EventCoordinator,
+    jev: &dyn JevIntegration,
+    history: &OperationHistory,
+    execute: bool,
+    thresholds: crate::policy::decision::Thresholds,
+    image_options: &crate::context::image_metadata::MetadataOptions,
+    search: F,
+) -> ProcessOutcome
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
     // Deduplication: the path is locked for the duration of processing.
     coordinator.begin_processing(&request.path);
 
-    let outcome = match organize_file_with_full(
+    let outcome = match organize_file_with_search(
         &request.path,
         jev,
         history,
         execute,
         thresholds,
         image_options,
+        search,
     )
     .await
     {
@@ -255,19 +291,26 @@ pub async fn run_loop(
         WatchRunOptions {
             image_options: &crate::context::image_metadata::MetadataOptions::default(),
             json: false,
+            discovery_roots: &[],
         },
     )
     .await
 }
 
 /// Options only [`run_loop_with`] needs on top of [`run_loop`]: the image
-/// toggles and the report shape (text lines or JSON Lines).
+/// toggles, the discovery scope and the report shape (text lines or JSON
+/// Lines).
 #[derive(Debug, Clone, Copy)]
 pub struct WatchRunOptions<'a> {
     /// Image metadata toggles forwarded to the pipeline.
     pub image_options: &'a crate::context::image_metadata::MetadataOptions,
     /// Print one JSON object per line instead of the text lines.
     pub json: bool,
+    /// Directories Discovery searches for a detected file (issue #23).
+    ///
+    /// Empty means the platform default (the home directory). The watched paths
+    /// are separate: this only decides where the candidate search looks.
+    pub discovery_roots: &'a [PathBuf],
 }
 
 /// [`run_loop`] with explicit image toggles (v3.2).
@@ -286,6 +329,9 @@ pub async fn run_loop_with(
     let mut coordinator = EventCoordinator::new(config);
     let json = options.json;
     let image_options = options.image_options;
+    // One boundary for the whole loop: the scope is resolved once per run, not
+    // once per event (issue #23).
+    let search = crate::platform::macos::spotlight::scoped_search(options.discovery_roots);
 
     loop {
         while let Ok(path) = events.try_recv() {
@@ -325,7 +371,7 @@ pub async fn run_loop_with(
             } else {
                 println!("detected {}", request.path.display());
             }
-            let outcome = process_request_with_full(
+            let outcome = process_request_with_search(
                 &request,
                 &mut coordinator,
                 jev,
@@ -333,6 +379,7 @@ pub async fn run_loop_with(
                 execute,
                 thresholds,
                 image_options,
+                &search,
             )
             .await;
             log_outcome(&request.path, &outcome, json);

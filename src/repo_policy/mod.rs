@@ -54,16 +54,26 @@
 //!   boundaries or Unicode normalisation: the needle is compared byte-for-byte
 //!   against the decoded text.
 //! - **Plain text and Markdown only** (`.txt`, `.md`, `.markdown`, extension
-//!   compared case-insensitively). PDF, images, video and OCR are out of scope
-//!   here; another issue covers them. The bytes must be valid UTF-8: a file
-//!   that is not is refused rather than decoded with replacements, so bytes
-//!   that merely spell the needle cannot become evidence.
+//!   compared case-insensitively). The bytes must be valid UTF-8: a file that
+//!   is not is refused rather than decoded with replacements, so bytes that
+//!   merely spell the needle cannot become evidence. Media - PDF, images,
+//!   audio, video, office documents - is not read at all: #42 decided that no
+//!   media format is supported in this release, so such a file is
+//!   [`TextRefusal::UnsupportedFormat`] and the rule that asked does not match.
+//!   The reason for that decision, and what would reopen a format, are in
+//!   `documents/plans/dev/20261201d-repo-policy-media-scope.md`. A format the
+//!   list does not name is never assumed readable, and a future format arrives
+//!   with its own recorded decision rather than an entry added quietly.
 //! - **A refused extraction is a non-match, never a path-only match.** An
 //!   unsupported format, an unreadable path, a path that is not a regular file
 //!   (a symbolic link is followed to its target), a file above
 //!   [`MATCH_TEXT_MAX_BYTES`] or an empty body all mean "this rule did not
 //!   match"; the next rule is tried and a path-only reading of the same rule
-//!   never happens.
+//!   never happens. Each refusal carries a named reason ([`TextRefusal`]) at
+//!   the extraction seam, so "the file was refused" is distinguishable in code
+//!   and tests from "the text was there and did not contain the needle"; both
+//!   are the same non-match for the rule, and neither reaches the output
+//!   (#42).
 //! - **No body in diagnostics.** A hit reports the rule label, its pattern, the
 //!   destination and the author's `reason`, exactly as before; the text is
 //!   evidence for the decision and is never printed, logged or written. The
@@ -248,7 +258,10 @@ impl RepoPolicy {
 /// and whose path conditions already hold, so a policy written the pre-#41 way
 /// performs no I/O. `None` means "this text is not available" - an unsupported
 /// format, an unreadable or oversized file, an empty body - and the rule that
-/// asked does not match rather than falling back to its path.
+/// asked does not match rather than falling back to its path. The production
+/// implementation names the reason for its refusal ([`extract_text`] and
+/// [`TextRefusal`]), so "refused" and "the text did not contain the needle"
+/// are distinguishable where the extraction happens (issue #42).
 ///
 /// Implementations must not log the body or carry it into a report: the text is
 /// only evidence for the decision, and diagnostics name the rule and its author
@@ -268,8 +281,88 @@ pub const MATCH_TEXT_MAX_BYTES: u64 = 1 << 20;
 
 /// Extensions this reader understands (lowercase, compared against the file's
 /// extension case-insensitively). Anything else is an unsupported format - PDF,
-/// images, video and OCR are out of scope for this first implementation (#41).
+/// images, audio, video and OCR are not read at all (issue #42 decided that no
+/// media format is supported; the reasons and the reopening conditions are in
+/// `documents/plans/dev/20261201d-repo-policy-media-scope.md`).
 const MATCH_TEXT_EXTENSIONS: [&str; 3] = ["txt", "md", "markdown"];
+
+/// Why the candidate file's own text is not available as evidence (#42).
+///
+/// Issue #41 made every refusal a non-match. This type keeps the *reason*, so a
+/// refused extraction is distinguishable from "the text was there and did not
+/// contain the needle" - which is an `Ok` text whose `contains` is false. The
+/// reason never reaches the report, the journal or a log: the rule outcome and
+/// the printed explanation are the same for every variant, and a hit still
+/// carries exactly the rule label, its pattern, the destination and the
+/// author's `reason`.
+///
+/// There is deliberately no media variant. The formats this reader accepts are
+/// [`MATCH_TEXT_EXTENSIONS`], so an image, a PDF, an audio file or a video is
+/// [`TextRefusal::UnsupportedFormat`] rather than a format someone assumed;
+/// adding one means recording the decision for it first (issue #42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRefusal {
+    /// The extension is not a plain-text or Markdown one: every media format,
+    /// and every format nobody decided. Checked before the file is touched, so
+    /// the verdict does not depend on the file's contents and no media byte is
+    /// read to reach it.
+    UnsupportedFormat,
+    /// The path is not a regular file (a directory, a socket, ...).
+    NotAFile,
+    /// Larger than [`MATCH_TEXT_MAX_BYTES`], from metadata or on the read.
+    TooLarge,
+    /// `metadata`, `open` or `read` failed (missing, unreadable, permission).
+    Unreadable,
+    /// Not valid UTF-8, so there is no decoded text to compare.
+    NotUtf8,
+    /// Valid UTF-8 with nothing in it.
+    Empty,
+}
+
+/// Read one supported file as text, or name the reason it is not evidence.
+///
+/// This is the production extraction step [`LocalRuleText`] uses, and the seam
+/// a future media format would enter: a new format returns `Ok(text)` only when
+/// the text is the file's own content, and a [`TextRefusal`] otherwise - never
+/// a partial or approximated text, which could turn a truncated body into a
+/// false match (issue #42).
+pub fn extract_text(file: &Path) -> std::result::Result<String, TextRefusal> {
+    use std::io::Read as _;
+
+    if !supported_text_file(file) {
+        return Err(TextRefusal::UnsupportedFormat);
+    }
+    // Size first: an oversized file is refused from metadata, so its bytes are
+    // not read at all.
+    let metadata = std::fs::metadata(file).map_err(|_| TextRefusal::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(TextRefusal::NotAFile);
+    }
+    if metadata.len() > MATCH_TEXT_MAX_BYTES {
+        return Err(TextRefusal::TooLarge);
+    }
+    // The cap is enforced on the read as well, so a file that grew between the
+    // two calls (or a link repointed at a huge file) cannot be read past it: one
+    // byte over the limit means "not evidence" rather than a larger match.
+    let mut bytes: Vec<u8> = Vec::with_capacity(metadata.len() as usize + 1);
+    let mut reader = std::fs::File::open(file)
+        .map_err(|_| TextRefusal::Unreadable)?
+        .take(MATCH_TEXT_MAX_BYTES + 1);
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|_| TextRefusal::Unreadable)?;
+    if bytes.len() as u64 > MATCH_TEXT_MAX_BYTES {
+        return Err(TextRefusal::TooLarge);
+    }
+    // UTF-8 text only: a file that is not valid UTF-8 is not evidence, so the
+    // rule falls through rather than matching bytes that happen to spell the
+    // needle after a lossy decode (decision 4 / 6, and what the docs promise).
+    let body = String::from_utf8(bytes).map_err(|_| TextRefusal::NotUtf8)?;
+    if body.is_empty() {
+        return Err(TextRefusal::Empty);
+    }
+    Ok(body)
+}
 
 /// The production reader: UTF-8 plain text and Markdown, read at most once per
 /// evaluation.
@@ -290,41 +383,10 @@ impl RuleText for LocalRuleText {
         {
             return body.clone();
         }
-        let body = read_supported_text(file);
+        let body = extract_text(file).ok();
         *self.loaded.borrow_mut() = Some((file.to_path_buf(), body.clone()));
         body
     }
-}
-
-/// Read one supported file, or `None` when it cannot be evidence.
-fn read_supported_text(file: &Path) -> Option<String> {
-    use std::io::Read as _;
-
-    if !supported_text_file(file) {
-        return None;
-    }
-    // Size first: an oversized file is refused from metadata, so its bytes are
-    // not read at all.
-    let metadata = std::fs::metadata(file).ok()?;
-    if !metadata.is_file() || metadata.len() > MATCH_TEXT_MAX_BYTES {
-        return None;
-    }
-    // The cap is enforced on the read as well, so a file that grew between the
-    // two calls (or a link repointed at a huge file) cannot be read past it: one
-    // byte over the limit means "not evidence" rather than a larger match.
-    let mut bytes: Vec<u8> = Vec::with_capacity(metadata.len() as usize + 1);
-    let mut reader = std::fs::File::open(file)
-        .ok()?
-        .take(MATCH_TEXT_MAX_BYTES + 1);
-    reader.read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MATCH_TEXT_MAX_BYTES {
-        return None;
-    }
-    // UTF-8 text only: a file that is not valid UTF-8 is not evidence, so the
-    // rule falls through rather than matching bytes that happen to spell the
-    // needle after a lossy decode (decision 4 / 6, and what the docs promise).
-    let body = String::from_utf8(bytes).ok()?;
-    (!body.is_empty()).then_some(body)
 }
 
 /// Whether a path carries an extension this reader can extract text from.
@@ -1016,5 +1078,168 @@ mod tests {
             "an unreadable path is no match"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------
+    // Issue #42: media formats are not inputs. Decision record:
+    // `documents/plans/dev/20261201d-repo-policy-media-scope.md`
+    // -----------------------------------------------------------------
+
+    /// The needle itself inside a file of a media format is not evidence: the
+    /// extension is refused before the file is touched, so no decoder is ever
+    /// involved and the verdict does not depend on the contents. The same bytes
+    /// in a `.md` are evidence, which is what makes this a format decision
+    /// rather than a byte decision.
+    #[test]
+    fn a_media_format_is_refused_before_the_file_is_touched() {
+        const NEEDLE: &[u8] = b"commissioned for thch-vape";
+        let root = sandbox("media-refusals");
+        let media = |name: &str, signature: &[u8]| {
+            let mut bytes = signature.to_vec();
+            bytes.extend_from_slice(NEEDLE);
+            let path = root.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path
+        };
+        // Deterministic synthetic signatures: PNG, PDF, MP4 (`ftyp`), MP3 (ID3).
+        let png = media("photo.png", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
+        let pdf = media("brief.pdf", b"%PDF-1.7\n1 0 obj <</Type/Page>>\nBT (");
+        let mp4 = media("clip.mp4", b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom");
+        let mp3 = media("call.mp3", b"ID3\x04\0\0\0\0\0\0");
+        for path in [&png, &pdf, &mp4, &mp3] {
+            assert_eq!(
+                extract_text(path),
+                Err(TextRefusal::UnsupportedFormat),
+                "{}",
+                path.display()
+            );
+        }
+
+        let note = root.join("brief.md");
+        std::fs::write(&note, NEEDLE).expect("write");
+        assert_eq!(
+            extract_text(&note),
+            Ok("commissioned for thch-vape".to_string()),
+            "the same bytes are evidence as UTF-8 text"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refusal is memoised like a text: rewriting the file between two calls
+    /// of one evaluation does not make the second call extract it again, so K
+    /// opted-in rules cost one refusal, not K (decision 8 of issue #42).
+    #[test]
+    fn the_local_reader_reuses_a_refusal_within_one_evaluation() {
+        let root = sandbox("refusal-reuse");
+        let dir = root.clone();
+        let file = dir.join("note.md");
+        std::fs::write(&file, b"\xff\xfe not text").expect("write");
+
+        let reader = LocalRuleText::default();
+        assert_eq!(reader.read(&file), None, "invalid UTF-8 is no evidence");
+        std::fs::write(&file, b"commissioned for thch-vape").expect("rewrite");
+        assert_eq!(
+            reader.read(&file),
+            None,
+            "the refusal came from memory, not from a second extraction"
+        );
+
+        // A new evaluation (a new reader) reads the file again and now sees it.
+        let next = LocalRuleText::default();
+        assert_eq!(
+            next.read(&file).as_deref(),
+            Some("commissioned for thch-vape")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every way the reader says no has a name, so a caller and a test can tell
+    /// a format decision from a permission problem from a cap - and a future
+    /// media format has to add a reason rather than an `if` arm.
+    #[test]
+    fn every_refusal_has_a_named_reason() {
+        let root = sandbox("refusal-taxonomy");
+        // A media extension nobody decided.
+        assert_eq!(
+            extract_text(&root.join("clip.mov")),
+            Err(TextRefusal::UnsupportedFormat)
+        );
+        // A directory that carries a text extension is still not a file.
+        let directory = root.join("notes.md");
+        std::fs::create_dir(&directory).expect("directory");
+        assert_eq!(extract_text(&directory), Err(TextRefusal::NotAFile));
+        // Over the cap, empty, not UTF-8, and missing.
+        let big = root.join("big.md");
+        std::fs::write(&big, vec![b'x'; (MATCH_TEXT_MAX_BYTES + 1) as usize]).expect("write");
+        assert_eq!(extract_text(&big), Err(TextRefusal::TooLarge));
+        let empty = root.join("empty.md");
+        std::fs::write(&empty, b"").expect("write");
+        assert_eq!(extract_text(&empty), Err(TextRefusal::Empty));
+        let binary = root.join("binary.md");
+        std::fs::write(&binary, b"\xff\xfe needle \x80").expect("write");
+        assert_eq!(extract_text(&binary), Err(TextRefusal::NotUtf8));
+        assert_eq!(
+            extract_text(&root.join("gone.md")),
+            Err(TextRefusal::Unreadable)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Acceptance (#42): a refused extraction stays distinguishable from "the
+    /// text was there and did not contain the substring". The seam answers
+    /// `Err(UnsupportedFormat)` for the media file and `Ok` with a failing
+    /// `contains` for the text file; the rule turns both into a non-match, so
+    /// the distinction is diagnostic and never a third user-visible outcome.
+    #[test]
+    fn a_refusal_is_distinguishable_from_an_absent_needle() {
+        let root = sandbox("refusal-vs-absent");
+        let policy = compile(TEXT_RULE).expect("policy compiles");
+        let relative = "content/hearing/brief.md";
+
+        let media = root.join("brief.png");
+        std::fs::write(&media, b"\x89PNG\r\n\x1a\ncommissioned for thch-vape").expect("write");
+        assert_eq!(extract_text(&media), Err(TextRefusal::UnsupportedFormat));
+
+        let absent = root.join("absent.md");
+        std::fs::write(&absent, b"commissioned for someone else").expect("write");
+        let body = extract_text(&absent).expect("valid UTF-8 text is evidence");
+        assert!(!body.contains("commissioned for thch-vape"));
+
+        let reader = LocalRuleText::default();
+        assert!(
+            policy.matching_rule(&media, relative, &reader).is_none(),
+            "a refused extraction is a non-match"
+        );
+        assert!(
+            policy.matching_rule(&absent, relative, &reader).is_none(),
+            "a body without the needle is the same non-match"
+        );
+        let hit = root.join("hit.md");
+        std::fs::write(&hit, b"commissioned for thch-vape").expect("write");
+        assert!(
+            policy.matching_rule(&hit, relative, &reader).is_some(),
+            "the same rule matches when the text is there"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Acceptance (#42): a rule without `match_text_contains` performs no media
+    /// extraction at all - the seam records zero calls, so no decode, no open
+    /// and no size check is involved for a media candidate.
+    #[test]
+    fn a_path_only_rule_reads_nothing_from_a_media_file() {
+        let policy = compile(SITE_RULE).expect("policy compiles");
+        let text = Recorded::new(None);
+        for relative in [
+            "content/hearing/sites/thch-vape/clip.mp4",
+            "content/hearing/sites/thch-vape/photo.png",
+            "content/hearing/sites/thch-vape/brief.pdf",
+        ] {
+            let (rule, _) = policy
+                .matching_rule(&file_of(relative), relative, &text)
+                .expect("the path rule decides a media file");
+            assert_eq!(rule.label(), "site-owned-content");
+        }
+        assert_eq!(text.calls(), 0, "no media extraction was attempted");
     }
 }

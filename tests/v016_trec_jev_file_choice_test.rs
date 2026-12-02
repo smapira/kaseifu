@@ -9,13 +9,15 @@ use std::path::{Path, PathBuf};
 use kaseifu::benchmark::gate::IndexReport;
 use kaseifu::benchmark::qrels::{D2dManifest, DatasetInfo, Qrels, build_manifest};
 use kaseifu::benchmark::run::{
-    JEV_PAYLOAD_MANIFEST_FILE, JevDryRunManifest, JevHooks, JevLiveInput, RunRequest, evaluate,
-    evaluate_jev_live, evaluate_with_jev_hooks, jev_dry_run_payloads, jev_live_inputs,
-    load_jev_preflight,
+    CandidateNormalization, JEV_PAYLOAD_MANIFEST_FILE, JEV_PRICE_PER_MTOK_USD, JevDryRunManifest,
+    JevHooks, JevLiveInput, JevLiveStats, JevLiveStopped, JevStopReason, RunRequest,
+    ShortlistSource, evaluate, evaluate_jev_live, evaluate_with_jev_hooks, evaluate_with_shortlist,
+    jev_dry_run_payloads, jev_live_inputs, load_jev_preflight,
 };
 use kaseifu::benchmark::scatter::{STRATEGY_UNIFORM, ScatterManifest, scatter};
 use kaseifu::benchmark::systems::{
-    Bm25Params, Corpus, JevRerank, System, jev_information_source, predict_jev_rerank,
+    Bm25Params, Corpus, JevRerank, System, canonical_shortlist, jev_information_source,
+    predict_jev_rerank,
 };
 use kaseifu::benchmark::{Workspace, sha256_bytes};
 use kaseifu::classifier::jev::{FileChoiceAnswer, JevError};
@@ -418,6 +420,23 @@ fn sidecar_sha() -> String {
     sha256_bytes(b"spotlight-sidecar-fixture")
 }
 
+/// The private payload directories a dry run left in the workspace. A refused
+/// dry run creates none, so nothing exists for a live run to accept (issue #33).
+fn payload_dirs(workspace: &Workspace) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(workspace.runs_dir())
+        .expect("runs directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .is_some_and(|name| name.starts_with("jev-payloads-"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 /// Run a dry run exactly as the CLI does and return its private directory and
 /// manifest.
 fn write_preflight(
@@ -542,7 +561,8 @@ fn jev_live_ranks_and_records_aggregate_stats() {
         .jev_live
         .expect("live stats recorded");
     assert_eq!(stats.requests, 1);
-    assert_eq!(stats.failed, 0);
+    assert_eq!(stats.transport_failures, 0);
+    assert_eq!(stats.invalid_responses, 0);
     assert_eq!(stats.none_count, 0);
     assert_eq!(stats.input_tokens_reported, 966);
     assert!(stats.token_upper_bound > 0);
@@ -569,7 +589,8 @@ fn jev_live_makes_exactly_one_attempt_per_input() {
     assert_eq!(calls.get(), 4, "one attempt per eligible input, no retries");
     let stats = outcome.report.diagnostics.jev_live.expect("stats");
     assert_eq!(stats.requests, 4);
-    assert_eq!(stats.failed, 0);
+    assert_eq!(stats.transport_failures, 0);
+    assert_eq!(stats.invalid_responses, 0);
 }
 
 #[test]
@@ -595,7 +616,11 @@ fn jev_live_records_a_failed_transport_as_a_degraded_row() {
         "full offered count is kept"
     );
     let stats = outcome.report.diagnostics.jev_live.expect("stats");
-    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.transport_failures, 1);
+    assert_eq!(
+        stats.invalid_responses, 0,
+        "a transport failure is not an invalid answer"
+    );
 }
 
 #[test]
@@ -644,6 +669,439 @@ fn jev_live_stops_after_three_consecutive_transport_failures() {
     assert_eq!(calls.get(), 3, "one attempt per input, no retries");
 }
 
+/// Issue #30: a run that stops after completing a row carries that row, the
+/// aggregate usage and the stop reason out with the error, instead of losing
+/// them. Nothing here lists a document: the assertions are counts and money.
+#[test]
+fn jev_live_stop_carries_the_completed_row_and_the_reported_usage() {
+    let fx = fixture("live-stop-partial");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| matches!(entry.source_doc_id.as_str(), "DOC-1" | "DOC-2"));
+    let request = request(&fx, &manifest, 10);
+    let candidates = live_candidates(&[("DOC-1", &["DOC-2"]), ("DOC-2", &["DOC-1"])]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, false, "jev-latest");
+    assert_eq!(inputs.len(), 2, "two reviewed requests");
+
+    let calls = std::cell::Cell::new(0u32);
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        if call == 1 {
+            // One candidate offered, so C01 ranks: a completed row.
+            return Ok(live_answer(
+                "C01",
+                &[("C01", 0.9), ("NONE", 0.1)],
+                Some(966),
+            ));
+        }
+        Err(JevError::ServerError("down".to_string()))
+    })
+    .expect_err("a 5xx stops the live pilot");
+
+    let stopped = error
+        .downcast_ref::<JevLiveStopped>()
+        .expect("a stopped run carries its partial outcome");
+    assert_eq!(calls.get(), 2, "one attempt per input, no retry");
+    assert_eq!(
+        stopped.outcome.rows.len(),
+        1,
+        "the row completed before the stop is kept"
+    );
+    let report = &stopped.outcome.report;
+    assert_eq!(report.results.evaluated, 1);
+    let stats = report
+        .diagnostics
+        .jev_live
+        .as_ref()
+        .expect("aggregate stats");
+    assert_eq!(stats.stop_reason, Some(JevStopReason::Server));
+    assert!(stats.is_stopped(), "the report says the run stopped");
+    assert_eq!(stats.requests, 2, "the failing attempt is counted");
+    assert_eq!(stats.input_tokens_reported, 966);
+    assert!(
+        (stats.reported_spend_usd - 966.0 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0).abs() < 1e-12,
+        "spend follows the tokens the API reported: {}",
+        stats.reported_spend_usd
+    );
+    assert!(
+        stopped.message.contains("fatal server error"),
+        "a caller that only logs the error still sees the reason: {}",
+        stopped.message
+    );
+    assert!(
+        !format!("{stopped:?}").contains("DOC-"),
+        "the error's Debug must not list documents: {stopped:?}"
+    );
+}
+
+/// Issue #30: a stop before any row completed is still a stop, and its report
+/// must not read like a successful run of nothing.
+#[test]
+fn jev_live_stop_before_any_row_keeps_zero_evaluated() {
+    let fx = fixture("live-stop-zero");
+    let request = request(&fx, &fx.manifest, 10);
+    let candidates = live_candidates(&[
+        ("DOC-1", &["DOC-2"]),
+        ("DOC-2", &["DOC-1"]),
+        ("DOC-3", &["DOC-4"]),
+        ("DOC-4", &["DOC-3"]),
+    ]);
+    let inputs = preflight_inputs(&fx, &fx.manifest, &candidates, false, "jev-latest");
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        Err(JevError::Authentication("rejected".to_string()))
+    })
+    .expect_err("a 401 stops the live pilot");
+
+    let stopped = error
+        .downcast_ref::<JevLiveStopped>()
+        .expect("a stopped run carries its partial outcome");
+    assert!(stopped.outcome.rows.is_empty(), "no row completed");
+    let report = &stopped.outcome.report;
+    assert_eq!(report.results.evaluated, 0, "nothing was evaluated");
+    assert_eq!(report.results.hits, 0);
+    assert_eq!(report.results.hit_at_1, 0.0);
+    assert!(
+        report.results.recall_at_k.is_empty(),
+        "no recall is reported for a run that evaluated nothing"
+    );
+    let stats = report
+        .diagnostics
+        .jev_live
+        .as_ref()
+        .expect("aggregate stats");
+    assert_eq!(stats.stop_reason, Some(JevStopReason::Authentication));
+    assert_eq!(stats.requests, 1, "the refused attempt is counted");
+    assert_eq!(stats.input_tokens_reported, 0);
+}
+
+/// One way a live run can stop: its label, the value it must be recorded as, and
+/// the reply that triggers it.
+type StopCase = (
+    &'static str,
+    JevStopReason,
+    Box<dyn Fn() -> Result<FileChoiceAnswer, JevError>>,
+);
+
+/// Issue #30: every way a live run can stop is recorded as its own value, so a
+/// report says which one happened instead of only that something did.
+#[test]
+fn jev_live_records_each_stop_reason_as_its_own_value() {
+    let fx = fixture("live-stop-reasons");
+    let request = request(&fx, &fx.manifest, 10);
+    let candidates = live_candidates(&[
+        ("DOC-1", &["DOC-2"]),
+        ("DOC-2", &["DOC-1"]),
+        ("DOC-3", &["DOC-4"]),
+        ("DOC-4", &["DOC-3"]),
+    ]);
+    let inputs = preflight_inputs(&fx, &fx.manifest, &candidates, false, "jev-latest");
+
+    let cases: [StopCase; 6] = [
+        (
+            "authentication",
+            JevStopReason::Authentication,
+            Box::new(|| Err(JevError::Authentication("rejected".to_string()))),
+        ),
+        (
+            "api",
+            JevStopReason::Api,
+            Box::new(|| Err(JevError::ApiError("bad request".to_string()))),
+        ),
+        (
+            "server",
+            JevStopReason::Server,
+            Box::new(|| Err(JevError::ServerError("down".to_string()))),
+        ),
+        (
+            "configuration",
+            JevStopReason::Configuration,
+            Box::new(|| Err(JevError::Configuration("unset".to_string()))),
+        ),
+        (
+            "schema invalid response",
+            JevStopReason::InvalidResponse,
+            Box::new(|| Err(JevError::InvalidResponse("missing answer".to_string()))),
+        ),
+        (
+            "unoffered choice",
+            JevStopReason::InvalidResponse,
+            Box::new(|| Ok(live_answer("C07", &[("C07", 1.0)], None))),
+        ),
+    ];
+
+    for (label, expected, reply) in cases {
+        let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| reply())
+            .expect_err(label);
+        let stopped = error
+            .downcast_ref::<JevLiveStopped>()
+            .unwrap_or_else(|| panic!("{label} carries no partial outcome"));
+        let stats = stopped
+            .outcome
+            .report
+            .diagnostics
+            .jev_live
+            .as_ref()
+            .expect("aggregate stats");
+        assert_eq!(stats.stop_reason, Some(expected), "{label}");
+        // The printed label and the recorded field are the same vocabulary.
+        let recorded = serde_json::to_string(&expected).expect("serialize the reason");
+        assert_eq!(recorded, format!("\"{}\"", expected.as_str()), "{label}");
+    }
+
+    // The transport streak has its own value. It stops on the third failure,
+    // before that input's row is pushed, so the two tolerated failures keep
+    // their degraded rows and the third does not add one.
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        Err(JevError::TransportError("offline".to_string()))
+    })
+    .expect_err("three consecutive transport failures stop the run");
+    let stopped = error
+        .downcast_ref::<JevLiveStopped>()
+        .expect("a stopped run carries its partial outcome");
+    let report = &stopped.outcome.report;
+    let stats = report
+        .diagnostics
+        .jev_live
+        .as_ref()
+        .expect("aggregate stats");
+    assert_eq!(stats.stop_reason, Some(JevStopReason::TransportFailures));
+    assert_eq!(stats.transport_failures, 3);
+    assert_eq!(stats.invalid_responses, 0);
+    assert_eq!(stats.requests, 3, "one attempt per input, no retry");
+    assert_eq!(
+        report.results.evaluated, 2,
+        "the two tolerated transport failures still have their rows"
+    );
+}
+
+#[test]
+fn jev_live_three_invalid_answers_are_not_transport_failures() {
+    // An answer that arrives but breaks the file-choice contract is an invalid
+    // response, not a transport failure (issue #31). The documented contract
+    // stops the run on the first one, so three unoffered choices can never
+    // build a transport streak: the transport message must not appear and the
+    // validation kind must.
+    let fx = fixture("live-invalid-answers");
+    let request = request(&fx, &fx.manifest, 10);
+    let candidates = live_candidates(&[
+        ("DOC-1", &["DOC-2"]),
+        ("DOC-2", &["DOC-1"]),
+        ("DOC-3", &["DOC-4"]),
+        ("DOC-4", &["DOC-3"]),
+    ]);
+    let inputs = preflight_inputs(&fx, &fx.manifest, &candidates, false, "jev-latest");
+    let calls = std::cell::Cell::new(0u32);
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        calls.set(calls.get() + 1);
+        // Each input offers one candidate, so C07 is outside the offered ids.
+        Ok(live_answer("C07", &[("C07", 1.0)], None))
+    })
+    .expect_err("an unoffered choice stops the live pilot");
+    let message = error.to_string();
+    assert!(message.contains("invalid-response"), "{message}");
+    assert!(
+        message.contains("choice outside the offered ids"),
+        "the validation kind survives: {message}"
+    );
+    assert!(
+        !message.contains("consecutive transport failures"),
+        "an invalid answer is not a transport failure: {message}"
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "the documented invalid-response contract stops on the first one"
+    );
+}
+
+#[test]
+fn jev_live_unknown_probabilities_key_is_its_own_invalid_kind() {
+    // A valid `NONE` choice with a probabilities key outside the offered ids is
+    // the other contract violation, and it keeps its own kind.
+    let fx = fixture("live-invalid-probability-key");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let request = request(&fx, &manifest, 10);
+    let candidates = live_candidates(&[("DOC-1", &["DOC-2"])]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, false, "jev-latest");
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        Ok(live_answer("NONE", &[("NONE", 0.5), ("C07", 0.5)], None))
+    })
+    .expect_err("an unoffered probabilities key stops the live pilot");
+    let message = error.to_string();
+    assert!(
+        message.contains("probabilities key outside the offered ids"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("consecutive transport failures"),
+        "{message}"
+    );
+}
+
+#[test]
+fn jev_live_reports_transport_and_invalid_counts_as_separate_fields() {
+    // The aggregate keeps the two kinds apart instead of one shared `failed`
+    // count (issue #31). A run can only report a completed aggregate while
+    // invalid answers stop it, so the report pins the transport count and the
+    // schema, and the invalid field is pinned as its own serialized value.
+    let fx = fixture("live-separate-counts");
+    let request = request(&fx, &fx.manifest, 10);
+    let candidates = live_candidates(&[
+        ("DOC-1", &["DOC-2"]),
+        ("DOC-2", &["DOC-1"]),
+        ("DOC-3", &["DOC-4"]),
+        ("DOC-4", &["DOC-3"]),
+    ]);
+    let inputs = preflight_inputs(&fx, &fx.manifest, &candidates, false, "jev-latest");
+    let calls = std::cell::Cell::new(0u32);
+    let outcome = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        if call <= 2 {
+            Err(JevError::TransportError("offline".to_string()))
+        } else {
+            Ok(live_answer("C01", &[("C01", 1.0)], None))
+        }
+    })
+    .expect("two transport failures stay below the streak limit");
+    let stats = outcome.report.diagnostics.jev_live.as_ref().expect("stats");
+    assert_eq!(stats.transport_failures, 2);
+    assert_eq!(stats.invalid_responses, 0);
+    assert_ne!(stats.transport_failures, stats.invalid_responses);
+
+    let report: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&outcome.report).expect("report JSON"))
+            .expect("report JSON parses");
+    let live = &report["diagnostics"]["jev_live"];
+    assert_eq!(live["transport_failures"], 2, "{live}");
+    assert_eq!(live["invalid_responses"], 0, "{live}");
+    assert!(
+        live.get("failed").is_none(),
+        "the shared failed count is gone: {live}"
+    );
+    assert!(
+        live.get("stop_reason").is_none(),
+        "a completed run has no stop reason: {live}"
+    );
+
+    let separate = JevLiveStats {
+        transport_failures: 1,
+        invalid_responses: 3,
+        ..JevLiveStats::default()
+    };
+    let json = serde_json::to_value(&separate).expect("stats JSON");
+    assert_eq!(json["transport_failures"], 1, "{json}");
+    assert_eq!(json["invalid_responses"], 3, "{json}");
+}
+
+#[test]
+fn jev_live_mixed_transport_success_and_invalid_answers() {
+    // A valid answer resets the transport streak, and an invalid answer is
+    // never absorbed into it (issue #31).
+    let fx = fixture("live-mixed");
+    let request = request(&fx, &fx.manifest, 10);
+    let candidates = live_candidates(&[
+        ("DOC-1", &["DOC-2"]),
+        ("DOC-2", &["DOC-1"]),
+        ("DOC-3", &["DOC-4"]),
+        ("DOC-4", &["DOC-3"]),
+    ]);
+    let inputs = preflight_inputs(&fx, &fx.manifest, &candidates, false, "jev-latest");
+
+    // Transport, valid, transport, transport: three transport failures in the
+    // aggregate, but no streak of three, so the run completes.
+    let calls = std::cell::Cell::new(0u32);
+    let outcome = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        if call == 2 {
+            Ok(live_answer("C01", &[("C01", 1.0)], None))
+        } else {
+            Err(JevError::TransportError("offline".to_string()))
+        }
+    })
+    .expect("the valid answer between failures resets the streak");
+    let stats = outcome.report.diagnostics.jev_live.expect("stats");
+    assert_eq!(
+        stats.transport_failures, 3,
+        "every transport failure stays in the aggregate"
+    );
+    assert_eq!(stats.invalid_responses, 0);
+
+    // Transport, valid, invalid: the streak is 1 when the invalid answer
+    // arrives, so the run stops for the invalid-response reason instead of
+    // quietly counting it as a transport failure.
+    let calls = std::cell::Cell::new(0u32);
+    let error = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        match call {
+            2 => Ok(live_answer("C01", &[("C01", 1.0)], None)),
+            3 => Ok(live_answer("C07", &[("C07", 1.0)], None)),
+            _ => Err(JevError::TransportError("offline".to_string())),
+        }
+    })
+    .expect_err("an invalid answer stops the run");
+    let message = error.to_string();
+    assert!(message.contains("invalid-response"), "{message}");
+    assert!(
+        !message.contains("consecutive transport failures"),
+        "the one transport failure is not a streak: {message}"
+    );
+    assert_eq!(
+        calls.get(),
+        3,
+        "the invalid answer is attempted once and then the run stops"
+    );
+}
+
+#[test]
+fn jev_live_invalid_response_diagnostics_carry_no_body_or_document_identity() {
+    // Only the validation kind is recorded: the value the model sent, the
+    // document body and the candidate basenames stay out of the diagnostics
+    // (issue #31, like #40).
+    let fx = fixture("live-invalid-redaction");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let request = request(&fx, &manifest, 10);
+    let candidates = live_candidates(&[("DOC-1", &["DOC-2", "DOC-3"])]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, true, "jev-latest");
+    let input = inputs.first().expect("DOC-1 input");
+    assert!(input.body_included(), "this run sends the target body");
+    let candidate_name = input.context.candidates()[0].path.clone();
+    assert!(
+        !candidate_name.is_empty(),
+        "the candidate basename is offered"
+    );
+
+    let error = evaluate_jev_live(&request, &candidates, &inputs, true, &|_| {
+        // The answer echoes a candidate basename; only the kind is recorded.
+        Ok(live_answer(&candidate_name, &[("DOC-3", 0.5)], None))
+    })
+    .expect_err("an unoffered choice stops the live pilot");
+    let message = error.to_string();
+    assert!(
+        message.contains("choice outside the offered ids"),
+        "{message}"
+    );
+    for leaked in [
+        "DOC-1",
+        "DOC-2",
+        "DOC-3",
+        "alpha banana",
+        candidate_name.as_str(),
+    ] {
+        assert!(!message.contains(leaked), "{leaked:?} leaked: {message}");
+    }
+}
+
 #[test]
 fn jev_live_counts_model_none_as_a_decision_not_a_failure() {
     let fx = fixture("live-none");
@@ -661,12 +1119,18 @@ fn jev_live_counts_model_none_as_a_decision_not_a_failure() {
     assert!(outcome.rows[0].predicted_doc_id.is_empty());
     let stats = outcome.report.diagnostics.jev_live.expect("stats");
     assert_eq!(stats.none_count, 1);
-    assert_eq!(stats.failed, 0);
+    assert_eq!(stats.transport_failures, 0);
+    assert_eq!(stats.invalid_responses, 0);
     assert_eq!(outcome.report.results.coverage, 0.0);
 }
 
 #[test]
-fn jev_live_skips_inputs_without_a_candidate_set() {
+fn jev_live_refuses_a_plan_without_an_eligible_input() {
+    // Issue #33. This used to pin the old contract: with no candidate set the
+    // dry run wrote a 0-request preflight and the live loop still pushed a row
+    // with `hit = false`, so "evaluated > 0, Hit@1 0.0" described a run that
+    // sent nothing. A plan with nothing to send is refused instead, and the
+    // refusal names the reason.
     let fx = fixture("live-skip");
     let mut manifest = fx.manifest.clone();
     manifest
@@ -674,19 +1138,81 @@ fn jev_live_skips_inputs_without_a_candidate_set() {
         .retain(|entry| entry.source_doc_id == "DOC-1");
     let request = request(&fx, &manifest, 10);
     let empty = BTreeMap::new();
-    let inputs = preflight_inputs(&fx, &manifest, &empty, false, "jev-latest");
     assert!(
-        inputs.is_empty(),
+        jev_live_inputs(&fx.scatter, &manifest, &empty, false, "jev-latest")
+            .expect("inputs")
+            .is_empty(),
         "no candidate set means no preflight input"
     );
+    let error = jev_dry_run_payloads(
+        &fx.workspace,
+        &fx.scatter,
+        &manifest,
+        &empty,
+        &sidecar_sha(),
+        false,
+        "jev-latest",
+    )
+    .expect_err("a dry run with nothing eligible is refused");
+    assert!(
+        error.to_string().contains("no input has a candidate set"),
+        "the refusal names the reason: {error}"
+    );
+    assert!(
+        payload_dirs(&fx.workspace).is_empty(),
+        "a refused dry run writes no preflight manifest"
+    );
+
     let calls = std::cell::Cell::new(0u32);
-    let outcome = evaluate_jev_live(&request, &empty, &inputs, false, &|_| {
+    let inputs: Vec<JevLiveInput> = Vec::new();
+    let error = evaluate_jev_live(&request, &empty, &inputs, false, &|_| {
         calls.set(calls.get() + 1);
         Ok(live_answer("C01", &[("C01", 1.0)], None))
     })
-    .expect("live run");
+    .expect_err("a live run with nothing to evaluate is refused");
     assert_eq!(calls.get(), 0, "no candidate set means no request");
-    assert_eq!(outcome.rows[0].candidate_count, 0);
+    assert!(
+        error.to_string().contains("nothing to evaluate"),
+        "the refusal never reports a scored run: {error}"
+    );
+}
+
+#[test]
+fn jev_live_evaluates_only_the_inputs_with_a_candidate_set() {
+    // Issue #33: a manifest input without a candidate set is neither sent nor
+    // counted as a miss, so `evaluated` is the eligible count and the skipped
+    // inputs are reported instead. A run with *some* eligible inputs still
+    // completes.
+    let fx = fixture("live-partial-skip");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1" || entry.source_doc_id == "DOC-2");
+    assert_eq!(manifest.entries.len(), 2, "two manifest inputs");
+    let request = request(&fx, &manifest, 10);
+    let candidates = live_candidates(&[("DOC-1", &["DOC-2"])]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, false, "jev-latest");
+    assert_eq!(inputs.len(), 1, "only DOC-1 has a candidate set");
+    let calls = std::cell::Cell::new(0u32);
+    let outcome = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        calls.set(calls.get() + 1);
+        Ok(live_answer("C01", &[("C01", 1.0)], None))
+    })
+    .expect("a run with some eligible inputs completes");
+    assert_eq!(calls.get(), 1, "one call for the one eligible input");
+    assert_eq!(
+        outcome.report.results.evaluated, 1,
+        "the candidate-less input is not an evaluated row"
+    );
+    assert_eq!(outcome.rows.len(), 1);
+    assert_eq!(outcome.rows[0].source_doc_id, "DOC-1");
+    assert_eq!(outcome.report.diagnostics.inputs, 1);
+    let stats = outcome.report.diagnostics.jev_live.expect("stats");
+    assert_eq!(stats.requests, 1);
+    assert_eq!(
+        stats.inputs_without_candidates, 1,
+        "the skipped input is reported"
+    );
 }
 
 #[test]
@@ -1410,6 +1936,213 @@ fn jev_payload_and_rerank_agree_on_a_clean_list() {
         Some("DOC-2"),
         "C02 is the second document of the payload"
     );
+}
+
+#[test]
+fn jev_live_records_what_normalizing_the_sidecar_dropped() {
+    // Issue #32: normalizing a sidecar instead of refusing it is a decision, so
+    // the run records what it cost. A caller reads the counts from the report
+    // and can tell a clean sidecar from a normalized one; below, the payload and
+    // the shortlist still have one length and one order.
+    let fx = fixture("normalization-dirty");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let request = request(&fx, &manifest, 10);
+    let dirty = vec!["DOC-2", "DOC-2", "DOC-9", "DOC-1", "DOC-3"];
+    let candidates = live_candidates(&[("DOC-1", &dirty)]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, false, "jev-latest");
+    let payload_len = inputs
+        .first()
+        .expect("one eligible input")
+        .context
+        .candidates()
+        .len();
+    assert_eq!(payload_len, 2, "the payload offers the normalized list");
+
+    let outcome = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        Ok(live_answer("C02", &[("C01", 0.9), ("C02", 0.1)], None))
+    })
+    .expect("live run");
+
+    let normalization = outcome
+        .report
+        .diagnostics
+        .candidate_normalization
+        .expect("a run that consumed a sidecar records its normalization");
+    assert_eq!(
+        normalization.dropped_duplicates, 1,
+        "one entry repeated an earlier id"
+    );
+    assert_eq!(
+        normalization.dropped_unknown, 1,
+        "one entry is not a corpus document"
+    );
+    assert_eq!(
+        normalization.dropped_source, 1,
+        "one entry is the input document itself"
+    );
+    assert!(!normalization.is_clean());
+
+    // Counting it changed nothing about the list: the payload, the rerank
+    // shortlist and the row all describe the same two documents.
+    let corpus = corpus_of(&fx);
+    let shortlist = canonical_shortlist(
+        &corpus,
+        "DOC-1",
+        &[
+            "DOC-2".to_string(),
+            "DOC-2".to_string(),
+            "DOC-9".to_string(),
+            "DOC-1".to_string(),
+            "DOC-3".to_string(),
+        ],
+    );
+    assert_eq!(shortlist.len(), payload_len, "payload and shortlist agree");
+    assert_eq!(
+        outcome.rows[0].candidate_count, payload_len,
+        "the row was ranked against the same list"
+    );
+    assert_eq!(
+        outcome.rows[0].predicted_doc_id, "DOC-3",
+        "C02 is the second position of the normalized list"
+    );
+
+    // Aggregate only: the record is the three counts and nothing that names a
+    // document, a basename or a body.
+    let report: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&outcome.report).expect("report JSON"))
+            .expect("report JSON parses");
+    let recorded = &report["diagnostics"]["candidate_normalization"];
+    let mut keys: Vec<&str> = recorded
+        .as_object()
+        .expect("the normalization is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["dropped_duplicates", "dropped_source", "dropped_unknown"],
+        "the record carries counts only: {recorded}"
+    );
+    assert_eq!(recorded["dropped_duplicates"], 1, "{recorded}");
+    assert_eq!(recorded["dropped_unknown"], 1, "{recorded}");
+    assert_eq!(recorded["dropped_source"], 1, "{recorded}");
+    for leaked in ["DOC-9", "DOC-2", "DOC-3", "alpha banana"] {
+        assert!(
+            !recorded.to_string().contains(leaked),
+            "a document name or body reached the record: {recorded}"
+        );
+    }
+}
+
+#[test]
+fn jev_live_records_zeroes_for_a_clean_sidecar() {
+    // A sidecar that agrees with the corpus is recorded as zeroes rather than as
+    // an absent field, so "clean sidecar" and "run took no sidecar" stay apart
+    // (issue #32).
+    let fx = fixture("normalization-clean");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let request = request(&fx, &manifest, 10);
+    let candidates = live_candidates(&[("DOC-1", &["DOC-3", "DOC-2"])]);
+    let inputs = preflight_inputs(&fx, &manifest, &candidates, false, "jev-latest");
+    let outcome = evaluate_jev_live(&request, &candidates, &inputs, false, &|_| {
+        Ok(live_answer("C01", &[], None))
+    })
+    .expect("live run");
+
+    let normalization = outcome
+        .report
+        .diagnostics
+        .candidate_normalization
+        .expect("a clean sidecar is still recorded");
+    assert_eq!(normalization, CandidateNormalization::default());
+    assert!(normalization.is_clean());
+
+    let report: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&outcome.report).expect("report JSON"))
+            .expect("report JSON parses");
+    let recorded = &report["diagnostics"]["candidate_normalization"];
+    assert_eq!(recorded["dropped_duplicates"], 0, "{recorded}");
+    assert_eq!(recorded["dropped_unknown"], 0, "{recorded}");
+    assert_eq!(recorded["dropped_source"], 0, "{recorded}");
+}
+
+#[test]
+fn a_report_without_the_normalization_field_still_parses() {
+    // Reports written before the field existed must keep parsing, and a run that
+    // takes no candidate sidecar must not grow one (issue #32).
+    let fx = fixture("normalization-absent");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let mut request = request(&fx, &manifest, 10);
+    request.system = System::Random;
+    let outcome = evaluate(&request, |_, _| Ok(Vec::new())).expect("random run");
+    assert!(
+        outcome.report.diagnostics.candidate_normalization.is_none(),
+        "a run with no sidecar records no normalization"
+    );
+
+    let mut document: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&outcome.report).expect("report JSON"))
+            .expect("report JSON parses");
+    let diagnostics = document["diagnostics"]
+        .as_object_mut()
+        .expect("diagnostics object");
+    assert!(
+        diagnostics.get("candidate_normalization").is_none(),
+        "an unchanged run keeps its report shape"
+    );
+
+    // An older report has no such key at all; it still reads back.
+    diagnostics.insert(
+        "candidate_normalization".to_string(),
+        serde_json::Value::Null,
+    );
+    let parsed: kaseifu::benchmark::run::RunReport =
+        serde_json::from_value(document).expect("an older report parses");
+    assert_eq!(parsed.diagnostics.candidate_normalization, None);
+}
+
+#[test]
+fn a_shortlist_run_records_the_same_normalization() {
+    // `--shortlist` consumes a candidate sidecar through the same builder, so it
+    // records the same counts (issue #32).
+    let fx = fixture("normalization-shortlist");
+    let mut manifest = fx.manifest.clone();
+    manifest
+        .entries
+        .retain(|entry| entry.source_doc_id == "DOC-1");
+    let mut request = request(&fx, &manifest, 10);
+    request.system = System::Bm25;
+    let source = ShortlistSource {
+        candidates: live_candidates(&[("DOC-1", &["DOC-2", "DOC-2", "DOC-9", "DOC-1", "DOC-3"])]),
+        sha256: sidecar_sha(),
+    };
+    let outcome =
+        evaluate_with_shortlist(&request, |_, _| Ok(Vec::new()), &source).expect("shortlist run");
+
+    let normalization = outcome
+        .report
+        .diagnostics
+        .candidate_normalization
+        .expect("a shortlist run records its normalization");
+    assert_eq!(normalization.dropped_duplicates, 1);
+    assert_eq!(normalization.dropped_unknown, 1);
+    assert_eq!(normalization.dropped_source, 1);
+    let shortlist = outcome.report.results.shortlist.expect("shortlist stats");
+    assert_eq!(
+        shortlist.inputs_with_shortlist, 1,
+        "the normalized list is the one that was scored"
+    );
+    assert_eq!(outcome.rows[0].candidate_count, 2);
 }
 
 #[test]

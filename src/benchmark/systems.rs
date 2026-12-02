@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use unicode_normalization::UnicodeNormalization;
 
 use super::scatter::ScatterManifest;
 use super::{keyed_rng, normalize_path};
@@ -241,10 +242,15 @@ where
 ///
 /// This is a benchmark variant of an experiment (issue #47), not a product
 /// option: `crate::discovery::extract_terms` is untouched.
+///
+/// Issue #51 adds [`Self::BodySanitized`] beside [`Self::Body`] instead of
+/// changing it: the reviewed normalization rule is a separate variant, so the
+/// first body rule stays measurable and the product default is untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryTermSource {
     Metadata,
     Body,
+    BodySanitized,
 }
 
 impl DiscoveryTermSource {
@@ -252,9 +258,10 @@ impl DiscoveryTermSource {
         match text.to_ascii_lowercase().as_str() {
             "metadata" => Ok(Self::Metadata),
             "body" => Ok(Self::Body),
-            other => {
-                anyhow::bail!("unknown discovery term source: {other} (expected metadata or body)")
-            }
+            "body-sanitized" => Ok(Self::BodySanitized),
+            other => anyhow::bail!(
+                "unknown discovery term source: {other} (expected metadata, body or body-sanitized)"
+            ),
         }
     }
 
@@ -262,7 +269,14 @@ impl DiscoveryTermSource {
         match self {
             Self::Metadata => "metadata",
             Self::Body => "body",
+            Self::BodySanitized => "body-sanitized",
         }
+    }
+
+    /// Whether the terms come from the document body. Both body variants share
+    /// the empty-term rule and the recorded information source.
+    pub fn uses_body(self) -> bool {
+        matches!(self, Self::Body | Self::BodySanitized)
     }
 }
 
@@ -274,6 +288,15 @@ pub const KASEIFU_BODY_INFORMATION_SOURCE: &str = "kaseifu Discovery with docume
 /// Replacement for the last fixed constraint when the body variant runs: the
 /// generic line says kaseifu has no body-text query terms, which is false here.
 pub const KASEIFU_BODY_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the document body, while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+
+/// Information source recorded for the sanitized body variant (issue #51). Same
+/// search, same document score; only the term rule differs from
+/// [`KASEIFU_BODY_INFORMATION_SOURCE`].
+pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery with sanitized document body terms: markup removed, NFKC + lowercase, Unicode-aware tokens, English stopwords dropped, top body tokens searched with the product Discovery search; document score from file name and extension";
+
+/// Constraint line for the sanitized body variant: the generic line is false
+/// here for the same reason as [`KASEIFU_BODY_CONSTRAINT`].
+pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body (markup removed, English stopwords dropped), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
 
 /// kaseifu prediction with an explicit candidate limit; the old entry point
 /// keeps the historical default.
@@ -318,10 +341,13 @@ where
             crate::discovery::normalize_terms(&raw_terms)
         }
         DiscoveryTermSource::Body => discovery_body_terms(&normalized.target.path)?,
+        DiscoveryTermSource::BodySanitized => {
+            discovery_body_sanitized_terms(&normalized.target.path)?
+        }
     };
     // A body that yields no terms is an empty prediction, not a reason to fall
     // back to the metadata terms: that would mix the two variants.
-    if term_source == DiscoveryTermSource::Body && terms.is_empty() {
+    if term_source.uses_body() && terms.is_empty() {
         return Ok(Prediction::default());
     }
     // The hit window is enforced inside `find_similar_files_with` through the
@@ -366,6 +392,278 @@ pub fn discovery_body_terms(path: &Path) -> Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_string)
         .collect())
+}
+
+/// Search terms from a document's `<TEXT>` body under the reviewed
+/// normalization rule (issue #51). The body is read by the same extractor as
+/// [`discovery_body_terms`]; only the token and term rule differs.
+pub fn discovery_body_sanitized_terms(path: &Path) -> Result<Vec<String>> {
+    let Some(body) = corpus_document_body(path)? else {
+        return Ok(Vec::new());
+    };
+    Ok(sanitized_body_terms(&body))
+}
+
+/// The decided body-query rule (issue #51): markup removed, NFKC + lowercase,
+/// Unicode-aware tokens, English stopwords dropped, then the top 20 distinct
+/// terms by frequency with alphabetical ties.
+///
+/// The reasons and the rejected alternatives are recorded in
+/// `documents/plans/dev/20261201b-discovery-body-term-normalization.md`. A body
+/// with fewer than 20 eligible terms yields a shorter query, and a body with
+/// none yields an empty one; nothing falls back to file name or metadata terms.
+pub fn sanitized_body_terms(text: &str) -> Vec<String> {
+    let stripped = strip_markup(text);
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for token in normalize_and_tokenize(&stripped) {
+        if is_english_stopword(&token) {
+            continue;
+        }
+        *counts.entry(token).or_insert(0) += 1;
+    }
+    top_terms(counts)
+}
+
+/// SGML markup removed from body text (issue #51).
+///
+/// A tag-shaped span is `<`, an optional `/`, `!` or `?`, an ASCII letter, any
+/// run without `<` or `>`, and the closing `>`. A comment is a span of its own
+/// (`<!--` … `-->`), because it does not have that shape. An entity-shaped span
+/// is `&`, two to ten ASCII alphanumerics or `#`, and `;`. Every removed span
+/// becomes one space, so a tag between two words can never join them.
+///
+/// Text that only looks like markup stays text: `< 5` and `a < b` have no
+/// closing shape, so the `<` survives and acts as a token separator later.
+fn strip_markup(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let span = match chars[index] {
+            '<' => tag_span_end(&chars, index),
+            '&' => entity_span_end(&chars, index),
+            _ => None,
+        };
+        match span {
+            Some(end) => {
+                out.push(' ');
+                index = end;
+            }
+            None => {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// End (exclusive) of the tag-shaped span that starts at `chars[start]`.
+fn tag_span_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars[start + 1..].starts_with(&['!', '-', '-']) {
+        let mut cursor = start + 4;
+        while cursor + 2 < chars.len() {
+            if chars[cursor] == '-' && chars[cursor + 1] == '-' && chars[cursor + 2] == '>' {
+                return Some(cursor + 3);
+            }
+            cursor += 1;
+        }
+        return None;
+    }
+    let mut cursor = start + 1;
+    if matches!(chars.get(cursor), Some('/') | Some('!') | Some('?')) {
+        cursor += 1;
+    }
+    if !chars.get(cursor).is_some_and(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    while let Some(&c) = chars.get(cursor) {
+        match c {
+            '>' => return Some(cursor + 1),
+            '<' => return None,
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+/// End (exclusive) of the entity-shaped span that starts at `chars[start]`.
+fn entity_span_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut cursor = start + 1;
+    let mut name = 0;
+    while let Some(&c) = chars.get(cursor) {
+        if !(c.is_ascii_alphanumeric() || c == '#') {
+            break;
+        }
+        name += 1;
+        cursor += 1;
+        if name > 10 {
+            return None;
+        }
+    }
+    if name < 2 || chars.get(cursor) != Some(&';') {
+        return None;
+    }
+    Some(cursor + 1)
+}
+
+/// NFKC (width, ligature and compatibility forms), then lowercase, then every
+/// character that is not alphanumeric is a separator.
+///
+/// `unicode-normalization` is the only Unicode dependency available, so there is
+/// no case folding table and no word segmentation: `to_lowercase` is the full
+/// lowercase mapping (final sigma and `ß`/`ss` stay distinct) and a script
+/// without spaces stays one token. Both costs are recorded in the plan.
+fn normalize_and_tokenize(text: &str) -> Vec<String> {
+    let normalized: String = text.nfkc().collect::<String>().to_lowercase();
+    normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// English function words dropped from a sanitized body query (issue #51).
+///
+/// Sorted and lowercase ASCII so [`is_english_stopword`] can binary-search it; a
+/// test pins both properties, because an unsorted list would silently stop
+/// matching after an edit.
+const ENGLISH_STOPWORDS: &[&str] = &[
+    "a",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "all",
+    "also",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "during",
+    "each",
+    "few",
+    "for",
+    "from",
+    "further",
+    "had",
+    "has",
+    "have",
+    "having",
+    "he",
+    "her",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "however",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "itself",
+    "just",
+    "me",
+    "more",
+    "most",
+    "my",
+    "myself",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "only",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "same",
+    "she",
+    "should",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "under",
+    "until",
+    "up",
+    "very",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
+    "yours",
+    "yourself",
+    "yourselves",
+];
+
+/// Whether `term` is on the English stopword list. `term` is already lowercased
+/// by [`normalize_and_tokenize`].
+fn is_english_stopword(term: &str) -> bool {
+    ENGLISH_STOPWORDS.binary_search(&term).is_ok()
 }
 
 /// Keep only documents of this corpus, without the input document itself.
@@ -842,6 +1140,27 @@ impl TfIdfIndex {
     }
 }
 
+/// One candidate-list normalization: the canonical ids, plus the counts that
+/// say how much of the offered list had to be dropped to get them (issue #32).
+///
+/// The counts are aggregate only and carry no per-document content: a report can
+/// say "three repeats were dropped" but never which document repeated. The ids
+/// stay in `doc_ids`, which the payload and the shortlist consume but no report
+/// serializes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CanonicalCandidates {
+    /// The canonical list: what the payload offers and the rerank resolves
+    /// `C01..` against.
+    pub doc_ids: Vec<String>,
+    /// Entries dropped because they were the input document itself.
+    pub dropped_source: usize,
+    /// Entries dropped because an earlier entry already had the same id,
+    /// including an earlier entry that was itself dropped.
+    pub dropped_duplicates: usize,
+    /// Entries dropped because the corpus does not hold the id.
+    pub dropped_unknown: usize,
+}
+
 /// The one canonical candidate list every consumer uses (issues #32, #44).
 ///
 /// The Jev payload, the Jev rerank shortlist and the same-candidate comparison
@@ -850,37 +1169,69 @@ impl TfIdfIndex {
 ///
 /// - the order is the offered (Spotlight / manifest) order;
 /// - the source document is never its own candidate;
-/// - an id the corpus does not hold is dropped rather than counted;
+/// - an id the corpus does not hold is dropped rather than offered;
 /// - a repeated id keeps its first position only;
 /// - at most `limit` ids remain.
 ///
 /// Returning doc ids (not basenames) keeps the positional mapping `C01..`
 /// honest: position *i* of this list is the document the model's `C{i+1:02}`
 /// names, which is what a duplicate used to break.
+///
+/// The counting is part of this single pass rather than a second walk of the same
+/// list: an entry is counted under the first rule that drops it, so the counts
+/// and the list cannot disagree. Entries past `limit` are not counted, because
+/// the cap ends the walk — the counts describe the entries the builder examined.
+pub fn select_canonical_candidates(
+    corpus: &Corpus,
+    source_doc_id: &str,
+    offered: &[String],
+    limit: usize,
+) -> CanonicalCandidates {
+    let mut selection = CanonicalCandidates::default();
+    if limit == 0 {
+        return selection;
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for doc_id in offered {
+        if doc_id == source_doc_id {
+            selection.dropped_source += 1;
+            continue;
+        }
+        if !seen.insert(doc_id.as_str()) {
+            selection.dropped_duplicates += 1;
+            continue;
+        }
+        if corpus.doc_id_of(doc_id).is_none() {
+            selection.dropped_unknown += 1;
+            continue;
+        }
+        selection.doc_ids.push(doc_id.clone());
+        if selection.doc_ids.len() >= limit {
+            break;
+        }
+    }
+    selection
+}
+
+/// [`select_canonical_candidates`] for a caller that only needs the list.
 pub fn canonical_candidates(
     corpus: &Corpus,
     source_doc_id: &str,
     offered: &[String],
     limit: usize,
 ) -> Vec<String> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut shortlist: Vec<String> = Vec::new();
-    for doc_id in offered {
-        if doc_id == source_doc_id || !seen.insert(doc_id.as_str()) {
-            continue;
-        }
-        if corpus.doc_id_of(doc_id).is_none() {
-            continue;
-        }
-        shortlist.push(doc_id.clone());
-        if shortlist.len() >= limit {
-            break;
-        }
-    }
-    shortlist
+    select_canonical_candidates(corpus, source_doc_id, offered, limit).doc_ids
+}
+
+/// The corpus documents of a canonical list, in the same order.
+///
+/// A caller that already holds a [`CanonicalCandidates`] uses this instead of
+/// filtering the list a second time.
+pub fn canonical_docs<'a>(corpus: &'a Corpus, doc_ids: &[String]) -> Vec<&'a DocRef> {
+    doc_ids
+        .iter()
+        .filter_map(|doc_id| corpus.doc_id_of(doc_id))
+        .collect()
 }
 
 /// The frozen candidate list of one input as corpus documents, for a scorer that
@@ -894,10 +1245,10 @@ pub fn canonical_shortlist<'a>(
     source_doc_id: &str,
     offered: &[String],
 ) -> Vec<&'a DocRef> {
-    canonical_candidates(corpus, source_doc_id, offered, FILE_CHOICE_MAX_CANDIDATES)
-        .into_iter()
-        .filter_map(|doc_id| corpus.doc_id_of(&doc_id))
-        .collect()
+    canonical_docs(
+        corpus,
+        &canonical_candidates(corpus, source_doc_id, offered, FILE_CHOICE_MAX_CANDIDATES),
+    )
 }
 
 /// The file-name spellings a file-choice payload offers, in the same order as
@@ -1018,17 +1369,24 @@ pub fn spotlight_query(text: &str) -> String {
     for token in tokenize(text) {
         *counts.entry(token).or_insert(0) += 1;
     }
-    let mut terms: Vec<(u32, String)> = counts
+    top_terms(counts).join(" ")
+}
+
+/// Term selection shared by both body variants: count descending, then the term
+/// in `str` order (UTF-8 byte order, which is code point order for valid UTF-8),
+/// then the 20-term cap. One rule for both variants keeps their ordering
+/// comparable, which is what the #51 comparison needs.
+fn top_terms(counts: BTreeMap<String, u32>) -> Vec<String> {
+    let mut ranked: Vec<(u32, String)> = counts
         .into_iter()
         .map(|(term, count)| (count, term))
         .collect();
-    terms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    terms
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
         .into_iter()
         .take(SPOTLIGHT_QUERY_TERMS)
         .map(|(_, term)| term)
-        .collect::<Vec<String>>()
-        .join(" ")
+        .collect()
 }
 
 /// Standalone Spotlight: search with deterministic body terms, map the
@@ -1335,6 +1693,68 @@ mod tests {
         assert!(canonical_candidates(&corpus, "DOC-001", &[], 20).is_empty());
     }
 
+    /// Issue #32: the same pass that builds the list counts what it dropped, so
+    /// a run can record that its sidecar was normalized without naming a
+    /// document. An entry is counted under the first rule that drops it.
+    #[test]
+    fn canonical_candidates_count_what_they_drop() {
+        let manifest = test_manifest("");
+        let corpus = Corpus::from_manifest(&manifest);
+        let offered = vec![
+            "DOC-002".to_string(),
+            "DOC-002".to_string(), // repeat of the first position
+            "DOC-001".to_string(), // the source document
+            "DOC-001".to_string(), // the source again: still a source drop
+            "DOC-999".to_string(), // not in the corpus
+            "DOC-999".to_string(), // repeat of an entry that was already dropped
+            "DOC-003".to_string(),
+        ];
+
+        let selection = select_canonical_candidates(&corpus, "DOC-001", &offered, 20);
+        assert_eq!(
+            selection.doc_ids,
+            vec!["DOC-002".to_string(), "DOC-003".to_string()],
+            "the canonical list is unchanged by counting it"
+        );
+        assert_eq!(selection.dropped_duplicates, 2);
+        assert_eq!(selection.dropped_unknown, 1);
+        assert_eq!(selection.dropped_source, 2);
+
+        // A sidecar that agrees with the corpus reports nothing dropped.
+        let clean = select_canonical_candidates(
+            &corpus,
+            "DOC-001",
+            &["DOC-002".to_string(), "DOC-003".to_string()],
+            20,
+        );
+        assert_eq!(
+            clean,
+            CanonicalCandidates {
+                doc_ids: vec!["DOC-002".to_string(), "DOC-003".to_string()],
+                ..CanonicalCandidates::default()
+            }
+        );
+
+        // The cap ends the walk, so an entry it never reaches is not a drop: the
+        // counts describe the entries the builder examined.
+        let capped = select_canonical_candidates(&corpus, "DOC-001", &offered, 1);
+        assert_eq!(capped.doc_ids, vec!["DOC-002".to_string()]);
+        assert_eq!(
+            (
+                capped.dropped_duplicates,
+                capped.dropped_unknown,
+                capped.dropped_source
+            ),
+            (0, 0, 0),
+            "the cap stops before the repeat, the source and the unknown id"
+        );
+
+        // A list that normalizes to nothing still explains itself.
+        let nothing = select_canonical_candidates(&corpus, "DOC-001", &["DOC-001".to_string()], 20);
+        assert!(nothing.doc_ids.is_empty());
+        assert_eq!(nothing.dropped_source, 1);
+    }
+
     /// The cap the payload actually uses: 25 offered documents keep the first
     /// 20 in order, and the cap is counted after the other rules.
     #[test]
@@ -1617,6 +2037,285 @@ mod tests {
         std::fs::write(&without, "<DOC>\n<DOCNO>X</DOCNO>\n</DOC>\n").unwrap();
         assert!(discovery_body_terms(&without).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Issue #51: the sanitized variant is a distinct term source, so both body
+    /// rules and the product default stay selectable and named apart.
+    #[test]
+    fn discovery_term_sources_parse_and_name_themselves() {
+        assert_eq!(
+            DiscoveryTermSource::parse("body-sanitized").unwrap(),
+            DiscoveryTermSource::BodySanitized
+        );
+        assert_eq!(
+            DiscoveryTermSource::parse("BODY-SANITIZED").unwrap(),
+            DiscoveryTermSource::BodySanitized,
+            "the flag value is case-insensitive, like the other sources"
+        );
+        assert_eq!(
+            DiscoveryTermSource::parse("body").unwrap(),
+            DiscoveryTermSource::Body,
+            "the first body rule keeps its own value"
+        );
+        assert_eq!(
+            DiscoveryTermSource::BodySanitized.as_str(),
+            "body-sanitized"
+        );
+        assert_eq!(DiscoveryTermSource::Body.as_str(), "body");
+        assert_eq!(DiscoveryTermSource::Metadata.as_str(), "metadata");
+        assert!(!DiscoveryTermSource::Metadata.uses_body());
+        assert!(DiscoveryTermSource::Body.uses_body());
+        assert!(DiscoveryTermSource::BodySanitized.uses_body());
+        let error = DiscoveryTermSource::parse("body-clean").unwrap_err();
+        assert!(
+            error.to_string().contains("body-sanitized"),
+            "the error names the accepted values: {error}"
+        );
+    }
+
+    /// The stopword list is binary-searched, so it must stay sorted and
+    /// lowercase: an unsorted edit would silently stop filtering.
+    #[test]
+    fn english_stopword_list_is_sorted_and_lowercase() {
+        let mut previous = "";
+        for term in ENGLISH_STOPWORDS {
+            assert!(
+                term.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+                "stopwords are lowercase ASCII: {term}"
+            );
+            assert!(previous < *term, "{previous:?} must sort before {term:?}");
+            previous = term;
+        }
+        assert!(is_english_stopword("the"));
+        assert!(!is_english_stopword("lantern"));
+        assert!(!is_english_stopword(""));
+    }
+
+    /// Issue #51, the pinned fixtures: punctuation, SGML tags inside `<TEXT>`
+    /// (nested and tag-like text), entities, comments and stopwords. Each row
+    /// states the exact terms and the order the rule must produce.
+    #[test]
+    fn sanitized_body_query_pins_markup_stopword_and_punctuation_fixtures() {
+        let cases: [(&str, &str, &[&str]); 8] = [
+            (
+                "punctuation separates only",
+                "Harbour, lantern; tide! Harbour (lantern) tide? harbour -- lantern.",
+                &["harbour", "lantern", "tide"],
+            ),
+            (
+                "nested SGML tags inside TEXT",
+                "<HEADLINE>Lantern tide</HEADLINE><P>harbour lantern</P>",
+                &["lantern", "harbour", "tide"],
+            ),
+            (
+                "tag-like text is not markup",
+                "if x < y then y > x",
+                &["x", "y"],
+            ),
+            (
+                "a removed tag never joins two words",
+                "lantern</TITLE><P>tide",
+                &["lantern", "tide"],
+            ),
+            (
+                "entities are markup, not words",
+                "harbour &amp; tide &amp; harbour",
+                &["harbour", "tide"],
+            ),
+            (
+                "a comment is markup",
+                "harbour <!-- lantern tide --> lantern",
+                &["harbour", "lantern"],
+            ),
+            (
+                "stopwords are dropped before selection",
+                "the lantern of the harbour and the tide",
+                &["harbour", "lantern", "tide"],
+            ),
+            (
+                "frequency first, then the term",
+                "tide tide harbour harbour lantern",
+                &["harbour", "tide", "lantern"],
+            ),
+        ];
+        for (name, body, expected) in cases {
+            let terms = sanitized_body_terms(body);
+            assert_eq!(terms, expected.to_vec(), "fixture: {name}");
+            assert_eq!(terms, sanitized_body_terms(body), "deterministic: {name}");
+        }
+    }
+
+    /// Issue #51, the Unicode fixtures: NFKC folds width and ligature forms,
+    /// lowercase folds case, non-ASCII tokens are kept, and the tie-break is
+    /// code point order across scripts.
+    #[test]
+    fn sanitized_body_query_pins_unicode_and_mixed_script_fixtures() {
+        let cases: [(&str, &str, &[&str]); 4] = [
+            (
+                "accents are kept, not stripped",
+                "café café naïve",
+                &["café", "naïve"],
+            ),
+            (
+                "full-width and ligature forms fold together",
+                "Ｆｕｌｌ ﬁle ﬁle Ｆｕｌｌ",
+                &["file", "full"],
+            ),
+            (
+                "non-ASCII scripts are tokens, tie-break by code point",
+                "東京 東京 Ōsaka ōsaka",
+                &["ōsaka", "東京"],
+            ),
+            (
+                "a script without spaces stays one token",
+                "東京都庁 東京都庁 東京",
+                &["東京都庁", "東京"],
+            ),
+        ];
+        for (name, body, expected) in cases {
+            assert_eq!(
+                sanitized_body_terms(body),
+                expected.to_vec(),
+                "fixture: {name}"
+            );
+        }
+    }
+
+    /// Issue #51: a body with no eligible term yields an empty query. Nothing
+    /// pads it with markup tokens, stopwords or file name terms.
+    #[test]
+    fn sanitized_body_query_is_empty_when_no_term_is_eligible() {
+        for body in [
+            "",
+            "   \n\t  ",
+            "<P> </P><!-- nothing -->",
+            "the and of to",
+            "&amp; &quot; &#160;",
+            "!?.,;:--()",
+        ] {
+            assert!(
+                sanitized_body_terms(body).is_empty(),
+                "no eligible term in {body:?}"
+            );
+        }
+    }
+
+    /// Issue #51: fewer than 20 eligible terms give a shorter query, and a body
+    /// with more than 20 gives exactly 20, in a stable order.
+    #[test]
+    fn sanitized_body_query_caps_at_twenty_terms_without_padding() {
+        let short = sanitized_body_terms("lantern lantern tide harbour");
+        assert_eq!(
+            short,
+            vec!["lantern", "harbour", "tide"],
+            "three eligible terms stay three: no padding to 20"
+        );
+        let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu \
+                    xi omicron pi rho sigma tau upsilon phi chi psi omega";
+        let terms = sanitized_body_terms(long);
+        assert_eq!(terms.len(), SPOTLIGHT_QUERY_TERMS);
+        assert_eq!(
+            terms,
+            vec![
+                "alpha", "beta", "chi", "delta", "epsilon", "eta", "gamma", "iota", "kappa",
+                "lambda", "mu", "nu", "omega", "omicron", "phi", "pi", "psi", "rho", "sigma",
+                "tau"
+            ],
+            "equal counts fall back to term order, then the cap applies"
+        );
+        assert_eq!(terms, sanitized_body_terms(long), "deterministic");
+        assert!(terms.len() <= SPOTLIGHT_QUERY_TERMS);
+    }
+
+    /// Issue #51: the file-level path reads `<TEXT>`, drops the markup and the
+    /// stopwords inside it, and never falls back to file name or metadata terms
+    /// when the body has nothing eligible.
+    #[test]
+    fn sanitized_body_terms_read_text_and_never_fall_back() {
+        let dir =
+            std::env::temp_dir().join(format!("kaseifu-bench-sdterms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f1.txt");
+        std::fs::write(
+            &file,
+            "<DOC>\n<DOCNO>DOCNO-9</DOCNO>\n<TEXT>\n<HEADLINE>lantern tide</HEADLINE>\n\
+             <P>the harbour lantern the</P>\n</TEXT>\n</DOC>\n",
+        )
+        .unwrap();
+        let terms = discovery_body_sanitized_terms(&file).unwrap();
+        assert_eq!(terms, vec!["lantern", "harbour", "tide"]);
+        for absent in ["docno", "headline", "the", "f1", "txt"] {
+            assert!(
+                !terms.iter().any(|term| term == absent),
+                "{absent} is not a term: {terms:?}"
+            );
+        }
+        assert_eq!(
+            terms,
+            discovery_body_sanitized_terms(&file).unwrap(),
+            "deterministic"
+        );
+
+        let stopwords_only = dir.join("f2.txt");
+        std::fs::write(
+            &stopwords_only,
+            "<DOC>\n<TEXT>the of and the</TEXT>\n</DOC>\n",
+        )
+        .unwrap();
+        assert!(
+            discovery_body_sanitized_terms(&stopwords_only)
+                .unwrap()
+                .is_empty()
+        );
+        let no_text = dir.join("f3.txt");
+        std::fs::write(&no_text, "<DOC>\n<DOCNO>DOCNO-9</DOCNO>\n</DOC>\n").unwrap();
+        assert!(discovery_body_sanitized_terms(&no_text).unwrap().is_empty());
+
+        // The empty-term rule is the shared one: an empty body is an empty
+        // prediction, and the search is never called with metadata terms.
+        std::fs::write(&file, "<DOC>\n<TEXT>the of and the</TEXT>\n</DOC>\n").unwrap();
+        let corpus = Corpus::from_manifest(&test_manifest(&dir.to_string_lossy()));
+        let prediction = predict_kaseifu_with_source(
+            &file,
+            &corpus,
+            DiscoveryTermSource::BodySanitized,
+            |_, _| panic!("no search: an empty body query must not fall back"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(prediction, Prediction::default());
+        assert_eq!(prediction.terms, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Issue #51, the part of the comparison that needs no Spotlight index: the
+    /// two body variants agree on a body that needs no sanitization and differ
+    /// exactly where the rule acts. It is an equivalence check, not a result.
+    #[test]
+    fn body_and_sanitized_variants_agree_only_on_clean_bodies() {
+        let clean = "harbour lantern harbour tide lantern harbour";
+        let body_terms: Vec<String> = spotlight_query(clean)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(body_terms, sanitized_body_terms(clean));
+
+        let dirty = "<HEADLINE>The harbour</HEADLINE> the the lantern";
+        let body_terms: Vec<String> = spotlight_query(dirty)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            body_terms.iter().any(|term| term == "the"),
+            "the first body rule keeps stopwords: {body_terms:?}"
+        );
+        assert!(
+            body_terms.iter().any(|term| term == "headline"),
+            "the first body rule keeps tag names: {body_terms:?}"
+        );
+        assert_eq!(sanitized_body_terms(dirty), vec!["harbour", "lantern"]);
     }
 
     #[test]

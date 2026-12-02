@@ -10,7 +10,7 @@
 //! #17) is allowed - a human named it and `undo` reverses the move - and adds
 //! exactly one warning line, so the reader still knows where the file lands.
 
-use crate::models::candidate::CandidateDestination;
+use crate::models::candidate::{CandidateDestination, CandidateOrigin};
 use crate::operations::plan::MovePlan;
 use crate::presentation::components::panel;
 use crate::presentation::components::path::{paint_path, path_budget, relative_display};
@@ -45,19 +45,25 @@ pub fn render_menu(
 }
 
 fn menu_row(number: usize, candidate: &CandidateDestination, rich: bool, color: bool) -> String {
-    let noun = if candidate.evidence_count == 1 {
-        "related file"
-    } else {
-        "related files"
-    };
     format!(
-        "{number:>3}) {}  {}  score {:.2}  ({} {})",
+        "{number:>3}) {}  {}  score {:.2}  ({})",
         candidate.id,
         shown_path(&candidate.path, rich, color),
         candidate.score,
-        candidate.evidence_count,
-        noun
+        basis(candidate)
     )
+}
+
+/// What the row says the candidate rests on.
+///
+/// A standard-folder prior has no evidence rows to count, so it names the file's
+/// type instead of printing `0 related files` (issue #24). Every other candidate
+/// keeps the count it always showed.
+fn basis(candidate: &CandidateDestination) -> String {
+    match candidate.origin {
+        CandidateOrigin::Prior => "type default, no index evidence".to_string(),
+        CandidateOrigin::Spotlight => evidence_noun(candidate),
+    }
 }
 
 /// Render an explicit `--to <dir>` plan (dry run or the mode about to run).
@@ -130,7 +136,7 @@ pub fn render_plan(
         candidate.id,
         shown_path(&candidate.path, rich, color),
         candidate.score,
-        evidence_noun(candidate)
+        basis(candidate)
     );
     let mut lines = vec![
         row("From", &shown_path(&plan.source, rich, color)),

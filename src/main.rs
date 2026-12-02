@@ -15,9 +15,11 @@ use kaseifu::config::{
     ApiKeyOrigin, CliOverrides, KeySourceMode, ResolvedConfig, apply_setting, key_source_setting,
     load_user, resolve, resolve_with_env, save_to,
 };
+use kaseifu::models::candidate::CandidateOrigin;
 use kaseifu::models::decision::DecisionContext;
 use kaseifu::operations::{checkout, mover, organize, plan, relocate, select as select_ops, undo};
 use kaseifu::platform::macos::fsevents;
+use kaseifu::platform::macos::spotlight::scoped_search;
 use kaseifu::presentation::renderers::{
     classify as classify_view, discover as discover_view, generic, inspect as inspect_view,
     organize as organize_view, select as select_view, skill as skill_view,
@@ -65,8 +67,8 @@ struct Cli {
     /// Output format for commands with structured output.
     ///
     /// `json` applies to inspect, classify, organize, move, cluster, doctor,
-    /// setup, auth, config, completions --install, uninstall, undo, scan and
-    /// skill. `watch` emits one JSON object per line with --format json.
+    /// setup, auth, config, completions --install, uninstall, undo and skill.
+    /// `watch` emits one JSON object per line with --format json.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Auto)]
     format: OutputFormat,
     /// Override the Jev endpoint URL (highest priority).
@@ -118,12 +120,6 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
-
-    /// Print the target banner for a directory (scanning is not implemented yet).
-    ///
-    /// A placeholder for a future scan command: it prints the directory it
-    /// was given and exits. Nothing is read, moved or written.
-    Scan { path: PathBuf },
 
     /// Decide where a file belongs and show the result (moves only with --execute).
     ///
@@ -219,39 +215,78 @@ enum Commands {
     /// `--recursive` walks into them instead). Dry run by default; `--execute`
     /// moves the files as one journal batch, which `undo --batch` reverses.
     ///
+    /// `--by-date` is an opt-in third mode that files by date instead of by
+    /// name and type: every member goes into `<base>/YYYY/MM/DD`, where the
+    /// date is the file's own modification time (its creation time when the
+    /// modification time is unusable) as a local calendar day, and `<base>` is
+    /// the same place the other modes use (`--to`, `--in-place`, otherwise the
+    /// kind root). Nothing is decided by a model - a date folder is named by a
+    /// date - so the same files and dates always produce the same paths. It
+    /// creates the folders by definition, so `--create-dir` is not needed
+    /// (passing it changes nothing). A file with no usable date is left where
+    /// it is and reported as `undated`; `now` is never used as a date. Existing
+    /// date folders are reused, never duplicated. `--by-type`, `--min`,
+    /// `--max`, `--include-folders` and `--name-source auto|model` do not apply
+    /// in this mode and are refused. Without `--by-date`, clustering is
+    /// unchanged, including its output, JSON keys and journal rows.
+    ///
     /// Text output, one block per destination:
     ///   cluster: <name> (<count> files, <size>)          (with --create-dir)
     ///   <type> -> <absolute directory> (<count> files, <size>)
     ///     create directory: <absolute path>              (with --create-dir)
     ///   <n>. <source> -> <absolute destination>
     ///   ungrouped: <count> files                          (with --create-dir)
+    ///   undated: <count> files                            (with --by-date)
     ///   already in the destination: <count> files
     ///   directories left alone: <count>
     ///
     /// With `--in-place` the `create directory:` row is left out and the
     /// destination is written relative to <dir> (<name>/<file name>).
+    #[command(group =
+        clap::ArgGroup::new("creates_folders").args(["create_dir", "by_date"]).multiple(true)
+    )]
     Cluster {
         /// Directory whose files are grouped (it is not moved); a leading `~`
         /// means the home directory, even when the shell did not expand it.
         dir: PathBuf,
+        /// Group by date instead of by name and type: file every file into a
+        /// `YYYY/MM/DD` folder under the usual base (pictures, documents, ...;
+        /// --to, or --in-place). Creates the folders by definition; a file with
+        /// no usable date stays where it is and is reported.
+        #[arg(long = "by-date")]
+        by_date: bool,
         /// Create the named folders and file the files into them. Without it a
         /// run only files into directories that already exist.
         #[arg(long = "create-dir")]
         create_dir: bool,
         /// Smallest group kept (default 2); smaller groups are left in place.
-        #[arg(long, value_name = "N", requires = "create_dir")]
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "creates_folders",
+            conflicts_with = "by_date"
+        )]
         min: Option<usize>,
         /// Largest group (default 20); a bigger type is split into several groups.
-        #[arg(long, value_name = "N", requires = "create_dir")]
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "creates_folders",
+            conflicts_with = "by_date"
+        )]
         max: Option<usize>,
         /// Treat the directory's direct child folders as members too.
-        #[arg(long = "include-folders")]
+        #[arg(long = "include-folders", conflicts_with = "by_date")]
         include_folders: bool,
         /// Collect files from subdirectories as well (the directories stay).
         #[arg(long)]
         recursive: bool,
         /// Group by type only (one folder per kind: images, documents, ...).
-        #[arg(long = "by-type", requires = "create_dir")]
+        #[arg(
+            long = "by-type",
+            requires = "creates_folders",
+            conflicts_with = "by_date"
+        )]
         by_type: bool,
         /// Where the folder names come from: type (default; never calls the
         /// model), auto (model when a key resolves, else the type) or model.
@@ -259,7 +294,7 @@ enum Commands {
             long = "name-source",
             value_enum,
             default_value = "type",
-            requires = "create_dir"
+            requires = "creates_folders"
         )]
         name_source: ClusterNameSource,
         /// File every group under this directory instead of the OS standard
@@ -269,7 +304,7 @@ enum Commands {
         to: Option<PathBuf>,
         /// Create the folders inside <dir> instead of in the OS standard
         /// folders; the folders stay where the files were.
-        #[arg(long = "in-place", conflicts_with = "to", requires = "create_dir")]
+        #[arg(long = "in-place", conflicts_with = "to", requires = "creates_folders")]
         in_place: bool,
         /// Create the directories and move the files (default is a dry run).
         #[arg(long, conflicts_with = "dry_run")]
@@ -344,6 +379,10 @@ enum Commands {
     /// Events are filtered, debounced, deduplicated and stability-checked
     /// before the same flow as `organize` runs. Dry run by default; pass
     /// `--execute` to actually move files.
+    ///
+    /// `--paths` names what is watched and the discovery scope names where the
+    /// candidate search looks: the scope is `--roots` when given, else
+    /// `[discovery] roots` from the configuration, else the home directory.
     Watch {
         /// Directory to watch (repeatable; there is no default).
         #[arg(long = "path", required = true)]
@@ -354,6 +393,9 @@ enum Commands {
         /// Request a dry run explicitly (the default; cannot be combined with --execute).
         #[arg(long)]
         dry_run: bool,
+        /// Scope the Discovery search to these directories instead of the configured roots or the home directory (repeatable; another volume must be named explicitly).
+        #[arg(long, value_name = "DIR", num_args = 1..)]
+        roots: Vec<PathBuf>,
     },
 
     /// First-time setup: save the endpoint, the model and the API key.
@@ -570,10 +612,6 @@ async fn dispatch(
     }
     match cmd {
         Commands::Inspect { path, all, verbose } => handle_inspect(&path, all, verbose, format),
-        Commands::Scan { path } => {
-            handle_scan(&path, format);
-            Ok(())
-        }
         Commands::Organize {
             file,
             execute,
@@ -606,7 +644,8 @@ async fn dispatch(
             paths,
             execute,
             dry_run,
-        } => handle_watch(&paths, execute, dry_run, format, overrides).await,
+            roots,
+        } => handle_watch(&paths, execute, dry_run, &roots, format, overrides).await,
         Commands::Rename(boxed) => handle_rename(*boxed, format).await,
         Commands::Undo { last, batch } => handle_undo(last, batch.as_deref(), format),
         Commands::Move {
@@ -618,6 +657,7 @@ async fn dispatch(
         } => handle_move(&paths, &to, create_dir, execute, dry_run, format),
         Commands::Cluster {
             dir,
+            by_date,
             create_dir,
             min,
             max,
@@ -640,6 +680,7 @@ async fn dispatch(
                 name_source,
                 cluster_destination(to, in_place),
                 create_dir,
+                by_date,
                 execute,
                 dry_run,
                 format,
@@ -920,36 +961,6 @@ fn fallback_metadata() -> kaseifu::config::ResolvedMetadata {
         send_capture_time_to_jev: kaseifu::config::defaults::DEFAULT_SEND_CAPTURE_TIME_TO_JEV,
         send_gps_to_jev: kaseifu::config::defaults::DEFAULT_SEND_GPS_TO_JEV,
         weather_enabled: kaseifu::config::defaults::DEFAULT_WEATHER_ENABLED,
-    }
-}
-
-/// `scan`: target banner only (no mutation, no discovery).
-///
-/// With `--format json` the same banner is one parseable document; the scan
-/// itself stays a placeholder, so the status says so honestly.
-fn handle_scan(path: &Path, format: OutputFormat) {
-    if format == OutputFormat::Json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "scan": {
-                    "target": path.display().to_string(),
-                    "status": "not-implemented",
-                    "detail": "scanning is not implemented yet",
-                }
-            })
-        );
-        return;
-    }
-    let mode = resolve_mode(format);
-    if mode.rich {
-        println!(
-            "{} {}",
-            generic::header("KASEIFU / SCAN", mode.color),
-            generic::status_line("target", &path.display().to_string(), mode.color)
-        );
-    } else {
-        println!("Scanning: {}", path.display());
     }
 }
 
@@ -1269,18 +1280,6 @@ fn handle_organize_to(
             anyhow::bail!("the move was not performed")
         }
         Err(error) => anyhow::bail!("move failed: {error:?}"),
-    }
-}
-
-/// The Spotlight scope for this run (issue #19).
-///
-/// `--roots` names directories to search instead of the home directory, and an
-/// empty list keeps the default scope (the home). The closure is the same
-/// boundary every pipeline entry point already accepts, so the scope reaches
-/// `mdfind` without a second discovery implementation.
-fn scoped_search(roots: &[PathBuf]) -> impl Fn(&str, usize) -> Result<Vec<String>> + '_ {
-    move |query: &str, limit: usize| {
-        kaseifu::platform::macos::spotlight::search_in(query, limit, roots)
     }
 }
 
@@ -1654,12 +1653,13 @@ fn move_report_document(
 }
 
 /// `cluster`: file a directory's flat files into the folders they belong in
-/// (issues #26, #28).
+/// (issues #26, #28, #50).
 ///
 /// The plan is always computed first; `--execute` is the only mutation path.
 /// Without `--create-dir` nothing is created and no model is asked anything;
 /// naming uses the model or the deterministic type name only when the run
-/// builds folders.
+/// builds folders. `--by-date` (issue #50) builds folders by definition and
+/// names them with dates, so it never asks the model either.
 #[allow(clippy::too_many_arguments)]
 async fn handle_cluster(
     dir: &Path,
@@ -1671,6 +1671,7 @@ async fn handle_cluster(
     name_source: ClusterNameSource,
     destination: DestinationBase,
     create_dir: bool,
+    by_date: bool,
     execute: bool,
     dry_run: bool,
     format: OutputFormat,
@@ -1682,13 +1683,16 @@ async fn handle_cluster(
         include_folders,
         recursive,
         by_type,
+        name_source,
         destination,
         create_dir,
+        by_date,
     )?;
     let actually_move = execute && !dry_run;
     // Resolving is local and never prompts. A run that creates nothing never
-    // asks the model, so no key is read for it at all.
-    let namer = if create_dir {
+    // asks the model, so no key is read for it at all, and a date run has no
+    // name to ask about.
+    let namer = if create_dir && !by_date {
         resolve_for(overrides).ok()
     } else {
         None
@@ -1700,7 +1704,7 @@ async fn handle_cluster(
     }
     for group in &plan.groups {
         relocate::dry_run_batch(&group.batch)
-            .map_err(|error| anyhow::anyhow!("cannot file '{}': {error}", group.type_label()))?;
+            .map_err(|error| anyhow::anyhow!("cannot file '{}': {error}", group.label()))?;
     }
 
     if !actually_move {
@@ -1736,9 +1740,25 @@ async fn handle_cluster(
 
 /// Why an executed run has nothing to file.
 ///
-/// The reason is named, not summarised: a run that stopped at `--min` and one
-/// whose files are already filed need different next steps.
+/// The reason is named, not summarised: a run that stopped at `--min`, one
+/// whose files are already filed and one whose files carry no usable date need
+/// different next steps.
 fn nothing_to_file(plan: &cluster::ClusterPlan) -> String {
+    if plan.by_date {
+        return match (plan.already_placed.len(), plan.undated.len()) {
+            (0, undated) => format!(
+                "nothing to file: {undated} file(s) have no readable date ({}); they were left in place",
+                cluster::date::UNDATED
+            ),
+            (placed, 0) => {
+                format!("nothing to file: {placed} file(s) are already in the destination")
+            }
+            (placed, undated) => format!(
+                "nothing to file: {placed} file(s) are already in the destination, {undated} have no readable date ({})",
+                cluster::date::UNDATED
+            ),
+        };
+    }
     match (plan.already_placed.len(), plan.ungrouped.len()) {
         (0, left) => {
             format!("no group reached --min; nothing to file ({left} file(s) left in place)")
@@ -1760,16 +1780,29 @@ fn cluster_destination(to: Option<PathBuf>, in_place: bool) -> DestinationBase {
     }
 }
 
-/// The validated run options (`--min`/`--max` bounds).
+/// The validated run options (`--min`/`--max` bounds, and the flags that do
+/// not apply to a date run).
+#[allow(clippy::too_many_arguments)]
 fn cluster_options(
     min: Option<usize>,
     max: Option<usize>,
     include_folders: bool,
     recursive: bool,
     by_type: bool,
+    name_source: ClusterNameSource,
     destination: DestinationBase,
     create_dir: bool,
+    by_date: bool,
 ) -> Result<ClusterOptions> {
+    // A date folder is named by a date, so a model-named folder would be a
+    // promise this mode cannot keep (issue #50 decision 12). `type` is clap's
+    // default value and names nothing here either, so it stays accepted.
+    if by_date && name_source != ClusterNameSource::Type {
+        anyhow::bail!(
+            "--by-date names its folders with dates, so --name-source {} does not apply",
+            name_source.as_str()
+        );
+    }
     let options = ClusterOptions {
         min: min.unwrap_or(2),
         max: max.unwrap_or(20),
@@ -1778,6 +1811,7 @@ fn cluster_options(
         by_type,
         destination,
         create_dir,
+        by_date,
     };
     if options.min == 0 {
         anyhow::bail!("--min must be at least 1");
@@ -1829,6 +1863,13 @@ fn cluster_failure(outcome: &cluster::ClusterOutcome) -> Option<String> {
 
 /// The one-line naming summary of a run.
 fn cluster_naming_line(plan: &cluster::ClusterPlan, note: Option<&str>) -> String {
+    // A date run has no name to choose: the folder is the date (issue #50).
+    if plan.by_date {
+        return format!(
+            "naming: date ({} from each file's modified date, local time)",
+            cluster::date::SHAPE
+        );
+    }
     if !plan.creates_directory {
         return "naming: none (no folder is created)".to_string();
     }
@@ -1918,7 +1959,7 @@ fn cluster_group_lines(
             Some(name) => lines.push(format!("cluster: {name} ({counts})")),
             None => lines.push(format!(
                 "{} -> {} ({counts})",
-                group.type_label(),
+                group.label(),
                 group.directory.display()
             )),
         }
@@ -1978,9 +2019,18 @@ fn cluster_item_error_lines(
         .collect()
 }
 
-/// The ungrouped, already-placed, left-alone and skipped sections.
+/// The ungrouped, undated, already-placed, left-alone and skipped sections.
 fn cluster_note_lines(plan: &cluster::ClusterPlan) -> Vec<String> {
     let mut lines = Vec::new();
+    if !plan.undated.is_empty() {
+        lines.push(format!("undated: {} files", plan.undated.len()));
+        for member in &plan.undated {
+            lines.push(format!(
+                "  - {} (left in place: no usable date)",
+                member.source.display()
+            ));
+        }
+    }
     if !plan.ungrouped.is_empty() {
         lines.push(format!("ungrouped: {} files", plan.ungrouped.len()));
         for member in &plan.ungrouped {
@@ -2069,6 +2119,7 @@ fn cluster_report_document(
                 .collect();
             serde_json::json!({
                 "name": group.name,
+                "date": group.date,
                 "kind": group.kind,
                 "extension": group.extension,
                 "directory": destination_directory.to_string_lossy(),
@@ -2094,13 +2145,17 @@ fn cluster_report_document(
         },
         "executed": executed,
         "creates_directory": plan.creates_directory,
+        "by_date": plan.by_date,
         "groups": groups,
         "ungrouped": plan.ungrouped.iter().map(|member| member.source.to_string_lossy().to_string()).collect::<Vec<_>>(),
+        "undated": plan.undated.iter().map(|member| member.source.to_string_lossy().to_string()).collect::<Vec<_>>(),
         "already_in_destination": plan.already_placed.iter().map(|member| member.source.to_string_lossy().to_string()).collect::<Vec<_>>(),
         "directories_left_alone": paths(&plan.directories),
         "skipped": paths(&plan.skipped),
         "naming": {
-            "mode": name_source.as_str(),
+            // A date run chooses no name at all, and saying `type` there would
+            // describe a step that did not happen (issue #50).
+            "mode": if plan.by_date { "date" } else { name_source.as_str() },
             "note": note,
             "jev_groups": plan.groups.iter().filter(|group| group.source == NameSource::Jev).count(),
             "fallback_groups": plan.groups.iter().filter(|group| group.source == NameSource::Fallback).count(),
@@ -2131,6 +2186,7 @@ async fn handle_watch(
     paths: &[PathBuf],
     execute: bool,
     dry_run: bool,
+    roots: &[PathBuf],
     format: OutputFormat,
     overrides: &CliOverrides,
 ) -> Result<()> {
@@ -2146,11 +2202,15 @@ async fn handle_watch(
     validate_endpoint_value(&resolved.jev.endpoint)?;
     let jev = RealJevIntegration::from_resolved_full(&resolved);
     let history = OperationHistory::open(journal_path())?;
+    // The scope is where Discovery searches; the watched paths above are what
+    // the loop monitors. `--roots` > `[discovery] roots` > the home directory
+    // (issue #23), and an external volume is only searched when it is named.
+    let scope = discovery::resolve_scope(roots, &resolved.discovery_roots);
 
     let (sender, receiver) = std::sync::mpsc::channel();
     let _watcher = fsevents::spawn(paths, sender)?;
 
-    print_watch_start(paths, actually_move, format);
+    print_watch_start(paths, &scope, actually_move, format);
     runner::run_loop_with(
         receiver,
         &jev,
@@ -2163,6 +2223,7 @@ async fn handle_watch(
                 &resolved.metadata,
             ),
             json: format == OutputFormat::Json,
+            discovery_roots: &scope,
         },
     )
     .await?;
@@ -2172,14 +2233,28 @@ async fn handle_watch(
 /// `watch` start banner (the mode is always stated, ZC-9).
 ///
 /// With `--format json` the banner is one JSON object (JSON Lines: the loop
-/// that follows prints one object per line).
-fn print_watch_start(paths: &[PathBuf], actually_move: bool, format: OutputFormat) {
+/// that follows prints one object per line). The watched paths and the search
+/// scope are stated separately, because they are different things: a watched
+/// tree is monitored, a scope is searched.
+fn print_watch_start(
+    paths: &[PathBuf],
+    scope: &[PathBuf],
+    actually_move: bool,
+    format: OutputFormat,
+) {
+    let scope_text: Vec<String> = scope
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
     if format == OutputFormat::Json {
         let roots = paths
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
-        println!("{}", generic::watch_start_json(&roots, !actually_move));
+        println!(
+            "{}",
+            generic::watch_start_json(&roots, &scope_text, !actually_move)
+        );
         return;
     }
     let roots = paths
@@ -2192,6 +2267,12 @@ fn print_watch_start(paths: &[PathBuf], actually_move: bool, format: OutputForma
         "{}",
         generic::watch_line("start", &roots, !actually_move, mode.color)
     );
+    let search = if scope_text.is_empty() {
+        "(unscoped: the home directory could not be resolved)".to_string()
+    } else {
+        scope_text.join(", ")
+    };
+    println!("{}", generic::status_line("search", &search, mode.color));
 }
 
 /// `undo`: restore up to `last` moves, newest first.
@@ -3421,10 +3502,17 @@ impl JevIntegration for ObservingJevIntegration<'_> {
 
             eprintln!("== Candidates sent to Jev ==");
             for candidate in context.candidates() {
-                eprintln!(
-                    "  {}: {} ({} related files)",
-                    candidate.id, candidate.path, candidate.evidence_count
-                );
+                // A prior (issue #18) has no evidence rows to count; printing
+                // `0 related files` for it would repeat the misreading issue
+                // #24 is about, in the one view built for explaining a
+                // decision.
+                let basis = match candidate.origin {
+                    CandidateOrigin::Prior => "standard folder for the file's type".to_string(),
+                    CandidateOrigin::Spotlight => {
+                        format!("{} related files", candidate.evidence_count)
+                    }
+                };
+                eprintln!("  {}: {} ({basis})", candidate.id, candidate.path);
             }
         }
 
@@ -3972,6 +4060,11 @@ fn handle_config_show(format: OutputFormat) -> Result<()> {
         ),
         format!("send_gps_to_jev = {}", resolved.metadata.send_gps_to_jev),
         format!("language = {}", resolved.language),
+        "[discovery]".to_string(),
+        format!(
+            "roots = {}",
+            discovery_roots_line(&resolved.discovery_roots)
+        ),
         format!("API key: {state}"),
     ];
     let json = serde_json::json!({
@@ -3987,6 +4080,7 @@ fn handle_config_show(format: OutputFormat) -> Result<()> {
             "operations.enable_undo",
         ],
         "language": resolved.language,
+        "discovery": {"roots": resolved.discovery_roots},
         "metadata": {
             "image": {
                 "enabled": resolved.metadata.image_enabled,
@@ -4004,6 +4098,21 @@ fn handle_config_show(format: OutputFormat) -> Result<()> {
     .to_string();
     emit_report(format, "KASEIFU / CONFIG", &lines, &json);
     Ok(())
+}
+
+/// The `[discovery] roots` value as one line: the directories, or the default.
+///
+/// An empty list is not "broken": it is the home directory, which is what every
+/// run did before the key existed (issue #23).
+fn discovery_roots_line(roots: &[PathBuf]) -> String {
+    if roots.is_empty() {
+        return "(none configured; Discovery searches the home directory)".to_string();
+    }
+    roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn handle_config_set(key: &str, value: &str, format: OutputFormat) -> Result<()> {

@@ -25,7 +25,16 @@
 //!
 //! Only regular files directly under the root are members by default. Existing
 //! directories are discovered, reported and left alone, never moved.
+//!
+//! A third, opt-in mode groups by date instead (issue #50): `--by-date` files
+//! every member into `<base>/YYYY/MM/DD`, where the date is the file's own
+//! modification (then creation) time in local time and `<base>` follows the
+//! same `--to` / `--in-place` / kind-root rules. The folders are the mode's
+//! output, so it implies `--create-dir`; the date is decided by [`date`], never
+//! by a model, and the moves go through the same journaled batch as the other
+//! two modes.
 
+pub mod date;
 pub mod grouping;
 pub mod naming;
 
@@ -102,6 +111,9 @@ pub struct ClusterOptions {
     /// `--create-dir`: build the named folders (issue #28). Without it a run
     /// only files into directories that already exist.
     pub create_dir: bool,
+    /// `--by-date`: file every member into a date folder (issue #50). Implies
+    /// folder creation; `min`/`max`/`by_type`/`include_folders` do not apply.
+    pub by_date: bool,
 }
 
 impl Default for ClusterOptions {
@@ -114,6 +126,7 @@ impl Default for ClusterOptions {
             by_type: false,
             destination: DestinationBase::DefaultDirs,
             create_dir: false,
+            by_date: false,
         }
     }
 }
@@ -129,9 +142,13 @@ pub struct PlannedGroup {
     /// its files have none.
     pub extension: Option<String>,
     /// The folder this run creates, or `None` when the members go into a
-    /// directory that already exists (rules 2-3) or the name is the type name
-    /// itself (rule 5).
+    /// directory that already exists (rules 2-3), the name is the type name
+    /// itself (rule 5), or the run groups by date.
     pub name: Option<String>,
+    /// The date bucket this group files into (`2026/11/09`), for `--by-date`
+    /// (issue #50); `None` in the name-and-type modes. It is the label of the
+    /// folder below the base, so it is also the folder's relative path.
+    pub date: Option<String>,
     pub source: NameSource,
     pub candidates: Vec<String>,
     pub members: Vec<Member>,
@@ -157,6 +174,12 @@ impl PlannedGroup {
             .unwrap_or_else(|| "unclassified".to_string())
     }
 
+    /// What this group is filed by, for the report: the date bucket in
+    /// `--by-date` mode, the type otherwise.
+    pub fn label(&self) -> String {
+        self.date.clone().unwrap_or_else(|| self.type_label())
+    }
+
     /// Bytes over the group's file members.
     pub fn bytes(&self) -> u64 {
         self.members.iter().map(|member| member.bytes).sum()
@@ -178,11 +201,18 @@ pub struct ClusterPlan {
     pub root: PathBuf,
     /// Where the kind roots come from, resolved (issue #27).
     pub destination: DestinationBase,
-    /// True when the run was asked to build the folders (`--create-dir`).
+    /// True when the run was asked to build the folders (`--create-dir`), or
+    /// when it groups by date, which builds them by definition.
     pub creates_directory: bool,
+    /// True when the run groups by date (`--by-date`, issue #50).
+    pub by_date: bool,
     pub groups: Vec<PlannedGroup>,
     /// Members below `--min` (only a run that creates folders has a threshold).
     pub ungrouped: Vec<Member>,
+    /// Members with no usable date in a `--by-date` run (issue #50): they stay
+    /// where they are and are reported, because a guessed date is not a date.
+    /// [`date::UNDATED`] is the word the report uses for them.
+    pub undated: Vec<Member>,
     /// Members already inside the folder they would be filed into (the type
     /// folder, or the kind root for a group nothing types), so filing them would
     /// move nothing. Left where they are and reported.
@@ -352,7 +382,9 @@ pub async fn plan(
     if let DestinationBase::Directory(base) = &destination {
         validate_base(base)?;
     }
-    let run = if options.create_dir {
+    let run = if options.by_date {
+        plan_by_date(root, &destination, collected.members)?
+    } else if options.create_dir {
         plan_created(root, options, &destination, collected.members, namer).await?
     } else {
         plan_into_existing(&destination, collected.members)?
@@ -361,9 +393,11 @@ pub async fn plan(
     Ok(ClusterPlan {
         root: root.to_path_buf(),
         destination,
-        creates_directory: options.create_dir,
+        creates_directory: options.create_dir || options.by_date,
+        by_date: options.by_date,
         groups: run.groups,
         ungrouped: run.ungrouped,
+        undated: run.undated,
         already_placed: run.already_placed,
         directories: collected.directories,
         skipped: collected.skipped,
@@ -371,10 +405,11 @@ pub async fn plan(
     })
 }
 
-/// The parts of a plan that the two modes decide differently.
+/// The parts of a plan that the modes decide differently.
 struct PlannedRun {
     groups: Vec<PlannedGroup>,
     ungrouped: Vec<Member>,
+    undated: Vec<Member>,
     already_placed: Vec<Member>,
     naming_failure: Option<String>,
 }
@@ -427,6 +462,7 @@ fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Re
             kind: category.class_name().map(str::to_string),
             extension,
             name: None,
+            date: None,
             source: NameSource::Fallback,
             candidates: Vec::new(),
             members,
@@ -438,13 +474,101 @@ fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Re
     Ok(PlannedRun {
         groups,
         ungrouped: Vec::new(),
+        undated: Vec::new(),
         already_placed,
         naming_failure: None,
     })
 }
 
-/// The refusal for kind roots that do not exist (issue #28 acceptance: the run
-/// does not create them, so nothing moves and the message asks for
+/// Rules 6 (issue #50): file every member into its date folder.
+///
+/// The date is the file's own ([`date::resolve`]) and the folder is
+/// `<base>/YYYY/MM/DD`, where `<base>` follows the same #27 rules as the other
+/// modes (`--to`, `--in-place`, otherwise the kind root of the member's kind).
+/// No model is asked anything: a date folder is named by a date, which is also
+/// why the same members and dates produce the same paths on every run.
+///
+/// Three things are deliberately *not* invented here:
+///
+/// - a date for a file that has none: it goes to `undated` and stays where it is
+///   (a guessed date is a wrong destination, and `now` would differ per run);
+/// - a second folder for a date: an existing `2026/11/09` is reused, never given
+///   a timestamped sibling;
+/// - a split or a merge of a day: `--min`/`--max` are refused before this runs,
+///   because a day is a fact and not a group the run decides.
+///
+/// A member already inside its date folder is left alone and reported (#29's
+/// rule, asked about the date folder itself). That check applies to
+/// `--in-place` too, which is what stops a second `--recursive --in-place` run
+/// from planning `2026/11/09/a.png` into `2026/11/09` again.
+fn plan_by_date(
+    root: &Path,
+    destination: &DestinationBase,
+    mut members: Vec<Member>,
+) -> Result<PlannedRun> {
+    // The scan order is the filesystem's, and the plan has to be the same
+    // sequence on every run: the buckets are keyed (base, date) and the members
+    // inside one are sorted by their source path.
+    members.sort_by(|left, right| left.source.cmp(&right.source));
+
+    // (base, date label) -> members. A date can need one folder per kind root,
+    // so the base is part of the key and two kinds never share a bucket.
+    let mut buckets: BTreeMap<(PathBuf, String), (date::Date, Vec<Member>)> = BTreeMap::new();
+    let mut undated = Vec::new();
+    let mut already_placed = Vec::new();
+    for member in members {
+        let Some(date) = date::resolve(&member.source) else {
+            undated.push(member);
+            continue;
+        };
+        let base = create_base(destination, root, member.category)?;
+        let directory = date::directory(&base, &date);
+        if crate::benchmark::is_inside(&directory, &member.source) {
+            already_placed.push(member);
+            continue;
+        }
+        buckets
+            .entry((base, date::label(&date)))
+            .or_insert_with(|| (date, Vec::new()))
+            .1
+            .push(member);
+    }
+
+    let mut claimed = BTreeSet::new();
+    let mut groups = Vec::with_capacity(buckets.len());
+    for ((base, label), (date, members)) in buckets {
+        let directory = date::directory(&base, &date);
+        // `create = true`: a date folder is the output of this mode, so the
+        // batch builds every missing level (and refuses a level a regular file
+        // already occupies, and any excluded destination - the shared rules).
+        let batch = plan_batch_claiming(&members, &directory, true, &mut claimed)?;
+        groups.push(PlannedGroup {
+            kind: None,
+            extension: None,
+            // The folder is the date, not a chosen word: `name` stays `None`
+            // so the report prints the date and its absolute path.
+            name: None,
+            date: Some(label),
+            source: NameSource::Fallback,
+            candidates: Vec::new(),
+            members,
+            base,
+            directory,
+            batch,
+        });
+    }
+
+    Ok(PlannedRun {
+        groups,
+        ungrouped: Vec::new(),
+        undated,
+        already_placed,
+        naming_failure: None,
+    })
+}
+
+/// The refusal for kind roots that do not exist (issue #28 acceptance: the
+/// run does not create them, so nothing moves and the message asks for
 /// `--create-dir`).
 fn missing_roots_error(
     destination: &DestinationBase,
@@ -480,6 +604,7 @@ async fn plan_created(
     Ok(PlannedRun {
         groups,
         ungrouped: prepared.ungrouped,
+        undated: Vec::new(),
         already_placed: prepared.already_placed,
         naming_failure,
     })
@@ -616,6 +741,7 @@ fn plan_folders(
             kind: group.class_name().map(str::to_string),
             extension: group.extension.clone(),
             name: folder,
+            date: None,
             source: named.source,
             candidates: group.candidate_names(),
             members: group.members.clone(),

@@ -244,7 +244,7 @@ fn format_help_states_which_commands_support_json() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("uninstall, undo, scan and skill. `watch` emits one JSON object per line"),
+        text.contains("uninstall, undo and skill. `watch` emits one JSON object per line"),
         "got:\n{text}"
     );
 }
@@ -302,15 +302,25 @@ fn completions_help_states_that_install_is_zsh_only() {
 }
 
 #[test]
-fn scan_help_describes_the_banner_only_reality() {
+fn scan_help_is_an_unknown_subcommand() {
     let dir = temp_dir("scan");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).expect("home");
 
-    let text = help_output(&dir, &home, &["scan", "--help"]);
+    // Issue #49 removed the placeholder: `scan` no longer exists, so neither
+    // its help nor its banner is reachable.
+    let output = run(&dir, &home, &["scan", "--help"]);
+    assert_eq!(output.status.code(), Some(2), "unknown subcommand is usage");
+    assert!(stdout_of(&output).is_empty(), "no help on stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        text.contains("scanning is not implemented yet"),
-        "got:\n{text}"
+        stderr.contains("unrecognized subcommand 'scan'"),
+        "got:\n{stderr}"
+    );
+    let top = help_output(&dir, &home, &["--help"]);
+    assert!(
+        !top.contains("scan"),
+        "the top-level help must not offer scan:\n{top}"
     );
 }
 

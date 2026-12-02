@@ -17,14 +17,15 @@ use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
     Bm25Index, Bm25Params, Corpus, DiscoveryTermSource, DocRef, JevRerank, KASEIFU_BODY_CONSTRAINT,
-    Prediction, System, TfIdfIndex, canonical_shortlist, predict_jev_rerank,
-    predict_kaseifu_with_source, predict_random, predict_spotlight,
+    KASEIFU_BODY_SANITIZED_CONSTRAINT, Prediction, System, TfIdfIndex, canonical_candidates,
+    canonical_docs, predict_jev_rerank, predict_kaseifu_with_source, predict_random,
+    predict_spotlight,
 };
 use super::{
     BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
     ensure_inside, macos_version, now_rfc3339, timestamp_tag, toolchain,
 };
-use crate::classifier::jev::{FileChoiceAnswer, JevError};
+use crate::classifier::jev::{FILE_CHOICE_MAX_CANDIDATES, FileChoiceAnswer, JevError};
 use crate::models::decision::DecisionContext;
 
 /// One evaluated input, in CSV column order.
@@ -119,18 +120,120 @@ pub struct Diagnostics {
     /// (issue #47). `None` keeps every other report byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_terms: Option<DiscoveryTermStats>,
+    /// Aggregate normalization of the candidate sidecar this run consumed
+    /// (issue #32). `None` for a run that takes no sidecar, so a report from
+    /// before the field existed still parses and a run without candidates keeps
+    /// its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_normalization: Option<CandidateNormalization>,
+}
+
+/// How much of a candidate sidecar the canonical builder had to normalize for
+/// one run (issue #32).
+///
+/// The sidecar is normalized rather than refused — a repeated id keeps one
+/// position and an id the corpus does not hold is dropped — so the run records
+/// what it dropped instead of doing it silently. Aggregate counts only: a doc
+/// id, a basename or a body would be per-document information and stays in the
+/// private artifacts.
+///
+/// A run that consumed a candidate sidecar always records this, with zeros when
+/// nothing was dropped. `None` therefore means "this run took no sidecar",
+/// which is the distinction a caller needs to read a clean sidecar correctly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateNormalization {
+    /// Entries dropped because they repeated an earlier id.
+    pub dropped_duplicates: usize,
+    /// Entries dropped because the corpus does not hold the id.
+    pub dropped_unknown: usize,
+    /// Entries dropped because they were the input document itself.
+    pub dropped_source: usize,
+}
+
+impl CandidateNormalization {
+    /// Count one input's normalization.
+    pub fn record(&mut self, selection: &super::systems::CanonicalCandidates) {
+        self.dropped_duplicates += selection.dropped_duplicates;
+        self.dropped_unknown += selection.dropped_unknown;
+        self.dropped_source += selection.dropped_source;
+    }
+
+    /// Whether the sidecar needed no normalization. Used to keep the operator
+    /// summary of a clean run exactly as long as it was.
+    pub fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Query-term statistics for one explicit `--discovery-terms` run: how many
 /// terms Discovery actually searched with, per input (issue #47).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryTermStats {
-    /// Source recorded for this run: `metadata` or `body`.
+    /// Source recorded for this run: `metadata`, `body` or `body-sanitized`.
     pub source: String,
     /// `terms` distribution over the evaluated inputs.
     pub terms: Distribution,
     /// Inputs where Discovery produced no query term at all.
     pub inputs_with_empty_terms: usize,
+}
+
+/// Why an answer that arrived still violated the file-choice contract. Only
+/// the kind is kept: the choice or key the model returned is untrusted text
+/// that can echo a document name or a candidate basename, so the value is
+/// never recorded or printed (issue #31).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JevInvalidResponseKind {
+    /// `choice` is neither `NONE` nor one of the offered positional ids.
+    UnofferedChoice,
+    /// A `probabilities` key is neither `NONE` nor one of the offered ids.
+    UnofferedProbabilityKey,
+}
+
+impl JevInvalidResponseKind {
+    /// Fixed wording for diagnostics. Never the value the model sent.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::UnofferedChoice => "choice outside the offered ids",
+            Self::UnofferedProbabilityKey => "probabilities key outside the offered ids",
+        }
+    }
+}
+
+/// Why a live run stopped before the manifest was exhausted. Aggregate only: a
+/// fixed vocabulary, never text taken from a response (issue #31). Recorded in
+/// [`JevLiveStats::stop_reason`], which a stopped run now persists together with
+/// the rows it completed (issue #30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JevStopReason {
+    /// The API rejected our credentials (HTTP 401/403).
+    Authentication,
+    /// The API rejected the request (other HTTP 4xx).
+    Api,
+    /// The API failed (HTTP 5xx).
+    Server,
+    /// The adapter is not configured.
+    Configuration,
+    /// Three consecutive transport failures.
+    TransportFailures,
+    /// An answer arrived but violated the file-choice contract.
+    InvalidResponse,
+}
+
+impl JevStopReason {
+    /// The recorded label, identical to the serialized value, so a printed stop
+    /// reason and the report field cannot drift apart (issue #30).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Api => "api",
+            Self::Server => "server",
+            Self::Configuration => "configuration",
+            Self::TransportFailures => "transport-failures",
+            Self::InvalidResponse => "invalid-response",
+        }
+    }
 }
 
 /// Aggregate Jev live-call telemetry: counts and reported usage only, never
@@ -141,12 +244,27 @@ pub struct DiscoveryTermStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JevLiveStats {
     pub requests: usize,
-    pub failed: usize,
+    /// Calls that produced no valid response at all (network, timeout, DNS).
+    /// Three consecutive ones stop the run. Reports written before issue #31
+    /// held one `failed` count that mixed both kinds; it reads back here.
+    #[serde(default, alias = "failed")]
+    pub transport_failures: usize,
+    /// Answers that arrived but violated the answer contract (an unoffered
+    /// choice or probability key), kept apart from transport failures so the
+    /// aggregate says which one happened (issue #31). The run stops on the
+    /// first one, so this stays at most one.
+    #[serde(default)]
+    pub invalid_responses: usize,
     pub none_count: usize,
     /// Eligible inputs whose `<TEXT>` body could not be extracted and were
     /// sent metadata-only. Zero when body inclusion is off.
     #[serde(default)]
     pub inputs_without_body: usize,
+    /// Manifest inputs skipped because they had no candidate set: no request
+    /// was sent for them and they are not evaluated rows (issue #33). A plan
+    /// where every input is like this is refused before any call.
+    #[serde(default)]
+    pub inputs_without_candidates: usize,
     pub input_tokens_reported: u64,
     /// Conservative token upper bound (one token per payload byte).
     pub token_upper_bound: u64,
@@ -155,6 +273,22 @@ pub struct JevLiveStats {
     /// Spend implied by the tokens the API actually reported.
     #[serde(default)]
     pub reported_spend_usd: f64,
+    /// Set when the run stopped before the manifest was exhausted; `None` for
+    /// a completed run. This is the report's run status as well as the reason:
+    /// a reader must not have to infer "stopped" from a log line, and a report
+    /// written before issue #30 (no such field) reads back as completed, which
+    /// is what it was (a stopped run wrote no report at all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<JevStopReason>,
+}
+
+impl JevLiveStats {
+    /// Whether the run stopped before the manifest was exhausted. The report
+    /// carries partial rows in that case, so a completed run and a stopped one
+    /// are never confused (issue #30).
+    pub fn is_stopped(&self) -> bool {
+        self.stop_reason.is_some()
+    }
 }
 
 /// One prepared live input: manifest order, file-choice context, and the
@@ -417,6 +551,7 @@ where
     let mut skipped_missing_input = 0usize;
     let mut inputs_with_empty_terms = 0usize;
     let mut term_counts: Vec<f64> = Vec::new();
+    let mut normalization = CandidateNormalization::default();
     for entry in &request.manifest.entries {
         let Some(path) = corpus
             .doc_id_of(&entry.source_doc_id)
@@ -431,8 +566,21 @@ where
             .and_then(|source| source.candidates.get(&entry.source_doc_id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let canonical =
-            shortlist.map(|_| canonical_shortlist(&corpus, &entry.source_doc_id, offered));
+        let canonical = match shortlist {
+            // Issue #32: the same builder the Jev payload uses, and the counts
+            // it returns are what the report records instead of the ids.
+            Some(_) => {
+                let selection = super::systems::select_canonical_candidates(
+                    &corpus,
+                    &entry.source_doc_id,
+                    offered,
+                    FILE_CHOICE_MAX_CANDIDATES,
+                );
+                normalization.record(&selection);
+                Some(canonical_docs(&corpus, &selection.doc_ids))
+            }
+            None => None,
+        };
         let (prediction, latency_ms) = predict_one(
             request,
             &corpus,
@@ -475,7 +623,7 @@ where
     let shortlist_stats =
         shortlist.map(|source| shortlist_stats(&rows, &shortlist_sizes, &shortlist_truth, source));
     let recall = recall_at_k(&rows, &truths, request.candidate_k);
-    let report = build_report(
+    let mut report = build_report(
         request,
         &corpus,
         &body_index,
@@ -494,6 +642,12 @@ where
             finished_at: now_rfc3339(),
         },
     );
+    // A `--shortlist` run consumes a candidate sidecar too, so it records the
+    // same normalization counts as a live Jev run; every other system keeps the
+    // field absent (issue #32).
+    if shortlist.is_some() {
+        report.diagnostics.candidate_normalization = Some(normalization);
+    }
     Ok(RunOutcome { report, rows })
 }
 
@@ -783,6 +937,7 @@ fn build_report(
                 terms: distribution(&counts.term_counts),
                 inputs_with_empty_terms: counts.inputs_with_empty_terms,
             }),
+            candidate_normalization: None,
         },
         reproducibility: reproduce(
             request,
@@ -797,14 +952,18 @@ fn build_report(
 }
 
 /// Constraint texts for this run: the fixed five, except that the last line
-/// describes the actual term source when the body variant is used.
+/// describes the actual term source when a body variant is used.
 fn constraints_for(discovery_terms: Option<DiscoveryTermSource>) -> Vec<String> {
     let mut lines: Vec<String> = CONSTRAINT_LINES
         .iter()
         .map(|line| (*line).to_string())
         .collect();
-    if discovery_terms == Some(DiscoveryTermSource::Body) {
-        lines[4] = KASEIFU_BODY_CONSTRAINT.to_string();
+    match discovery_terms {
+        Some(DiscoveryTermSource::Body) => lines[4] = KASEIFU_BODY_CONSTRAINT.to_string(),
+        Some(DiscoveryTermSource::BodySanitized) => {
+            lines[4] = KASEIFU_BODY_SANITIZED_CONSTRAINT.to_string()
+        }
+        _ => {}
     }
     lines
 }
@@ -910,15 +1069,26 @@ pub fn distribution(values: &[f64]) -> Distribution {
     }
 }
 
-/// What this run actually looked at. The body-term variant is a different
+/// What this run actually looked at. A body-term variant is a different
 /// information source from the product path, so the report must say so.
 fn information_source_of(request: &RunRequest<'_>) -> String {
-    if request.system == System::Kaseifu
-        && request.discovery_terms == Some(DiscoveryTermSource::Body)
-    {
-        super::systems::KASEIFU_BODY_INFORMATION_SOURCE.to_string()
-    } else {
-        request.system.information_source().to_string()
+    information_source_for(request.system, request.discovery_terms)
+}
+
+/// The recorded information source for a system and an explicit term source,
+/// split out so the report text is testable without a whole request.
+fn information_source_for(system: System, discovery_terms: Option<DiscoveryTermSource>) -> String {
+    if system != System::Kaseifu {
+        return system.information_source().to_string();
+    }
+    match discovery_terms {
+        Some(DiscoveryTermSource::Body) => {
+            super::systems::KASEIFU_BODY_INFORMATION_SOURCE.to_string()
+        }
+        Some(DiscoveryTermSource::BodySanitized) => {
+            super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE.to_string()
+        }
+        _ => system.information_source().to_string(),
     }
 }
 
@@ -1189,6 +1359,78 @@ fn payload_file_name(source_doc_id: &str) -> String {
     format!("payload-{}.json", &digest[..32])
 }
 
+/// Why a Jev plan has no eligible input (issue #33).
+///
+/// "Eligible" is the rule [`jev_live_inputs`] applies: the manifest input has a
+/// corpus file *and* a non-empty canonical candidate set. An input whose
+/// document has no `<TEXT>` body stays eligible in body mode — it travels
+/// metadata-only — so a missing body is reported, never a reason to refuse.
+///
+/// Counts only, so the refusal prints like the other Jev diagnostics without
+/// naming a document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JevNothingEligible {
+    /// Manifest entries examined.
+    pub manifest_inputs: usize,
+    /// Entries with no file in the corpus.
+    pub without_source: usize,
+    /// Entries with no usable candidate set: absent from the sidecar, or empty
+    /// once the source and the unknown ids are dropped.
+    pub without_candidates: usize,
+}
+
+impl JevNothingEligible {
+    /// The reason in the operator's words.
+    pub fn reason(&self) -> &'static str {
+        if self.manifest_inputs == 0 {
+            "the D2D manifest has no inputs"
+        } else if self.without_candidates == 0 {
+            "no manifest input has a file in the corpus"
+        } else {
+            "no input has a candidate set"
+        }
+    }
+}
+
+impl std::fmt::Display for JevNothingEligible {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "nothing to evaluate: {} (0 of {} manifest input(s) eligible: {} without a candidate set, {} without a corpus file)",
+            self.reason(),
+            self.manifest_inputs,
+            self.without_candidates,
+            self.without_source
+        )
+    }
+}
+
+impl std::error::Error for JevNothingEligible {}
+
+/// Every eligible live input for one plan, with the counts that explain the
+/// ones that are not (issue #33).
+struct EligibleInputs {
+    inputs: Vec<JevLiveInput>,
+    manifest_inputs: usize,
+    without_source: usize,
+    without_candidates: usize,
+}
+
+impl EligibleInputs {
+    /// The refusal for a plan with no eligible input, or `None` when at least
+    /// one input survived.
+    fn refusal(&self) -> Option<JevNothingEligible> {
+        if !self.inputs.is_empty() {
+            return None;
+        }
+        Some(JevNothingEligible {
+            manifest_inputs: self.manifest_inputs,
+            without_source: self.without_source,
+            without_candidates: self.without_candidates,
+        })
+    }
+}
+
 /// Build ordered live inputs in manifest order: every manifest input present
 /// in the corpus with a non-empty candidate set. Every attempt counts: the
 /// pilot policy makes exactly one HTTP attempt per input with no retries, so
@@ -1209,12 +1451,27 @@ pub fn jev_live_inputs(
     include_body: bool,
     model: &str,
 ) -> Result<Vec<JevLiveInput>> {
+    Ok(eligible_inputs(scatter, manifest, candidates, include_body, model)?.inputs)
+}
+
+/// [`jev_live_inputs`] with the counts that explain the inputs it dropped, so
+/// the dry run and the live preflight can refuse a plan that has nothing to
+/// send instead of writing a 0-request preflight (issue #33).
+fn eligible_inputs(
+    scatter: &ScatterManifest,
+    manifest: &D2dManifest,
+    candidates: &BTreeMap<String, Vec<String>>,
+    include_body: bool,
+    model: &str,
+) -> Result<EligibleInputs> {
     use super::systems::{JEV_FILE_TYPE, corpus_document_body};
     use crate::classifier::jev::{FILE_CHOICE_MAX_CANDIDATES, file_choice_request_bytes};
 
     let corpus = Corpus::from_manifest(scatter);
     let mut inputs: Vec<JevLiveInput> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut without_source = 0usize;
+    let mut without_candidates = 0usize;
     for entry in &manifest.entries {
         // A repeated id describes the same document twice: that is a manifest
         // defect, not a second input, so the plan is refused rather than
@@ -1224,10 +1481,12 @@ pub fn jev_live_inputs(
                 "the D2D manifest repeats a source doc id; refusing to build Jev payloads"
             );
         }
-        let Some(offered) = candidates.get(&entry.source_doc_id) else {
+        let Some(source) = corpus.doc_id_of(&entry.source_doc_id) else {
+            without_source += 1;
             continue;
         };
-        let Some(source) = corpus.doc_id_of(&entry.source_doc_id) else {
+        let Some(offered) = candidates.get(&entry.source_doc_id) else {
+            without_candidates += 1;
             continue;
         };
         let target_name = source
@@ -1242,14 +1501,17 @@ pub fn jev_live_inputs(
         // The one canonical candidate list (issues #32, #44): manifest order,
         // source excluded, unknown ids dropped, duplicates removed, capped. The
         // rerank uses the same function, so `C01..` means the same document on
-        // both sides.
-        let offered_ids = super::systems::canonical_candidates(
+        // both sides. The counts the builder returns are recorded by the run
+        // itself (`diagnostics.candidate_normalization`), not here, because a
+        // dry run has no run report to carry them.
+        let offered_ids = canonical_candidates(
             &corpus,
             &entry.source_doc_id,
             offered,
             FILE_CHOICE_MAX_CANDIDATES,
         );
         if offered_ids.is_empty() {
+            without_candidates += 1;
             continue;
         }
         let basenames = super::systems::canonical_basenames(&corpus, &offered_ids);
@@ -1273,7 +1535,12 @@ pub fn jev_live_inputs(
             payload: bytes,
         });
     }
-    Ok(inputs)
+    Ok(EligibleInputs {
+        inputs,
+        manifest_inputs: manifest.entries.len(),
+        without_source,
+        without_candidates,
+    })
 }
 
 /// Build the offline file-choice payloads for every manifest input that has
@@ -1290,6 +1557,11 @@ pub fn jev_live_inputs(
 /// hash and the candidate-sidecar hash, so `load_jev_preflight` can refuse a
 /// live run that does not match what was reviewed. Returns the payload dir and
 /// the manifest it wrote.
+///
+/// A plan with no eligible input is refused with [`JevNothingEligible`] before
+/// the private directory exists (issue #33): a refused dry run writes no
+/// artifact, so it cannot leave a 0-request preflight behind for a live run to
+/// accept and report as a scored run.
 pub fn jev_dry_run_payloads(
     workspace: &Workspace,
     scatter: &ScatterManifest,
@@ -1299,7 +1571,11 @@ pub fn jev_dry_run_payloads(
     include_body: bool,
     model: &str,
 ) -> Result<(PathBuf, JevDryRunManifest)> {
-    let inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
+    let eligible = eligible_inputs(scatter, manifest, candidates, include_body, model)?;
+    if let Some(refusal) = eligible.refusal() {
+        return Err(anyhow::Error::new(refusal));
+    }
+    let inputs = eligible.inputs;
     let dir = create_unique_private_dir(
         &workspace.runs_dir(),
         &format!("jev-payloads-{}", timestamp_tag()),
@@ -1347,6 +1623,16 @@ pub fn jev_dry_run_payloads(
     Ok((dir, manifest_value))
 }
 
+/// Read the private preflight manifest, naming the file when it cannot be read.
+fn read_jev_preflight(preflight_path: &Path) -> Result<JevDryRunManifest> {
+    super::read_json(preflight_path).with_context(|| {
+        format!(
+            "cannot read the Jev preflight manifest {}",
+            preflight_path.display()
+        )
+    })
+}
+
 /// Load and verify the private preflight for a live run.
 ///
 /// Every check must pass before any request is made: the preflight must have
@@ -1355,6 +1641,11 @@ pub fn jev_dry_run_payloads(
 /// its recorded size and sha256 and must equal what the current serializer
 /// builds for that input. The returned inputs carry the reviewed bytes, and the
 /// live runner sends exactly those bytes, so nothing is silently rebuilt.
+///
+/// The live path calls this **before** it resolves any credential, with the
+/// credential-free alias the dry run used ([`crate::classifier::jev::resolve_jev_model`])
+/// (issue #35), and re-checks only the identity with the resolved alias through
+/// [`verify_jev_preflight_identity`] once the key is available.
 pub fn load_jev_preflight(
     preflight_path: &Path,
     scatter: &ScatterManifest,
@@ -1364,12 +1655,7 @@ pub fn load_jev_preflight(
     include_body: bool,
     model: &str,
 ) -> Result<Vec<JevLiveInput>> {
-    let preflight: JevDryRunManifest = super::read_json(preflight_path).with_context(|| {
-        format!(
-            "cannot read the Jev preflight manifest {}",
-            preflight_path.display()
-        )
-    })?;
+    let preflight = read_jev_preflight(preflight_path)?;
     verify_preflight_identity(
         &preflight,
         include_body,
@@ -1378,8 +1664,16 @@ pub fn load_jev_preflight(
         candidates_sha256,
     )?;
 
-    let mut inputs = jev_live_inputs(scatter, manifest, candidates, include_body, model)?;
-    let by_id = verify_preflight_coverage(&preflight, inputs.len())?;
+    let eligible = eligible_inputs(scatter, manifest, candidates, include_body, model)?;
+    // Issue #33: a plan with no eligible input is refused here, before the
+    // credential gates and before any call. A preflight that covers no request
+    // can no longer be satisfied by an equally empty plan (0 == 0).
+    if let Some(refusal) = eligible.refusal() {
+        return Err(anyhow::Error::new(refusal));
+    }
+    let manifest_inputs = eligible.manifest_inputs;
+    let mut inputs = eligible.inputs;
+    let by_id = verify_preflight_coverage(&preflight, inputs.len(), manifest_inputs)?;
     let dir = preflight_path.parent().unwrap_or_else(|| Path::new("."));
     for input in &mut inputs {
         // Coverage was checked above, so a missing record is a bug, not input.
@@ -1391,6 +1685,33 @@ pub fn load_jev_preflight(
         apply_reviewed_payload(input, record, dir)?;
     }
     Ok(inputs)
+}
+
+/// Re-check the reviewed preflight's identity against the model alias the live
+/// call actually sends (issue #35).
+///
+/// [`load_jev_preflight`] already verified everything — including this — with
+/// the credential-free alias, before any credential was resolved. The alias the
+/// call sends is only known once the key is resolved, so this second check
+/// keeps the post-resolution guarantee exact. It reads the manifest again but
+/// none of the payload files: when the two aliases differ the model line here
+/// refuses the run, so the phase-1 payload hashes (built with the alias that is
+/// now known to be the reviewed one) still describe the bytes on the wire.
+pub fn verify_jev_preflight_identity(
+    preflight_path: &Path,
+    manifest: &D2dManifest,
+    candidates_sha256: &str,
+    include_body: bool,
+    model: &str,
+) -> Result<()> {
+    let preflight = read_jev_preflight(preflight_path)?;
+    verify_preflight_identity(
+        &preflight,
+        include_body,
+        model,
+        &super::sha256_json(manifest)?,
+        candidates_sha256,
+    )
 }
 
 /// Refuse a preflight built for another system, model, payload mode, D2D
@@ -1437,10 +1758,21 @@ fn verify_preflight_identity(
 
 /// Refuse a preflight whose payload records do not describe exactly the
 /// current request set, and index the records by source doc id.
+///
+/// `manifest_inputs` is how many inputs the D2D manifest has, so a preflight
+/// that covers nothing is refused even when the plan currently has nothing
+/// eligible either: zero requests is not coverage of a non-empty manifest
+/// (issue #33).
 fn verify_preflight_coverage(
     preflight: &JevDryRunManifest,
     expected_requests: usize,
+    manifest_inputs: usize,
 ) -> Result<BTreeMap<&str, &JevPayloadRecord>> {
+    if preflight.requests == 0 && manifest_inputs > 0 {
+        anyhow::bail!(
+            "refusing live jev: the preflight covers no request(s) while the D2D manifest has {manifest_inputs} input(s); a zero-request preflight is not a reviewed plan. Rerun --jev-dry-run once the candidate sidecar covers the inputs"
+        );
+    }
     let recorded_bytes: usize = preflight.payloads.iter().map(|record| record.bytes).sum();
     if preflight.total_bytes != recorded_bytes {
         anyhow::bail!(
@@ -1560,10 +1892,148 @@ fn tighten_private_dir(path: &Path) {
 #[cfg(not(unix))]
 fn tighten_private_dir(_path: &Path) {}
 
+/// A live run that stopped before the manifest was exhausted (issue #30).
+///
+/// Returned as the error of [`evaluate_jev_live`], so a stopped run is still a
+/// failure: the caller keeps its non-zero exit without any extra bookkeeping.
+/// The completed rows and the aggregate usage travel with it, so they can be
+/// written through the same [`write_outputs`] / [`write_candidates`] the
+/// completed path uses instead of being dropped on the floor.
+///
+/// Nothing here is per-document text: `message` is fixed wording built from the
+/// stop reason and the answer's validation kind, and `Debug` prints only
+/// aggregate counts.
+pub struct JevLiveStopped {
+    /// What completed before the stop: the rows, and a report whose
+    /// `diagnostics.jev_live.stop_reason` names the reason.
+    pub outcome: RunOutcome,
+    /// Operator-facing wording for the stop (never response text).
+    pub message: String,
+}
+
+impl std::fmt::Display for JevLiveStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JevLiveStopped {}
+
+impl std::fmt::Debug for JevLiveStopped {
+    /// Redacted like [`JevLiveInput`]: rows name documents, and an error's Debug
+    /// can reach a log or a panic message.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JevLiveStopped")
+            .field("message", &self.message)
+            .field(
+                "stop_reason",
+                &self
+                    .outcome
+                    .report
+                    .diagnostics
+                    .jev_live
+                    .as_ref()
+                    .and_then(|stats| stats.stop_reason),
+            )
+            .field("evaluated_rows", &self.outcome.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What one live run accumulated, so an abort can be turned into a partial
+/// outcome without repeating the report assembly (issue #30).
+struct LiveAccumulation {
+    rows: Vec<InputResult>,
+    truths: Vec<BTreeSet<String>>,
+    stats: JevLiveStats,
+    /// Issue #32: what the canonical builder had to drop from the sidecar, kept
+    /// next to the rows so a stopped run records it too.
+    normalization: CandidateNormalization,
+    skipped_missing_input: usize,
+    started_at: String,
+}
+
+impl LiveAccumulation {
+    /// This run as a report, with the actual spend and the payload mode
+    /// recorded. Used by both the completed and the stopped path, so the two
+    /// artifacts describe a run the same way.
+    fn into_outcome(
+        self,
+        request: &RunRequest<'_>,
+        corpus: &Corpus,
+        include_body: bool,
+    ) -> RunOutcome {
+        let LiveAccumulation {
+            rows,
+            truths,
+            mut stats,
+            normalization,
+            skipped_missing_input,
+            started_at,
+        } = self;
+        let recall = recall_at_k(&rows, &truths, request.candidate_k);
+        stats.reported_spend_usd =
+            stats.input_tokens_reported as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0;
+        let mut report = build_report(
+            request,
+            corpus,
+            &None,
+            rows.clone(),
+            ScoreSummary {
+                recall,
+                shortlist: None,
+            },
+            RunCounts {
+                skipped_missing_input,
+                inputs_with_empty_terms: 0,
+                term_counts: Vec::new(),
+            },
+            Timestamps {
+                started_at,
+                finished_at: now_rfc3339(),
+            },
+        );
+        // The recorded information source must match what actually travelled.
+        report.reproducibility.information_source =
+            super::systems::jev_information_source(include_body).to_string();
+        report.diagnostics.jev_live = Some(stats);
+        report.diagnostics.candidate_normalization = Some(normalization);
+        RunOutcome { report, rows }
+    }
+
+    /// Stop here: record the reason and carry the completed part out as the
+    /// error payload, so the caller persists it and still exits non-zero
+    /// (issue #30). The message keeps the aggregate counts, so a caller that
+    /// only logs the error still sees how far the run got.
+    fn stop(
+        mut self,
+        request: &RunRequest<'_>,
+        corpus: &Corpus,
+        include_body: bool,
+        reason: JevStopReason,
+        message: String,
+    ) -> anyhow::Error {
+        self.stats.stop_reason = Some(reason);
+        let message = format!(
+            "{message}: {} request(s), {} transport failure(s), {} invalid answer(s) recorded",
+            self.stats.requests, self.stats.transport_failures, self.stats.invalid_responses
+        );
+        anyhow::Error::new(JevLiveStopped {
+            outcome: self.into_outcome(request, corpus, include_body),
+            message,
+        })
+    }
+}
+
 /// Validate one file-choice answer against the offered positional ids before
-/// ranking. An unoffered choice or probability key is an error, never a
-/// silent remap.
-fn validate_file_choice_answer(positional_count: usize, answer: &FileChoiceAnswer) -> Result<()> {
+/// ranking. An unoffered choice or probability key is a contract violation,
+/// never a silent remap, and only its kind is returned: the value the model
+/// sent is untrusted and may echo a document name (issue #31).
+fn validate_file_choice_answer(
+    positional_count: usize,
+    answer: &FileChoiceAnswer,
+) -> std::result::Result<(), JevInvalidResponseKind> {
     let positional: Vec<String> = (1..=positional_count)
         .map(|index| format!("C{index:02}"))
         .collect();
@@ -1571,20 +2041,28 @@ fn validate_file_choice_answer(positional_count: usize, answer: &FileChoiceAnswe
         && choice != "NONE"
         && !positional.contains(&choice.to_string())
     {
-        anyhow::bail!("jev returned an unoffered choice: {choice}");
+        return Err(JevInvalidResponseKind::UnofferedChoice);
     }
     for key in answer.probabilities.keys() {
         if key != "NONE" && !positional.contains(key) {
-            anyhow::bail!("jev returned probabilities for an unoffered choice: {key}");
+            return Err(JevInvalidResponseKind::UnofferedProbabilityKey);
         }
     }
     Ok(())
 }
 
+/// What one live answer produced. A contract violation is its own outcome:
+/// neither a ranked prediction nor a transport failure (issue #31).
+enum LiveAnswer {
+    /// The ranked prediction and whether the model chose NONE.
+    Ranked(Prediction, bool),
+    /// The answer parsed but violated the file-choice contract.
+    Invalid(JevInvalidResponseKind),
+}
+
 /// Rank one live answer: validate the choice and probability keys, then
-/// rank the fixed offered set by probability. Returns the prediction and
-/// whether the model chose NONE (a decision, not a failure). Invalid
-/// answers degrade to an empty prediction with the full offered count.
+/// rank the fixed offered set by probability. An invalid answer keeps its
+/// validation kind instead of degrading silently (issue #31).
 fn rank_live_answer(
     corpus: &Corpus,
     source_doc_id: &str,
@@ -1592,7 +2070,7 @@ fn rank_live_answer(
     offered: &[String],
     candidate_count: usize,
     answer: &FileChoiceAnswer,
-) -> (Prediction, bool) {
+) -> LiveAnswer {
     let degraded = || Prediction {
         doc_id: None,
         candidates: Vec::new(),
@@ -1603,8 +2081,8 @@ fn rank_live_answer(
         .choice
         .as_deref()
         .is_none_or(|choice| choice == "NONE");
-    if validate_file_choice_answer(candidate_count, answer).is_err() {
-        return (degraded(), false);
+    if let Err(kind) = validate_file_choice_answer(candidate_count, answer) {
+        return LiveAnswer::Invalid(kind);
     }
     let rerank = JevRerank {
         choice: answer.choice.clone(),
@@ -1614,22 +2092,25 @@ fn rank_live_answer(
     match predict_jev_rerank(corpus, source_doc_id, candidate_k, offered, &|_| {
         Ok(rerank.clone())
     }) {
-        Ok(prediction) => (prediction, none),
-        Err(_) => (degraded(), false),
+        Ok(prediction) => LiveAnswer::Ranked(prediction, none),
+        Err(_) => LiveAnswer::Ranked(degraded(), false),
     }
 }
 
-fn fatal_jev_error_message(error: &JevError) -> Option<String> {
-    let kind = match error {
+/// The stop reason and diagnostic wording for an error that ends the run.
+/// Transport failures are the only kind that is counted and tolerated.
+fn fatal_jev_stop(error: &JevError) -> Option<(JevStopReason, String)> {
+    let (reason, kind) = match error {
         JevError::TransportError(_) => return None,
-        JevError::Authentication(_) => "authentication error",
-        JevError::ApiError(_) => "API request error",
-        JevError::ServerError(_) => "server error",
-        JevError::InvalidResponse(_) => "invalid-response error",
-        JevError::Configuration(_) => "configuration error",
+        JevError::Authentication(_) => (JevStopReason::Authentication, "authentication error"),
+        JevError::ApiError(_) => (JevStopReason::Api, "API request error"),
+        JevError::ServerError(_) => (JevStopReason::Server, "server error"),
+        JevError::InvalidResponse(_) => (JevStopReason::InvalidResponse, "invalid-response error"),
+        JevError::Configuration(_) => (JevStopReason::Configuration, "configuration error"),
     };
-    Some(format!(
-        "stopping live jev after fatal {kind} (one attempt made)"
+    Some((
+        reason,
+        format!("stopping live jev after fatal {kind} (one attempt made)"),
     ))
 }
 
@@ -1639,18 +2120,16 @@ fn rank_live_jev_answer(
     request: &RunRequest<'_>,
     input: &JevLiveInput,
     offered: &[String],
-) -> (Prediction, bool, bool) {
+) -> LiveAnswer {
     let candidate_count = input.context.candidates().len();
-    let (prediction, model_none) = rank_live_answer(
+    rank_live_answer(
         corpus,
         &input.source_doc_id,
         request.candidate_k,
         offered,
         candidate_count,
         &answer,
-    );
-    let failed = prediction.doc_id.is_none() && !model_none;
-    (prediction, failed, model_none)
+    )
 }
 
 /// Evaluate `System::Jev` over the frozen manifest with a live rerank
@@ -1658,8 +2137,32 @@ fn rank_live_jev_answer(
 /// serially, in manifest order. Authentication, API, server, configuration,
 /// and invalid-response errors stop the run immediately; transport failures
 /// are recorded as no-result rows, with three consecutive transport failures
-/// stopping the run. Request count, payload bytes, reported tokens and the
-/// projected/actual cost are recorded, and nothing is capped.
+/// stopping the run.
+///
+/// An answer that arrives but violates the file-choice contract (a choice or
+/// probability key outside the offered ids) is an invalid response, not a
+/// transport failure: only its kind is recorded, it never touches the
+/// transport streak, and the run stops on the first one (issue #31). That
+/// follows the documented invalid-response contract, and continuing would
+/// spend the remaining requests on a payload/contract mismatch the answer
+/// itself proves.
+///
+/// Request count, payload bytes, reported tokens and the projected/actual
+/// cost are recorded, and nothing is capped.
+///
+/// The candidate sidecar's normalization is recorded as well:
+/// `diagnostics.candidate_normalization` holds the aggregate counts the canonical
+/// builder needed (repeats, unknown ids, the input document itself), so a run
+/// says whether its sidecar was clean without naming a document (issue #32). The
+/// counts come from the builder itself and are recomputed from the sealed inputs
+/// — the preflight pins the same sidecar and manifest hash — so they describe the
+/// list the reviewed payload carries.
+///
+/// A run that stops is an error, and the error is a [`JevLiveStopped`] carrying
+/// the rows and the aggregate usage completed before the stop, so the caller
+/// persists a partial run instead of losing it (issue #30). A stopped run never
+/// looks like a completed one: `diagnostics.jev_live.stop_reason` is set, and a
+/// stop before any row completed leaves `results.evaluated` at zero.
 ///
 /// `include_body` records the payload mode in the report's information
 /// source; the bytes themselves are `inputs`.
@@ -1668,7 +2171,11 @@ fn rank_live_jev_answer(
 /// the reviewed preflight bytes, so the live call sends exactly what was
 /// dry-run and reviewed. `decide` receives that input and performs the blocking
 /// HTTP call; it is invoked exactly once per eligible input. No request is made
-/// for inputs without a candidate set.
+/// for inputs without a candidate set, and such an input is not an evaluated
+/// row either: it is counted in [`JevLiveStats::inputs_without_candidates`] and
+/// skipped, so `evaluated` never counts a request that was not sent (issue
+/// #33). A plan where nothing is eligible is refused here and by
+/// [`load_jev_preflight`] before any call.
 pub fn evaluate_jev_live(
     request: &RunRequest<'_>,
     candidates: &BTreeMap<String, Vec<String>>,
@@ -1703,54 +2210,87 @@ pub fn evaluate_jev_live(
     stats.estimated_spend_usd =
         stats.token_upper_bound as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0;
 
-    let mut rows: Vec<InputResult> = Vec::new();
-    let mut truths: Vec<BTreeSet<String>> = Vec::new();
-    let mut skipped_missing_input = 0usize;
+    // Everything a stop has to carry out: the completed rows, the aggregate
+    // usage, and the two counters the report records (issue #30).
+    let mut run = LiveAccumulation {
+        rows: Vec::new(),
+        truths: Vec::new(),
+        stats,
+        normalization: CandidateNormalization::default(),
+        skipped_missing_input: 0,
+        started_at,
+    };
     let mut consecutive_failures = 0usize;
     for entry in &request.manifest.entries {
         let Some(path) = corpus
             .doc_id_of(&entry.source_doc_id)
             .map(|doc| doc.path.clone())
         else {
-            skipped_missing_input += 1;
+            run.skipped_missing_input += 1;
             continue;
         };
         ensure_inside(corpus.root(), &path)?;
-        let truth = ground_truth_set(request.qrels, entry)?;
+        // Issues #32/#44: the one canonical candidate list, with the counts that
+        // say what normalizing the sidecar dropped. The counts cover every input
+        // the payload builder examined — an input whose list normalized to
+        // nothing explains itself through them even though it is skipped below —
+        // and the rerank resolves `C01..` against this same list.
+        let selection = super::systems::select_canonical_candidates(
+            &corpus,
+            &entry.source_doc_id,
+            candidates
+                .get(&entry.source_doc_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            FILE_CHOICE_MAX_CANDIDATES,
+        );
+        run.normalization.record(&selection);
+        // Issue #33: an input with no candidate set is not an evaluated row.
+        // Nothing is sent for it, so it cannot be a miss either: it is counted
+        // and skipped, and the inputs that are eligible carry the run.
         let Some(input) = by_source.get(entry.source_doc_id.as_str()) else {
-            rows.push(InputResult {
-                source_doc_id: entry.source_doc_id.clone(),
-                predicted_doc_id: String::new(),
-                hit: false,
-                latency_ms: 0,
-                candidate_count: 0,
-                candidates: Vec::new(),
-            });
-            truths.push(truth);
-            consecutive_failures = 0;
+            run.stats.inputs_without_candidates += 1;
             continue;
         };
+        let truth = ground_truth_set(request.qrels, entry)?;
         let started = Instant::now();
-        let offered = candidates
-            .get(&entry.source_doc_id)
-            .cloned()
-            .unwrap_or_default();
+        let offered = selection.doc_ids;
         let candidate_count = input.context.candidates().len();
-        // `failed` counts degraded transport outcomes or invalid answers; a
-        // valid model NONE is a decision. A valid non-NONE answer always
-        // ranks (the offered set is non-empty), so an empty prediction without
-        // model NONE is degraded.
+        // A transport failure is counted (three consecutive stop the run). An
+        // answer that arrives but violates the contract is its own
+        // classification and stops the run at once (issue #31). A valid model
+        // NONE is a decision.
         let answer = decide(input);
-        stats.requests += 1;
-        let (prediction, failed, model_none) = match answer {
+        run.stats.requests += 1;
+        let (prediction, model_none) = match answer {
             Ok(answer) => {
-                stats.input_tokens_reported += answer.input_tokens.unwrap_or(0);
-                rank_live_jev_answer(answer, &corpus, request, input, &offered)
+                run.stats.input_tokens_reported += answer.input_tokens.unwrap_or(0);
+                match rank_live_jev_answer(answer, &corpus, request, input, &offered) {
+                    LiveAnswer::Ranked(prediction, model_none) => {
+                        consecutive_failures = 0;
+                        (prediction, model_none)
+                    }
+                    LiveAnswer::Invalid(kind) => {
+                        run.stats.invalid_responses += 1;
+                        return Err(run.stop(
+                            request,
+                            &corpus,
+                            include_body,
+                            JevStopReason::InvalidResponse,
+                            format!(
+                                "stopping live jev after an invalid-response answer ({}): one attempt made, no retry",
+                                kind.describe()
+                            ),
+                        ));
+                    }
+                }
             }
             Err(error) => {
-                if let Some(message) = fatal_jev_error_message(&error) {
-                    anyhow::bail!("{message}");
+                if let Some((reason, message)) = fatal_jev_stop(&error) {
+                    return Err(run.stop(request, &corpus, include_body, reason, message));
                 }
+                run.stats.transport_failures += 1;
+                consecutive_failures += 1;
                 (
                     Prediction {
                         doc_id: None,
@@ -1758,25 +2298,24 @@ pub fn evaluate_jev_live(
                         candidate_count,
                         terms: candidate_count,
                     },
-                    true,
                     false,
                 )
             }
         };
-        if failed {
-            consecutive_failures += 1;
-            stats.failed += 1;
-        } else {
-            consecutive_failures = 0;
-        }
         if model_none {
-            stats.none_count += 1;
+            run.stats.none_count += 1;
         }
         if consecutive_failures >= 3 {
-            anyhow::bail!("stopping live jev after 3 consecutive transport failures");
+            return Err(run.stop(
+                request,
+                &corpus,
+                include_body,
+                JevStopReason::TransportFailures,
+                "stopping live jev after 3 consecutive transport failures".to_string(),
+            ));
         }
         let hit = prediction_is_hit(&prediction, &truth);
-        rows.push(InputResult {
+        run.rows.push(InputResult {
             source_doc_id: entry.source_doc_id.clone(),
             predicted_doc_id: prediction.doc_id.clone().unwrap_or_default(),
             hit,
@@ -1784,41 +2323,17 @@ pub fn evaluate_jev_live(
             candidate_count: prediction.candidate_count,
             candidates: prediction.candidates,
         });
-        truths.push(truth);
+        run.truths.push(truth);
     }
 
-    if rows.is_empty() {
+    if run.rows.is_empty() {
         anyhow::bail!(
-            "nothing to evaluate: no manifest input has a file in the corpus ({skipped_missing_input} skipped). Scatter the corpus first."
+            "nothing to evaluate: no manifest input produced an evaluated row ({} without a corpus file, {} without a candidate set). Scatter the corpus first and check the Spotlight candidate sidecar.",
+            run.skipped_missing_input,
+            run.stats.inputs_without_candidates
         );
     }
-    let recall = recall_at_k(&rows, &truths, request.candidate_k);
-    stats.reported_spend_usd =
-        stats.input_tokens_reported as f64 * JEV_PRICE_PER_MTOK_USD / 1_000_000.0;
-    let mut report = build_report(
-        request,
-        &corpus,
-        &None,
-        rows.clone(),
-        ScoreSummary {
-            recall,
-            shortlist: None,
-        },
-        RunCounts {
-            skipped_missing_input,
-            inputs_with_empty_terms: 0,
-            term_counts: Vec::new(),
-        },
-        Timestamps {
-            started_at,
-            finished_at: now_rfc3339(),
-        },
-    );
-    // The recorded information source must match what actually travelled.
-    report.reproducibility.information_source =
-        super::systems::jev_information_source(include_body).to_string();
-    report.diagnostics.jev_live = Some(stats);
-    Ok(RunOutcome { report, rows })
+    Ok(run.into_outcome(request, &corpus, include_body))
 }
 
 /// Write the run JSON and the per-input CSV. Returns both paths.
@@ -1939,6 +2454,51 @@ mod tests {
         assert!(shown.contains("body_included"), "{shown}");
         assert!(shown.contains("candidate_count"), "{shown}");
         assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    /// Issue #30: a report written before the run status existed still parses,
+    /// and reads back as a completed run — which is what it was, because a
+    /// stopped run wrote no report at all before this change.
+    #[test]
+    fn a_report_written_before_the_stop_reason_still_parses() {
+        // The pre-#30/#31 shape: one `failed` count and no status field.
+        let old = r#"{
+            "requests": 32,
+            "failed": 1,
+            "none_count": 4,
+            "inputs_without_body": 0,
+            "input_tokens_reported": 96600,
+            "token_upper_bound": 128000,
+            "estimated_spend_usd": 0.005376,
+            "reported_spend_usd": 0.0040572
+        }"#;
+        let stats: JevLiveStats = serde_json::from_str(old).expect("an old report parses");
+        assert_eq!(
+            stats.transport_failures, 1,
+            "the old `failed` count still reads"
+        );
+        assert_eq!(stats.invalid_responses, 0);
+        assert_eq!(stats.stop_reason, None);
+        assert!(
+            !stats.is_stopped(),
+            "a report with no status field was a completed run"
+        );
+
+        // A completed run adds no key, so an older reader sees the same shape…
+        let completed = serde_json::to_value(&stats).expect("serialize");
+        assert!(
+            completed.get("stop_reason").is_none(),
+            "a completed run carries no stop reason: {completed}"
+        );
+        // …and a stopped one records the same kebab-case label it prints.
+        let mut stopped = stats.clone();
+        stopped.stop_reason = Some(JevStopReason::TransportFailures);
+        let stopped = serde_json::to_value(&stopped).expect("serialize");
+        assert_eq!(stopped["stop_reason"], "transport-failures");
+        assert_eq!(
+            stopped["stop_reason"],
+            JevStopReason::TransportFailures.as_str()
+        );
     }
 
     fn row(id: &str, predicted: &str, hit: bool, latency: u64, candidates: usize) -> InputResult {
@@ -2200,6 +2760,7 @@ mod tests {
                 skipped_missing_input: 0,
                 jev_live: None,
                 discovery_terms: None,
+                candidate_normalization: None,
             },
             reproducibility: Reproducibility {
                 kaseifu_commit: "test".to_string(),
@@ -2293,6 +2854,61 @@ mod tests {
         );
     }
 
+    /// Issue #51: the sanitized variant records its own constraint line and its
+    /// own information source, and both body variants keep the report shape (the
+    /// same five constraint lines, the same fields) that the first one had.
+    #[test]
+    fn the_sanitized_body_variant_records_its_own_source_and_constraint() {
+        let fixed: Vec<String> = CONSTRAINT_LINES
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let sanitized = constraints_for(Some(DiscoveryTermSource::BodySanitized));
+        assert_eq!(sanitized.len(), 5);
+        assert_eq!(
+            sanitized[4],
+            super::super::systems::KASEIFU_BODY_SANITIZED_CONSTRAINT
+        );
+        assert!(sanitized[4].contains("sanitized document body"));
+        assert_eq!(
+            constraints_for(Some(DiscoveryTermSource::Body)),
+            {
+                let mut lines = fixed.clone();
+                lines[4] = super::super::systems::KASEIFU_BODY_CONSTRAINT.to_string();
+                lines
+            },
+            "the first body rule keeps the line it had"
+        );
+        assert_eq!(constraints_for(None), fixed);
+        assert_eq!(
+            constraints_for(Some(DiscoveryTermSource::Metadata)),
+            fixed,
+            "the explicit product default is byte-identical to the default path"
+        );
+
+        let source =
+            information_source_for(System::Kaseifu, Some(DiscoveryTermSource::BodySanitized));
+        assert_eq!(
+            source,
+            super::super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE
+        );
+        assert!(source.contains("sanitized"));
+        assert_eq!(
+            information_source_for(System::Kaseifu, Some(DiscoveryTermSource::Body)),
+            super::super::systems::KASEIFU_BODY_INFORMATION_SOURCE
+        );
+        assert_eq!(
+            information_source_for(System::Kaseifu, None),
+            System::Kaseifu.information_source(),
+            "the product default path is untouched"
+        );
+        assert_eq!(
+            information_source_for(System::Bm25, Some(DiscoveryTermSource::BodySanitized)),
+            System::Bm25.information_source(),
+            "a term source only ever describes the kaseifu system"
+        );
+    }
+
     #[test]
     fn constraints_are_recorded_in_every_report() {
         let report = sample_report("kaseifu", 0.0);
@@ -2383,5 +2999,61 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("not ready"), "{error}");
+    }
+
+    /// Issue #33: a preflight that covers no request is not coverage of a
+    /// non-empty manifest, even when the plan currently has nothing eligible
+    /// either. It used to pass because `0 == 0`.
+    #[test]
+    fn a_zero_request_preflight_does_not_cover_a_non_empty_manifest() {
+        let preflight = JevDryRunManifest {
+            system: System::Jev.as_str().to_string(),
+            model: "jev-latest".to_string(),
+            include_body: true,
+            d2d_manifest_sha256: "0".repeat(64),
+            candidates_sha256: "0".repeat(64),
+            requests: 0,
+            total_bytes: 0,
+            token_upper_bound: 0,
+            estimated_spend_usd: 0.0,
+            payloads: Vec::new(),
+        };
+        let error = verify_preflight_coverage(&preflight, 0, 32)
+            .expect_err("zero requests is not coverage of a 32-input manifest");
+        assert!(
+            error.to_string().contains("covers no request(s)"),
+            "{error}"
+        );
+        // An empty manifest has nothing to cover, so the count check is what
+        // answers there; the refusal for a plan with no eligible input is
+        // `JevNothingEligible`, not a coverage claim.
+        assert!(verify_preflight_coverage(&preflight, 0, 0).is_ok());
+    }
+
+    /// Issue #33: the refusal names the reason and stays aggregate — counts
+    /// only, never a document id.
+    #[test]
+    fn the_nothing_eligible_refusal_names_the_reason_in_aggregate_terms() {
+        let no_candidates = JevNothingEligible {
+            manifest_inputs: 4,
+            without_source: 0,
+            without_candidates: 4,
+        };
+        let text = no_candidates.to_string();
+        assert!(text.contains("no input has a candidate set"), "{text}");
+        assert!(text.contains("0 of 4 manifest input(s) eligible"), "{text}");
+
+        let no_source = JevNothingEligible {
+            manifest_inputs: 2,
+            without_source: 2,
+            without_candidates: 0,
+        };
+        assert_eq!(
+            no_source.reason(),
+            "no manifest input has a file in the corpus"
+        );
+
+        let empty = JevNothingEligible::default();
+        assert_eq!(empty.reason(), "the D2D manifest has no inputs");
     }
 }

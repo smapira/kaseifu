@@ -6,6 +6,7 @@ use std::path::PathBuf;
 // Internal functions have placeholder mode disabled for now
 mod candidates;
 mod destinations;
+mod scope;
 mod scoring;
 mod search_terms;
 mod similarity;
@@ -16,6 +17,7 @@ pub use candidates::{
     aggregate_by_directory_with_shape, breakdown_line,
 };
 pub use destinations::is_excluded_destination;
+pub use scope::{resolve_scope, resolve_scope_with};
 pub use scoring::{
     DirectoryShape, adjust_for_shape, aggregate_directory_score, depth_below_home, extension_match,
     filename_similarity, normalize_name, score_file, token_jaccard,
@@ -80,9 +82,16 @@ fn directory_shape(target_extension: Option<&str>) -> DirectoryShape {
 ///
 /// The prior is not mixed into a Spotlight score: it carries score 0.0, no
 /// evidence rows and `origin: prior`, and its reason says which standard folder
-/// it is. That is the honest shape for "the index knows nothing about this file,
-/// but a PDF belongs in `~/Documents`" (issue #18), and it is what makes an
-/// unindexed file negotiable at all on a machine without Spotlight.
+/// it is and that the file's own extension put it there. That is the honest
+/// shape for "the index knows nothing about this file, but a PDF belongs in
+/// `~/Documents`" (issue #18), and it is what makes an unindexed file
+/// negotiable at all on a machine without Spotlight.
+///
+/// The reason is written for a reader that has to choose between this folder and
+/// the ranked ones (issue #24): it names the type the folder answers for
+/// (`type default for png`) instead of the internal word `prior`, so the
+/// difference between "the operating system puts PNGs here" and "the index
+/// found related files here" survives into the classifier payload.
 ///
 /// Nothing is added when the type maps to no standard folder, when the folder
 /// does not exist, when it is already a candidate, when it is on the
@@ -102,6 +111,16 @@ pub fn add_standard_dir_priors(
     let Some(kind) = extension.and_then(user_dirs::kind_for_extension) else {
         return;
     };
+    // The kind came from the extension, so it exists; the label is still the
+    // spelled-as-written form (`png`, `.PNG` and ` Png ` are one type).
+    let shown_extension = extension
+        .map(|extension| {
+            extension
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
     if candidates.len() >= MAX_CANDIDATE_DESTINATIONS {
         return;
     }
@@ -123,7 +142,11 @@ pub fn add_standard_dir_priors(
         path: directory.clone(),
         score: 0.0,
         evidence_count: 0,
-        reasons: vec![format!("standard folder for {} (prior)", kind.label())],
+        reasons: vec![format!(
+            "standard folder for {} (type default for {})",
+            kind.label(),
+            shown_extension
+        )],
         origin: CandidateOrigin::Prior,
     });
 }

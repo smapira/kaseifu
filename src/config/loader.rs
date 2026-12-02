@@ -27,6 +27,8 @@ pub struct UserConfig {
     pub operations: OperationsSection,
     /// Image metadata and privacy section (v3.2).
     pub metadata: MetadataSection,
+    /// Discovery scope section (issue #23).
+    pub discovery: DiscoverySection,
 }
 
 /// `[jev]` section of the user configuration.
@@ -137,6 +139,23 @@ pub struct MetadataWeatherSection {
     pub enabled: Option<bool>,
 }
 
+/// `[discovery]` section of the user configuration (issue #23).
+///
+/// The scope is where Discovery *searches* for candidate folders. It is not
+/// what `watch` watches: `--path` names the watched directories, and a watched
+/// run searches this scope while it monitors exactly those paths. Empty (the
+/// default) means the home directory, exactly as before the key existed.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoverySection {
+    /// Directories to search instead of the home directory.
+    ///
+    /// Another volume is searched only when it is named here (or with
+    /// `--roots` on the command line); nothing is scanned implicitly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<PathBuf>,
+}
+
 /// Load the user configuration from its standard location.
 ///
 /// A missing file is not an error: it yields an empty configuration and the
@@ -179,6 +198,34 @@ pub fn validate(config: &UserConfig) -> Result<()> {
         "classifier.thresholds.review_confidence",
         config.classifier.thresholds.review_confidence,
     )?;
+    validate_roots(&config.discovery.roots)?;
+    Ok(())
+}
+
+fn validate_roots(roots: &[PathBuf]) -> Result<()> {
+    for root in roots {
+        validate_root_value(root)?;
+    }
+    Ok(())
+}
+
+/// Check one discovery root (shared by the loader and `config set`).
+///
+/// The value is persistent configuration, so it must be absolute: a relative
+/// path would be resolved against whatever directory the next command happens
+/// to run in, which is not a setting anyone can reason about. Whether the
+/// directory exists is a runtime question (an external volume is often not
+/// mounted), so a missing directory is never a loading error.
+pub fn validate_root_value(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() {
+        anyhow::bail!("invalid discovery.roots (a root must not be empty)");
+    }
+    if !root.is_absolute() {
+        anyhow::bail!(
+            "invalid discovery.roots `{}` (expected an absolute path)",
+            root.display()
+        );
+    }
     Ok(())
 }
 
@@ -338,6 +385,7 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "metadata.privacy.send_capture_time_to_jev",
     "metadata.privacy.send_gps_to_jev",
     "metadata.weather.enabled",
+    "discovery.roots",
     "language",
 ];
 
@@ -387,9 +435,30 @@ pub fn apply_setting(config: &mut UserConfig, key: &str, value: &str) -> Result<
 /// the `_` arm delegates here instead of growing the main match.
 fn apply_other_setting(config: &mut UserConfig, key: &str, value: &str) -> Result<()> {
     match key {
+        "discovery.roots" => set_roots(&mut config.discovery.roots, value),
         "language" => set_language(&mut config.language, value),
         _ => reject_unknown_key(key),
     }
+}
+
+/// `discovery.roots` takes one directory or a comma-separated list of them.
+///
+/// `config set` replaces a setting rather than merging into it, like every
+/// other key, and an empty value clears the list - the only way back to "no
+/// configured scope" without editing the file. A directory whose own name
+/// contains a comma is written into the file by hand.
+fn set_roots(slot: &mut Vec<PathBuf>, value: &str) -> Result<()> {
+    let roots: Vec<PathBuf> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    for root in &roots {
+        validate_root_value(root)?;
+    }
+    *slot = roots;
+    Ok(())
 }
 
 fn set_endpoint(slot: &mut Option<String>, value: &str) -> Result<()> {

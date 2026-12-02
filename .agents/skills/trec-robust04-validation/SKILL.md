@@ -35,6 +35,59 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
 - Check current guest capacity and readiness before running. If the guest cannot safely hold the required scatter/index data or fails the gate, stop and report the blocker; do not switch to the host. Never resize or reconfigure the VM, move data, delete data, rebuild/reset the index, or clean up storage without explicit authorization for that exact operation.
 - Read current benchmark readiness records (including issues #44 and #46 when available), but verify their time-sensitive measurements in the guest before relying on them.
 
+## Guest environment findings (2026-12-02; observations, not authorization)
+
+- The runbook's expected `~/Documents/kaseifu-benchmark` was absent in the
+  current `spotlight-test` guest. The TREC workspace is instead under
+  `~/kaseifu-tart-benchmark`, with `bin/kaseifu-bench` version 0.16.0 and a
+  guest-local APFS sparse image `volumes/TartTrecDiscovery.sparseimage`.
+- The data image's APFS volume label is `TartTrecDiscovery`. Scatter manifests
+  record roots under `/Volumes/TartTrecDiscovery/...`; mount the image at that
+  exact label/path when checking it. Attaching it at another mount path makes
+  `verify-scatter` report every manifest path missing. That is a path mismatch,
+  not evidence of deletion.
+- There is a second image, `tart-trec-index.sparseimage`, with an APFS volume
+  named `TartTrecIndex` (12.7 GB virtual; 3.4 GB used; about 8.6 GiB available
+  when read-only mounted). It was also unmounted at the first check. Its
+  read-only mount contains `.Spotlight-V100`, has no `.metadata_never_index`
+  marker, but `mdutil -s` still reports indexing disabled. Do not infer the
+  reason or enable indexing without authorization.
+- A read-only inventory of the image found the D2D manifest, the root
+  `workspace/scattered` tree, and `cond-B`, `cond-C`, and `cond-D` workspaces.
+  Each scatter manifest lists 528,155 files. A metadata-only check of five
+  evenly spaced manifest entries per condition found all 5 paths present with
+  recorded sizes matching. This is a sample, not a full integrity verification.
+- Full `verify-scatter` at the recorded mount path did not finish within six
+  minutes. A repeat of the same full scan was stopped after about two minutes to
+  avoid repeating the expensive I/O without new evidence. Do not claim the full
+  scatters are verified. No corpus file, manifest, run, or index was modified in
+  this investigation.
+- At the same snapshot, the guest Data volume had 10 GiB available; the data
+  image had a 48.3 GB virtual capacity, 21.0 GB in use and 27.3 GB available.
+  Spotlight indexing reported disabled on the Data, data-image and index-image
+  volumes, and a 5-sample `check-index` attempt did not finish. No
+  `.metadata_never_index` marker was present at the Data-volume root, `/Volumes`,
+  or either image-volume root; the cause of the disabled indexing is unknown.
+  `src/benchmark/gate.rs::check_index` currently reads `mdutil` status for `/`
+  and `/System/Volumes/Data`, not for the workspace scatter root, and prefers
+  the `/` result. In this guest `/` reports enabled while Data and both TREC
+  image volumes report disabled, so `IndexReport.indexing_enabled` can say
+  `true` without describing the corpus volume. With this image-based layout,
+  also query `mdutil -s /Volumes/TartTrecDiscovery` and rely on the actual scoped
+  `mdfind` probes for readiness.
+  Treat the index gate as blocked; do not start an index-dependent run or
+  rebuild/enable indexing without the required owner authorization. Read-only
+  checks of the guest's available zsh history found no `mdutil` commands; a
+  seven-day unified-log query for the `mdutil` process contained no recognizable
+  `-i on`, `-i off`, or `-E` action. This does not prove the cause or who changed
+  the state. The earlier #46 capacity calculation and the 2026-11-30
+  volume-expansion authorization remain unresolved; the presence of
+  this image alone does not settle either.
+- The Tart Guest Agent was unavailable, but SSH to the guest worked. No agent
+  installation/configuration was needed or performed. The guest binary's
+  version is known, but its source commit/hash has not been matched to the
+  current worktree; verify identity before any new measurement.
+
 ## Experimental design
 
 - First run a 100-input pilot using the frozen manifest, seed and all four existing conditions: A `docno/flat`, B `docno/uniform`, C `opaque/flat`, D `opaque/uniform`. Reuse valid existing guest artifacts; write new outputs to a distinct, private run location.

@@ -48,7 +48,6 @@ decision is inspectable before it happens, and the move is reversible after.
 |---|---|
 | `kaseifu classify <file>` | Where kaseifu would put this file, with ranked candidates; `--explain` adds confidence, margin and thresholds |
 | `kaseifu inspect <path>` | What kaseifu observes: directory entries, metadata, Spotlight evidence |
-| `kaseifu scan <dir>` | Not implemented yet: prints the directory banner only (`--format json` reports `not-implemented`) |
 | `kaseifu doctor` | Whether this machine is ready (configuration, key, endpoint, Spotlight, journal, completions); `--check-connection` uses the network |
 | `kaseifu label --patterns` | The built-in naming rules and the stored presets |
 | `kaseifu config show` | Effective settings; secrets are never shown |
@@ -72,6 +71,7 @@ kaseifu cluster <dir> --create-dir --execute                # build the named fo
 kaseifu cluster <dir> --create-dir --by-type                # one folder per kind, ignore name tokens
 kaseifu cluster <dir> --to ~/Archive --execute              # everything under one directory
 kaseifu cluster <dir> --create-dir --in-place --execute     # folders inside <dir> instead
+kaseifu cluster <dir> --by-date --execute                     # file each file into its own date folder
 kaseifu cluster <dir> --create-dir --name-source auto        # let the model pick the names (needs a key)
 kaseifu undo                                                # put the last move back
 kaseifu undo --last 3                                       # the last three moves
@@ -90,9 +90,11 @@ only, so the candidate list does not change; the report states what was sent
 (`keywords.sent_to_jev`), and the flag cannot be combined with `--to` or
 `--select`, which never consult Jev. The Spotlight search is scoped to the home
 directory (`mdfind -onlyin <home>`), so a checkout or a system folder cannot
-outrank a home folder; `--roots DIR` (repeatable, on `organize`, `classify` and
-`discover`) searches named directories instead, and an external volume is
-searched only when it is named. When Spotlight has no entry for the file
+outrank a home folder; `--roots DIR` (repeatable, on `organize`, `classify`,
+`discover` and `watch`) searches named directories instead, and an external
+volume is searched only when it is named. `watch` can also take the scope from
+the configuration (`[discovery] roots`), and its precedence is `--roots` >
+`[discovery] roots` > the home directory. When Spotlight has no entry for the file
 yet, the verdict says so (`Index  not indexed yet; candidates may be incomplete`;
 JSON `target_indexed` `true` / `false` / `null`): candidates may be incomplete,
 and the row is a disclosure rather than a failure.
@@ -158,12 +160,22 @@ unrelated one-off files. `--name-source` picks where the names come from: `type`
 (the default; the kind name, no model call, no key) or `auto` / `model` (the
 model when a key resolves, falling back to the type name with the reason).
 `--execute` moves the files as one journal batch; `undo --batch <id>` moves them
-back and removes the folders and parent levels kaseifu created. The text report
+back and removes the folders and parent levels kaseifu created. `--by-date` is
+opt-in and files by date instead: every file goes into `<base>/YYYY/MM/DD`, the
+date being its own modification time (its creation time when that is unusable)
+as a local calendar day, with `<base>` the standard folder for its kind, `--to`,
+or <dir> with `--in-place`. It creates the folders by definition (no
+`--create-dir` needed), reuses an existing date folder instead of making a
+second one, never overwrites a taken name, and files a file with no usable date
+as `undated` and leaves it where it is (`now` is never used). `--by-type`,
+`--min`, `--max`, `--include-folders` and `--name-source auto|model` are refused
+in that mode. Without `--by-date` the command is unchanged. The text report
 is one line per assignment: `destination: OS standard folders (no directory is
 created)` (without `--create-dir`), then either `<type> -> <folder> (<count>
 files, <size>)` or `cluster: <name> (<count> files, <size>)` plus
 `create directory: <path>`, then `<n>. <source> -> <absolute destination>`, then
-`ungrouped:` / `already in the destination:` / `directories left alone:` /
+`undated:` (with `--by-date`) / `ungrouped:` / `already in the destination:` /
+`directories left alone:` /
 `naming:` / `mode:` (or `batch:` followed by `undo reverses the moves`).
 
 ## Repository policy (`.kaseifu.toml`)
@@ -233,6 +245,17 @@ kaseifu watch --path ~/Downloads --format json  # one JSON object per line
 
 Events are filtered, debounced, deduplicated and stability-checked before the
 same flow as `organize` runs.
+
+`--path` names what is watched; the Discovery scope names where the search for
+a candidate folder looks. The scope is `--roots DIR` when given, else
+`[discovery] roots` in the user configuration, else the home directory, and
+the start banner states both. So a permanent extra scope (an external volume, a
+shared folder) needs the configuration key, not a repeated flag:
+
+```sh
+kaseifu config set discovery.roots /Volumes/Archive
+kaseifu watch --path ~/Downloads --roots /Volumes/Archive   # one run only
+```
 
 ## Exit codes
 

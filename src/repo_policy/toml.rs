@@ -24,8 +24,10 @@
 //! text as evidence (issue #41). It is opt-in per rule: a rule without it reads
 //! nothing. Only UTF-8 plain text and Markdown are supported, the value is one
 //! literal string matched case-sensitively, and a format it cannot read makes the
-//! rule miss - never a path-only match. PDF, images, video and OCR are out of
-//! scope for this first implementation.
+//! rule miss - never a path-only match. No media format (PDF, images, audio,
+//! video, office documents) is read at all: issue #42 decided that none is
+//! supported in this release, with the reasons and the reopening conditions in
+//! `documents/plans/dev/20261201d-repo-policy-media-scope.md`.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -61,7 +63,7 @@ pub(super) struct RuleEntry {
     /// zero-I/O behaviour. Only UTF-8 plain text and Markdown are supported, a
     /// format it cannot read makes the rule miss rather than fall back to its
     /// path, and the value is matched literally (no trim, no case folding, no
-    /// Unicode normalisation).
+    /// Unicode normalisation). No media format is read at all (issue #42).
     #[serde(default)]
     pub match_text_contains: Option<String>,
     /// Destination directory relative to the policy root.

@@ -19,6 +19,7 @@ use crate::context::directory::{
 };
 use crate::discovery::is_excluded_destination;
 use crate::storage::history::{OperationHistory, PendingRecord};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -460,13 +461,31 @@ pub fn execute_batch_in(
 ///
 /// The rows are written before the mutation (like any other operation) so an
 /// interrupted run leaves a record instead of an unexplained directory.
+///
+/// A level one batch already recorded is not recorded again: a run that files
+/// several destinations under one batch id (a `cluster` run) can share an
+/// ancestor between two groups (`<base>`, `<base>/2026/11`), and a second row
+/// for the same directory would leave `undo --batch` with a row for a directory
+/// it has already removed.
 fn create_missing_directories(
     batch: &MoveBatch,
     history: &OperationHistory,
     batch_id: &str,
 ) -> Result<Vec<(String, PathBuf)>, RelocateError> {
+    let recorded: BTreeSet<String> = history
+        .created_directories_in_batch(batch_id)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| entry.destination_path)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut creations = Vec::with_capacity(batch.missing_directories.len());
     for directory in &batch.missing_directories {
+        if recorded.contains(&directory.to_string_lossy().to_string()) {
+            continue;
+        }
         let row = history
             .record_directory_creation(directory, Some(batch_id))
             .map_err(|error| RelocateError::History(error.to_string()))?;

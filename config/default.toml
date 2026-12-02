@@ -41,3 +41,10 @@ send_gps_to_jev = false
 
 [metadata.weather]
 enabled = false
+
+[discovery]
+# Where Discovery searches for candidate folders. Empty is the default and
+# means the home directory, which is what every run did before the key
+# existed. `--roots` (per run) wins over this list, and another volume is
+# searched only when it is named here or on the command line (issue #23).
+roots = []

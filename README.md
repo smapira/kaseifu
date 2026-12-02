@@ -144,6 +144,14 @@ match against a file that lives in your home. Pass `--roots DIR` (repeatable)
 to `organize`, `classify` or the diagnostic `discover` to search named
 directories instead - an external volume is searched only when you name it.
 
+`watch` takes the same `--roots`, and it also reads the scope from the
+configuration, so a watched run keeps searching a named directory without
+repeating the flag. The order is always the same: `--roots` on the command
+line, else `[discovery] roots` in the configuration, else your home directory
+(see [Config](#config)). The scope decides only where the *search* looks:
+`watch --path DIR` still monitors exactly the directories it was given, and
+`watch` states both in its start banner.
+
 If a run finds no candidates, the file is probably not indexed yet: run
 `KASEIFU_DEBUG=1 kaseifu classify <file>` to see the search terms and hit
 count, wait for the index, or force an import with `mdimport <file>`.
@@ -384,12 +392,72 @@ cluster: at-screenshot (9 files, 12.4 MB)
 
 `--format json` prints one `cluster` object: `directory`, `destination_mode`
 (`default_dirs` / `to` / `in_place`), `destination_base` (the `--to` directory,
-`null` otherwise), `creates_directory`, `executed`, `groups` (`name` - `null`
-when no folder is created - `kind` (what the files are, `null` when nothing
-names them), `extension` (the type folder), `directory`, `destination_base`,
-`create_directories`, `file_count`, `bytes`, `examples`, `candidates`,
-`name_source`, `assignments`), `ungrouped`, `already_in_destination`,
-`directories_left_alone`, `skipped`, `naming` and, after `--execute`, `batch_id`.
+`null` otherwise), `creates_directory`, `executed`, `by_date`, `groups` (`name`
+- `null` when no folder is created, or when the run files by date - `date` (the
+`YYYY/MM/DD` bucket, `null` outside `--by-date`) `kind` (what the files are,
+`null` when nothing names them), `extension` (the type folder), `directory`,
+`destination_base`, `create_directories`, `file_count`, `bytes`, `examples`,
+`candidates`, `name_source`, `assignments`), `ungrouped`, `undated`,
+`already_in_destination`, `directories_left_alone`, `skipped`, `naming` and,
+after `--execute`, `batch_id`. `by_date`, `date` and `undated` are additive: a
+run without `--by-date` prints them as `false`, `null` and `[]`, and every other
+key keeps the meaning it had.
+
+`--by-date` is an opt-in third mode: instead of grouping by name tokens and
+type, it files every member into a folder named by its own date.
+
+```bash
+kaseifu cluster ~/Downloads --by-date                    # preview the date tree
+kaseifu cluster ~/Downloads --by-date --execute          # build it and move
+kaseifu cluster ~/Desktop/misc --by-date --to ~/Archive  # one tree instead of two
+kaseifu cluster ~/Desktop/misc --by-date --in-place      # the tree inside misc
+```
+
+The folder is `YYYY/MM/DD`, zero-padded and nested (`2026/11/09`), so a year or
+a month view is free and every listing is chronological. `<base>` follows the
+same rules as the other modes: the standard folder for the file's kind by
+default (`~/Pictures/2026/11/09` for a photo, `~/Documents/2026/11/09` for a
+note - one date can therefore name one folder per kind), `--to <base>` for one
+tree, `--in-place` for the scanned directory itself.
+
+**The date is the file's own, and it is never guessed.** The modification time
+answers first, the creation time when that is unusable, and the calendar day is
+taken in your local time zone at the moment the run happens (a photo taken at
+00:30 lands on the day you remember, not the UTC one). Both are filesystem
+dates: `cluster` runs offline, so EXIF capture times, a video's recording time
+and dates found in a document's text are not consulted - run `rename` on files
+whose capture time matters. A file with no usable date (unreadable metadata, or
+a timestamp on 1970-01-01, which is the "the clock was never set" sentinel) is
+left where it is and reported as `undated`; `now` is never used, because a
+guessed date is a wrong destination and would differ between two runs.
+
+The mode builds folders by definition, so it does not need `--create-dir`
+(passing it changes nothing). It reuses an existing date folder instead of
+making a second one, never overwrites a name that is already taken, refuses a
+regular file where a date folder has to go, and files the moves as one journal
+batch, so `undo --batch <id>` puts every file back and removes only the folders
+that run created and only while they are empty. `--recursive` works as usual
+(the tree stays rooted at the base, so a second run finds the files where it
+would put them and reports them as `already in the destination`, including with
+`--in-place`). `--by-type`, `--min`, `--max`, `--include-folders` and
+`--name-source auto|model` describe a grouping this mode does not do and are
+refused rather than silently ignored. Without `--by-date`, `cluster` is exactly
+as it was: same preview, same JSON keys, same destinations, same journal rows.
+
+The block for one date is the folder, its absolute path, the levels to create
+and the numbered moves:
+
+```text
+2026/11/09 -> /Users/me/Pictures/2026/11/09 (2 files, 12.4 MB)
+  examples: IMG_8478.png, IMG_8479.png
+  create directory: /Users/me/Pictures/2026/11/09 (with 2 parent folders)
+1. /Users/me/Desktop/misc/IMG_8478.png -> /Users/me/Pictures/2026/11/09/IMG_8478.png
+2. /Users/me/Desktop/misc/IMG_8479.png -> /Users/me/Pictures/2026/11/09/IMG_8479.png
+undated: 1 files
+  - /Users/me/Desktop/misc/README (left in place: no usable date)
+naming: date (YYYY/MM/DD from each file's modified date, local time)
+mode: dry-run (nothing moved; pass --execute to file these groups)
+```
 
 ### Choose the destination yourself
 
@@ -647,8 +715,7 @@ Behaviour worth knowing:
   `status`, `target`, `proposals`, `conflicts`, `held`, `noop`, `truncated`,
   `applied`, `undo_last` and `items`, where each item reuses the single-target
   key names. `undo --format json` prints one object (`restored`, `failures`,
-  `status`, `pending_warning`); `scan --format json` prints one object with
-  `status: not-implemented`. `watch --format json` prints one JSON object per
+  `status`, `pending_warning`). `watch --format json` prints one JSON object per
   line (the stream never ends, so there is no wrapping array). JSON goes to
   stdout and diagnostics to stderr, so piping stdout through a JSON parser
   never sees warning text.
@@ -738,11 +805,36 @@ kaseifu config show
 kaseifu config set jev.model jev-latest
 kaseifu config set jev.endpoint [REDACTED]
 kaseifu config set language ja
+kaseifu config set discovery.roots /Volumes/Archive
+kaseifu config set discovery.roots "/Volumes/Archive,/Users/shared"
+kaseifu config set discovery.roots ""        # back to the home directory
 ```
 
 The rename response language defaults to English (`en`). Set it to another
 language tag (for example `ja`) with `kaseifu config set language <tag>`;
 `kaseifu config show` prints the effective value.
+
+`[discovery] roots` is the persistent Discovery scope. `watch` searches those
+directories instead of your home directory, which is how an external volume or
+a shared folder becomes a permanent part of the search without a flag. The
+value is one absolute directory or a comma-separated list of them, an empty
+value clears it, and a directory that does not exist is not an error (an
+external volume is often not mounted). Precedence, highest first:
+
+1. `--roots DIR` on the `watch` command line (this run only)
+2. `[discovery] roots` in `~/Library/Application Support/kaseifu/config.toml`
+3. your home directory (the default; nothing changes when the key is unset)
+
+Another volume is never searched unless it is named here or on the command
+line. `organize`, `classify`, `select` and the diagnostic `discover` keep
+taking `--roots` for a single run, and their default scope is unchanged.
+
+A hand-written file uses the same shape:
+
+```toml
+[discovery]
+roots = ["/Volumes/Archive", "/Users/shared"]
+```
 
 ### Doctor
 
@@ -1070,7 +1162,11 @@ the guest index was rebuilt: BM25, TF-IDF and Random produced byte-identical
 candidate sets on all four conditions, Spotlight stayed within its ±0.02
 ordering noise, and Kaseifu Discovery's coverage fell from 0.24 with `DOCNO`
 names to 0.00 with opaque names (Hit@1 was 0.00 in every condition). Jev and the
-same-candidate comparison were measured on A and B only. The table below is a
+same-candidate comparison were measured on A and B only. Two qualifications are
+recorded in that report and not resolved here: the guest volume expansion the
+B–D work relied on is an open authorization question (section 3.1), and the C/D
+Jev and same-candidate cells are blocked with a named missing prerequisite, not
+merely unmeasured (section 9). The table below is a
 condition-A result, not an A–D average. See the
 [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
 for the gates, the per-K comparison, the B–D compact table and the measured

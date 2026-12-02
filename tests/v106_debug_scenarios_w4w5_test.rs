@@ -521,7 +521,9 @@ fn w5_c02_c06_version_success_and_usage_exit_codes() {
     let (dir, home) = cli_fixture("c-codes");
     let version = run(&dir, &home, &["--version"]);
     assert!(version.status.success());
-    let missing = run(&dir, &home, &["scan"]);
+    // A missing required argument is usage (the removed `scan` no longer serves
+    // as the example: it is an unknown subcommand now, pinned in `v099`).
+    let missing = run(&dir, &home, &["inspect"]);
     assert_eq!(missing.status.code(), Some(2), "missing arg is usage");
     let unknown = run(&dir, &home, &["bogus-cmd"]);
     assert_eq!(unknown.status.code(), Some(2), "unknown command is usage");
@@ -538,10 +540,24 @@ fn w5_c07_help_and_json_stay_on_stdout_errors_on_stderr() {
     assert!(help.status.success());
     assert!(!stdout_of(&help).is_empty());
     assert!(stderr_of(&help).is_empty(), "help writes no diagnostics");
-    let scan = run(&dir, &home, &["--format", "json", "scan", "/tmp"]);
-    assert!(scan.status.success());
-    assert!(stderr_of(&scan).is_empty(), "JSON stdout stays clean");
-    serde_json::from_str::<serde_json::Value>(stdout_of(&scan).trim()).expect("parses");
+    let json = run(&dir, &home, &["--format", "json", "undo"]);
+    assert!(json.status.success());
+    assert!(stderr_of(&json).is_empty(), "JSON stdout stays clean");
+    serde_json::from_str::<serde_json::Value>(stdout_of(&json).trim()).expect("parses");
+    // The removed `scan` (issue #49) prints nothing on stdout: the rejection
+    // goes to stderr as a usage error.
+    let removed = run(&dir, &home, &["--format", "json", "scan", "/tmp"]);
+    assert_eq!(
+        removed.status.code(),
+        Some(2),
+        "unknown subcommand is usage"
+    );
+    assert!(stdout_of(&removed).is_empty(), "no placeholder document");
+    assert!(
+        stderr_of(&removed).contains("unrecognized subcommand 'scan'"),
+        "stderr: {}",
+        stderr_of(&removed)
+    );
 }
 
 // ---------------------------------------------------------------------------

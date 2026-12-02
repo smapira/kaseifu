@@ -1,11 +1,47 @@
-# Should a rule match what a file is *about*, not only its path? - waiting for the user
+# Should a rule match what a file is *about*, not only its path? - done
 
-- status: waiting-user
+- status: done (resolved 2026-12-01; the file stays in this folder because issue
+  #16 links to this path)
 - opened: 2026-11-01 (raised by issue [#13](https://github.com/smapira/kaseifu/issues/13))
-- github: [#16](https://github.com/smapira/kaseifu/issues/16) (reported 2026-11-01; the discussion and the decision live there)
-- milestone: M5 - user/external blockers (the decision is the user's)
-- next owner: user
-- blocker: a product decision, not a technical one
+- completed: 2026-12-01 - the file's own body shipped as issue
+  [#41](https://github.com/smapira/kaseifu/issues/41), and sibling-file evidence
+  is decided out of scope in
+  `documents/plans/dev/20261201c-repo-policy-sibling-evidence.md`
+- github: [#16](https://github.com/smapira/kaseifu/issues/16) (reported
+  2026-11-01; it stays open as the decision record, and GitHub issues are
+  canonical)
+- milestone: M5 - user/external blockers (moved to none: the decision landed on
+  2026-12-01, so what remains is repository records rather than a user blocker)
+- next owner: none (the owner may close #16, or ask for the sibling question to
+  be revisited under the four conditions in the decision record)
+- blocker: none
+
+## Resolution (2026-12-01)
+
+Everything below this section is the 2026-11-01 assessment, kept as written.
+It is not the plan that was followed, and its cost estimate no longer describes
+what kaseifu does.
+
+- **The body half shipped as #41** (2026-11-28): an opt-in per-rule field
+  `match_text_contains` holding one literal, case-sensitive string, AND-ed with
+  the path conditions, reading the candidate file's own text only - UTF-8
+  plain text and Markdown, at most 1 MiB, a refused read is a non-match, one
+  read per evaluation, no persistent cache, and no body or snippet in the
+  report. Implementation: `src/repo_policy/mod.rs`; tests:
+  `tests/v125_repo_policy_content_test.rs`. The body text of a PDF or an image
+  is **not** read; that is out of scope in #41 and is tracked by #42.
+- **The sibling half is decided no** (this record's successor,
+  `20261201c-repo-policy-sibling-evidence.md`): a rule may use the path and the
+  candidate file's own text, and may not read a sibling file or scan a
+  directory. The reasons are that a sibling is a file the run does not own and
+  the report cannot name, and that a false match would misroute a whole folder
+  from a file the candidate carries no trace of.
+- **Where the 2026-11-01 estimate was too pessimistic**: the option that
+  shipped is opt-in and text-only, so a path-only policy still does zero I/O,
+  and no PDF decode or OCR runs at all.
+- **Where it was too optimistic**: "language" and "NFC" are not questions this
+  field answers - the comparison is a byte-for-byte literal substring, so a
+  needle has to be written the way the file spells it.
 
 ## The question
 
