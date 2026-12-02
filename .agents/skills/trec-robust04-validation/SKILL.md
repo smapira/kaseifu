@@ -88,6 +88,22 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   version is known, but its source commit/hash has not been matched to the
   current worktree; verify identity before any new measurement.
 
+## Current-session authorization (2026-12-02)
+
+- The owner authorized enabling Spotlight indexing on the existing
+  `TartTrecDiscovery` volume, and asked that full scatter verification and a
+  5-sample index check be recorded without asking again before each ordinary
+  step in this investigation. This authorizes only the one volume's indexing
+  state and read-only validation; it does not authorize `mdutil -E`, deleting or
+  replacing data/indexes, moving data, or resizing/reconfiguring the VM.
+- The project runbook says the agent does not run `sudo`. If `mdutil -i on`
+  requires root, stop at that prompt and give the owner the one command to run
+  in the guest; do not retrieve or request a password. Record the command's
+  actual result. Preserve the existing index; do not erase/rebuild it.
+- If available Data-volume headroom approaches the established 3 GiB safety
+  margin, stop indexing and report the exact state. Do not resize or clean up
+  to make room without separate, specific authorization.
+
 ## Experimental design
 
 - First run a 100-input pilot using the frozen manifest, seed and all four existing conditions: A `docno/flat`, B `docno/uniform`, C `opaque/flat`, D `opaque/uniform`. Reuse valid existing guest artifacts; write new outputs to a distinct, private run location.
