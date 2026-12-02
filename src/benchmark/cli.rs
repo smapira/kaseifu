@@ -1156,39 +1156,13 @@ impl Diag {
 }
 
 fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<ExitCode> {
-    // Issue #37: a `--jev-*` flag given to another system is a usage error, not
-    // a flag that is silently ignored. clap cannot condition on the value of
-    // `--system`, so this check runs first, before anything is read.
-    if let Err(message) = reject_jev_flags_for_other_systems(&options) {
-        eprintln!("error: {message}");
-        return Ok(ExitCode::from(2));
-    }
     let diag = Diag::for_format(cli.format);
-    if let Err(error) = validate_discovery_terms(options.system, options.discovery_terms) {
-        diag.say(format!("FAIL discovery-terms: {error}"));
-        return Ok(ExitCode::from(1));
+    if let Some(code) = validate_run_options(&options, diag) {
+        return Ok(code);
     }
-    if let Err(error) = validate_discovery_rank(options.system, options.discovery_rank) {
-        diag.say(format!("FAIL discovery-rank: {error}"));
-        return Ok(ExitCode::from(1));
-    }
-    if let Err(error) = validate_shortlist(
-        options.system,
-        options.shortlist.is_some(),
-        options.jev_candidates.is_some(),
-    ) {
-        diag.say(format!("FAIL shortlist: {error}"));
-        return Ok(ExitCode::from(1));
-    }
-    let shortlist_source = match options.shortlist.as_ref() {
-        Some(path) => match load_shortlist(path) {
-            Ok(source) => Some(source),
-            Err(error) => {
-                diag.say(format!("FAIL shortlist: {error:#}"));
-                return Ok(ExitCode::from(1));
-            }
-        },
-        None => None,
+    let shortlist_source = match load_shortlist_for_run(&options, diag) {
+        Ok(source) => source,
+        Err(code) => return Ok(code),
     };
     let (manifest_path, manifest) = load_manifest_for_run(workspace, cli.format)?;
     let Some(scatter_manifest) = load_scatter_manifest(workspace)? else {
@@ -1201,38 +1175,9 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
     let qrels_path = qrels_path_of(workspace, options.qrels.as_ref());
     let qrels = Qrels::load(&qrels_path)
         .with_context(|| format!("cannot read qrels: {}", qrels_path.display()))?;
-    let requires_gate = options.system.requires_spotlight_gate();
-    let sample_count = if requires_gate {
-        DEFAULT_INDEX_SAMPLES
-    } else {
-        0
-    };
-    let mut gate = check_index(
-        workspace,
-        &scatter_manifest,
-        sample_count,
-        options.timeout_ms,
-    )?;
-    if !requires_gate {
-        gate.ready = false;
-        gate.reasons
-            .push("Spotlight index was not checked for this body-only system".to_string());
-        diag.say(format!(
-            "gate: Spotlight is not required for {} (body-only system)",
-            options.system.as_str()
-        ));
-    }
-    if requires_gate && !gate.ready {
-        diag.say(format!(
-            "FAIL index: refusing to evaluate ({} reason(s))",
-            gate.reasons.len()
-        ));
-        for reason in &gate.reasons {
-            diag.say(format!("  {reason}"));
-        }
-        diag.say("note: results measured against an incomplete index are not results");
+    let Some(gate) = prepare_gate(workspace, &scatter_manifest, &options, diag)? else {
         return Ok(ExitCode::from(1));
-    }
+    };
 
     let search = ScopedSearch::new(scatter_manifest.root.clone(), options.timeout_ms);
     let request = RunRequest {
@@ -1257,18 +1202,121 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
     if options.system == System::Jev {
         return jev_command(cli, &request, &options, diag);
     }
-    let outcome = match shortlist_source.as_ref() {
-        Some(shortlist) => evaluate_with_shortlist(
-            &request,
-            |query, limit| search.search(query, limit),
-            shortlist,
-        )?,
-        None => evaluate(&request, |query, limit| search.search(query, limit))?,
-    };
+    let outcome = run_evaluation(&request, &search, shortlist_source.as_ref())?;
     let (json_path, csv_path) = write_outputs(workspace, &outcome.report, &outcome.rows)?;
     let candidates_path = write_candidates(workspace, &outcome.report, &outcome.rows)?;
     print_run(cli, &outcome, &json_path, &csv_path, &candidates_path, diag);
     Ok(ExitCode::SUCCESS)
+}
+
+/// The usage errors that stop a run before anything is read.
+///
+/// Issue #37: a `--jev-*` flag given to another system is a usage error, not a
+/// flag that is silently ignored. clap cannot condition on the value of
+/// `--system`, so that check runs first.
+fn validate_run_options(options: &RunOptions, diag: Diag) -> Option<ExitCode> {
+    if let Err(message) = reject_jev_flags_for_other_systems(options) {
+        eprintln!("error: {message}");
+        return Some(ExitCode::from(2));
+    }
+    if let Err(error) = validate_discovery_terms(options.system, options.discovery_terms) {
+        diag.say(format!("FAIL discovery-terms: {error}"));
+        return Some(ExitCode::from(1));
+    }
+    if let Err(error) = validate_discovery_rank(options.system, options.discovery_rank) {
+        diag.say(format!("FAIL discovery-rank: {error}"));
+        return Some(ExitCode::from(1));
+    }
+    if let Err(error) = validate_shortlist(
+        options.system,
+        options.shortlist.is_some(),
+        options.jev_candidates.is_some(),
+    ) {
+        diag.say(format!("FAIL shortlist: {error}"));
+        return Some(ExitCode::from(1));
+    }
+    None
+}
+
+/// Reads the `--shortlist` sidecar, if the run has one.
+fn load_shortlist_for_run(
+    options: &RunOptions,
+    diag: Diag,
+) -> std::result::Result<Option<ShortlistSource>, ExitCode> {
+    let Some(path) = options.shortlist.as_ref() else {
+        return Ok(None);
+    };
+    match load_shortlist(path) {
+        Ok(source) => Ok(Some(source)),
+        Err(error) => {
+            diag.say(format!("FAIL shortlist: {error:#}"));
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+/// Checks the Spotlight index and returns the gate the run records.
+///
+/// `None` means the run stops: a gate that was required did not pass, and the
+/// reasons have already been written to the run's channel. A body-only system
+/// never requires the gate, so its report says plainly that the index was not
+/// checked instead of implying that it passed.
+fn prepare_gate(
+    workspace: &Workspace,
+    scatter_manifest: &ScatterManifest,
+    options: &RunOptions,
+    diag: Diag,
+) -> Result<Option<IndexReport>> {
+    let requires_gate = options.system.requires_spotlight_gate();
+    let sample_count = if requires_gate {
+        DEFAULT_INDEX_SAMPLES
+    } else {
+        0
+    };
+    let mut gate = check_index(
+        workspace,
+        scatter_manifest,
+        sample_count,
+        options.timeout_ms,
+    )?;
+    if !requires_gate {
+        gate.ready = false;
+        gate.reasons
+            .push("Spotlight index was not checked for this body-only system".to_string());
+        diag.say(format!(
+            "gate: Spotlight is not required for {} (body-only system)",
+            options.system.as_str()
+        ));
+        return Ok(Some(gate));
+    }
+    if !gate.ready {
+        diag.say(format!(
+            "FAIL index: refusing to evaluate ({} reason(s))",
+            gate.reasons.len()
+        ));
+        for reason in &gate.reasons {
+            diag.say(format!("  {reason}"));
+        }
+        diag.say("note: results measured against an incomplete index are not results");
+        return Ok(None);
+    }
+    Ok(Some(gate))
+}
+
+/// Runs the chosen system, with or without a candidate sidecar.
+fn run_evaluation(
+    request: &RunRequest<'_>,
+    search: &ScopedSearch,
+    shortlist: Option<&ShortlistSource>,
+) -> Result<RunOutcome> {
+    match shortlist {
+        Some(shortlist) => evaluate_with_shortlist(
+            request,
+            |query, limit| search.search(query, limit),
+            shortlist,
+        ),
+        None => evaluate(request, |query, limit| search.search(query, limit)),
+    }
 }
 
 /// `--jev-*` only means something for `--system jev` (issue #37).

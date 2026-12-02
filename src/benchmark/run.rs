@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::gate::IndexReport;
-use super::qrels::{D2dManifest, DatasetInfo, Qrels};
+use super::qrels::{D2dManifest, DatasetInfo, ManifestEntry, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
     Bm25Index, Bm25Params, Corpus, DiscoveryRankOrder, DiscoveryTermSource, DocRef, JevRerank,
@@ -606,105 +606,49 @@ where
         index_bytes: index.index_bytes(),
     });
 
-    let mut rows: Vec<InputResult> = Vec::new();
-    let mut truths: Vec<BTreeSet<String>> = Vec::new();
-    let mut shortlist_sizes: Vec<usize> = Vec::new();
-    let mut shortlist_truth: Vec<bool> = Vec::new();
-    let mut skipped_missing_input = 0usize;
-    let mut inputs_with_empty_terms = 0usize;
-    let mut term_counts: Vec<f64> = Vec::new();
-    // Issue #44: the product path's source is a fact about the run, not a flag,
-    // so it is counted per input and reported once.
-    let mut term_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut normalization = CandidateNormalization::default();
+    let mut tally = EvaluationTally::default();
+    let entry_context = EvaluationContext {
+        request,
+        corpus: &corpus,
+        body_index: &body_index,
+        search: &search,
+        jev,
+        shortlist,
+    };
     for entry in &request.manifest.entries {
-        let Some(path) = corpus
-            .doc_id_of(&entry.source_doc_id)
-            .map(|doc| doc.path.clone())
-        else {
-            skipped_missing_input += 1;
-            continue;
-        };
-        ensure_inside(corpus.root(), &path)?;
-        let truth = ground_truth_set(request.qrels, entry)?;
-        let offered: &[String] = shortlist
-            .and_then(|source| source.candidates.get(&entry.source_doc_id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let canonical = match shortlist {
-            // Issue #32: the same builder the Jev payload uses, and the counts
-            // it returns are what the report records instead of the ids.
-            Some(_) => {
-                let selection = super::systems::select_canonical_candidates(
-                    &corpus,
-                    &entry.source_doc_id,
-                    offered,
-                    FILE_CHOICE_MAX_CANDIDATES,
-                );
-                normalization.record(&selection);
-                Some(canonical_docs(&corpus, &selection.doc_ids))
-            }
-            None => None,
-        };
-        let (prediction, latency_ms) = predict_one(
-            request,
-            &corpus,
-            &body_index,
-            &path,
-            &search,
-            canonical.as_deref(),
-            jev,
-        )?;
-        if request.system == System::Kaseifu {
-            if prediction.terms == 0 {
-                inputs_with_empty_terms += 1;
-            }
-            term_counts.push(prediction.terms as f64);
-            if let Some(source) = prediction.term_source {
-                *term_sources.entry(source.as_str()).or_insert(0) += 1;
-            }
-        }
-        let predicted_doc_id = prediction.doc_id.clone().unwrap_or_default();
-        let hit = prediction_is_hit(&prediction, &truth);
-        if let Some(canonical) = &canonical {
-            shortlist_sizes.push(canonical.len());
-            shortlist_truth.push(canonical.iter().any(|doc| truth.contains(&doc.doc_id)));
-        }
-        rows.push(InputResult {
-            source_doc_id: entry.source_doc_id.clone(),
-            predicted_doc_id,
-            hit,
-            latency_ms,
-            candidate_count: prediction.candidate_count,
-            candidates: prediction.candidates,
-        });
-        truths.push(truth);
+        evaluate_entry(&entry_context, entry, &mut tally)?;
     }
 
-    if rows.is_empty() {
+    if tally.rows.is_empty() {
         anyhow::bail!(
             "nothing to evaluate: no manifest input has a file in the corpus ({} skipped). Scatter the corpus first.",
-            skipped_missing_input
+            tally.skipped_missing_input
         );
     }
 
-    let shortlist_stats =
-        shortlist.map(|source| shortlist_stats(&rows, &shortlist_sizes, &shortlist_truth, source));
-    let recall = recall_at_k(&rows, &truths, request.candidate_k);
+    let shortlist_stats = shortlist.map(|source| {
+        shortlist_stats(
+            &tally.rows,
+            &tally.shortlist_sizes,
+            &tally.shortlist_truth,
+            source,
+        )
+    });
+    let recall = recall_at_k(&tally.rows, &tally.truths, request.candidate_k);
     let mut report = build_report(
         request,
         &corpus,
         &body_index,
-        rows.clone(),
+        tally.rows.clone(),
         ScoreSummary {
             recall,
             shortlist: shortlist_stats,
         },
         RunCounts {
-            skipped_missing_input,
-            inputs_with_empty_terms,
-            term_counts,
-            term_sources,
+            skipped_missing_input: tally.skipped_missing_input,
+            inputs_with_empty_terms: tally.inputs_with_empty_terms,
+            term_counts: tally.term_counts,
+            term_sources: tally.term_sources,
             body_index: body_index_stats,
         },
         Timestamps {
@@ -716,9 +660,141 @@ where
     // same normalization counts as a live Jev run; every other system keeps the
     // field absent (issue #32).
     if shortlist.is_some() {
-        report.diagnostics.candidate_normalization = Some(normalization);
+        report.diagnostics.candidate_normalization = Some(tally.normalization);
     }
-    Ok(RunOutcome { report, rows })
+    Ok(RunOutcome {
+        report,
+        rows: tally.rows,
+    })
+}
+
+/// The per-run values every manifest entry shares. `evaluate_entry` only reads
+/// these and writes into the tally, so the loop body stays a sequence of steps
+/// instead of a nest of conditions.
+struct EvaluationContext<'a, F> {
+    request: &'a RunRequest<'a>,
+    corpus: &'a Corpus,
+    body_index: &'a Option<BodyIndex>,
+    search: &'a F,
+    jev: Option<&'a JevHooks<'a>>,
+    shortlist: Option<&'a ShortlistSource>,
+}
+
+/// Running totals for one evaluation pass. The report is built from these once
+/// every input has been read, so a skipped or missing input costs a counter
+/// rather than a branch in the caller.
+#[derive(Default)]
+struct EvaluationTally {
+    rows: Vec<InputResult>,
+    truths: Vec<BTreeSet<String>>,
+    /// Shortlist sizes and truth flags, in evaluated input order, aligned with
+    /// `rows` for [`shortlist_stats`].
+    shortlist_sizes: Vec<usize>,
+    shortlist_truth: Vec<bool>,
+    skipped_missing_input: usize,
+    inputs_with_empty_terms: usize,
+    term_counts: Vec<f64>,
+    /// Issue #44: the product path's source is a fact about the run, not a
+    /// flag, so it is counted per input and reported once.
+    term_sources: BTreeMap<&'static str, usize>,
+    normalization: CandidateNormalization,
+}
+
+impl EvaluationTally {
+    /// The canonical shortlist for one input, or `None` when the run has no
+    /// `--shortlist` sidecar.
+    ///
+    /// Issue #32: the same builder the Jev payload uses, and the counts it
+    /// returns are what the report records instead of the ids.
+    fn canonical_for<'a>(
+        &mut self,
+        corpus: &'a Corpus,
+        entry: &ManifestEntry,
+        shortlist: Option<&ShortlistSource>,
+    ) -> Option<Vec<&'a DocRef>> {
+        let source = shortlist?;
+        let offered: &[String] = source
+            .candidates
+            .get(&entry.source_doc_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let selection = super::systems::select_canonical_candidates(
+            corpus,
+            &entry.source_doc_id,
+            offered,
+            FILE_CHOICE_MAX_CANDIDATES,
+        );
+        self.normalization.record(&selection);
+        Some(canonical_docs(corpus, &selection.doc_ids))
+    }
+
+    /// Only `--system kaseifu` reports where its query terms came from.
+    fn record_terms(&mut self, prediction: &Prediction) {
+        if prediction.terms == 0 {
+            self.inputs_with_empty_terms += 1;
+        }
+        self.term_counts.push(prediction.terms as f64);
+        if let Some(source) = prediction.term_source {
+            *self.term_sources.entry(source.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    fn record_shortlist(&mut self, canonical: Option<&[&DocRef]>, truth: &BTreeSet<String>) {
+        let Some(canonical) = canonical else {
+            return;
+        };
+        self.shortlist_sizes.push(canonical.len());
+        self.shortlist_truth
+            .push(canonical.iter().any(|doc| truth.contains(&doc.doc_id)));
+    }
+}
+
+/// Score one manifest entry and fold the result into the tally.
+///
+/// An input whose file is missing from the corpus is counted and skipped: a
+/// corpus subset is a supported run, not an error.
+fn evaluate_entry<F>(
+    context: &EvaluationContext<'_, F>,
+    entry: &ManifestEntry,
+    tally: &mut EvaluationTally,
+) -> Result<()>
+where
+    F: Fn(&str, usize) -> Result<Vec<String>>,
+{
+    let Some(path) = context
+        .corpus
+        .doc_id_of(&entry.source_doc_id)
+        .map(|doc| doc.path.clone())
+    else {
+        tally.skipped_missing_input += 1;
+        return Ok(());
+    };
+    ensure_inside(context.corpus.root(), &path)?;
+    let truth = ground_truth_set(context.request.qrels, entry)?;
+    let canonical = tally.canonical_for(context.corpus, entry, context.shortlist);
+    let (prediction, latency_ms) = predict_one(
+        context.request,
+        context.corpus,
+        context.body_index,
+        &path,
+        context.search,
+        canonical.as_deref(),
+        context.jev,
+    )?;
+    if context.request.system == System::Kaseifu {
+        tally.record_terms(&prediction);
+    }
+    tally.record_shortlist(canonical.as_deref(), &truth);
+    tally.rows.push(InputResult {
+        source_doc_id: entry.source_doc_id.clone(),
+        predicted_doc_id: prediction.doc_id.clone().unwrap_or_default(),
+        hit: prediction_is_hit(&prediction, &truth),
+        latency_ms,
+        candidate_count: prediction.candidate_count,
+        candidates: prediction.candidates,
+    });
+    tally.truths.push(truth);
+    Ok(())
 }
 
 /// Aggregate shortlist metrics. `sizes` and `has_truth` are in evaluated
