@@ -146,10 +146,17 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   measurements without repeated confirmation for ordinary steps. The owner also
   confirmed in-thread that the Jev/API terms are settled and directed the Jev
   comparison to proceed. `mdutil -i on` succeeded on that volume; no erase/reset
-  command was used. This does not authorize `mdutil -E`, deleting or replacing
-  data/indexes, moving data, creating a second scattered corpus, or
-  resizing/reconfiguring the VM. The index-size series was used instead of a new
-  scatter for that reason.
+  command was used. The index-size series was used while a second scatter was
+  still unauthorized.
+- **Later on 2026-12-02 the owner directed every remaining open measurement to
+  proceed without further confirmation.** That replaces the earlier "no second
+  scatter" restriction for the #44 corpus-size series: creating one new
+  subset scattered corpus inside the guest, with its own Spotlight index, is now
+  authorized, as are the `body-sanitized` 100-input runs on A–D and the #47
+  V2–V4 variants. Write new scatters, indexes and runs to new private roots and
+  never overwrite the existing A–D data. `mdutil -E`, deleting or replacing
+  existing scatters/indexes/runs, moving data, and resizing or reconfiguring the
+  VM remain unauthorized.
 - The project runbook says the agent does not run `sudo`; if a future command
   requires root, give the owner the one command to run in the guest instead of
   retrieving or requesting a password.
