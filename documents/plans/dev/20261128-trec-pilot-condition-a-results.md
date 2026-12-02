@@ -1953,3 +1953,197 @@ cargo test --lib benchmark            # 132 passed
 cargo fmt --all -- --check            # clean
 cargo clippy --all-targets -- -D warnings   # clean
 ```
+
+## 17. Issue #44: the product-default Discovery measurement on A–D (2026-12-02, third round)
+
+This section closes the last open measurement of issue #44's "Metrics, validity
+checks and reproducibility" section: the *query-term counts of the product
+default*. `diagnostics.discovery_terms` used to be written only for an explicit
+`--discovery-terms` run, so a `--system kaseifu` run with no flag recorded no
+term count (14.10, and `20261202b` section 5 item 3). The benchmark now records
+the block for every Kaseifu Discovery run, with the source the run actually
+used, and this section records the first measurement of that default on A–D.
+Sections 15 and 16 stand as written; nothing here restates or reinterprets
+them.
+
+### 17.1 What changed, and the identity of the measurement
+
+The code change is benchmark-only; no product behaviour changes.
+
+- `src/benchmark/systems.rs` records the term source on the prediction
+  (`Prediction::term_source`), taken from `crate::discovery::query_terms` — the
+  same function the product pipeline calls. A pinned `--discovery-terms` variant
+  records none, because its one rule is already named by the request.
+- `src/benchmark/run.rs` writes `diagnostics.discovery_terms` for every Kaseifu
+  Discovery run. A pinned run still names its rule (`metadata`, `body`, …). The
+  product path names the source its evaluated inputs took: `body`,
+  `name-and-metadata`, or `body+name-and-metadata` when the fallback split them.
+  The term distribution and `inputs_with_empty_terms` are the fields the
+  explicit runs already recorded.
+- Every other system writes no block, so its report is unchanged; `bm25` was
+  checked in the tests. Old reports still parse because the field is optional.
+
+| Item | Value |
+|---|---|
+| Worktree commit | `378d588e98effee1499219457169d9f65737b9e6`, with the change above **uncommitted** in the working tree when the binary was built |
+| Binary | `kaseifu-bench` 0.16.0, SHA-256 `23831e7535469de2155292f992b969903a2eaed2928142db142623d38360c7db`, installed as `kaseifu-bench.20261202f-378d588b` |
+| Guest | macOS 26.6.2 (25G83), arm64, 4 vCPU, 8 GiB |
+| D2D manifest | 100 entries, internal hash `802e5031ca05591c14e3b58a895b1890f997e6a3308f017db46742264f3f6d6a`, seed 42, `splitmix64-ranked-selection-v1` |
+| Run | `--system kaseifu`, no `--discovery-terms`, no `--discovery-rank`, `--candidate-k 100` |
+
+One manifest copy per run root, all four with SHA-256
+`395c0966d624819f360eea8d979f18b4daa5364ae6587bf679603c878473e64b`. The guest
+has no source checkout, so `reproducibility.kaseifu_commit` is empty in these
+reports, as in section 15; the binary hash plus the commit above is the
+identity. `run --help` on the installed file was checked before the first run.
+
+### 17.2 Gates, scoped counts, and the incomplete condition-A index
+
+The image was attached at exactly `/Volumes/TartTrecDiscovery` (volume label
+`TartTrecDiscovery`, APFS, writable, 11 GiB available on both the volume and
+`/System/Volumes/Data`, direct `mdutil -s` enabled on the volume, disabled on
+`/System/Volumes/Data`). No benchmark or `mdimport` process was running before
+any step (`pgrep -fl kaseifu-bench` empty before each, recorded below).
+
+| Gate | A | B | C | D |
+|---|---:|---:|---:|---:|
+| `check-index --samples 100 --timeout-ms 30000` ready | true | true | true | true |
+| Documents reported | 528,155 | 528,155 | 528,155 | 528,155 |
+| Name probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Content probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Reasons | 0 | 0 | 0 | 0 |
+| Checked at (UTC) | 18:38:09 | 18:41:49 | 18:45:28 | 18:49:31 |
+| `mdfind` scoped `kMDItemFSName == "*.txt"` paths | **521,729** | 528,155 | 528,155 | 528,155 |
+
+Each gate reports the scope it probed and each matched its condition's root.
+Every run then re-checks 5 samples internally before evaluating (5/5 name, 5/5
+content in all four reports), so each row above is backed by two independent
+gates on the same state.
+
+**Condition A's index is still incomplete** (15.9): 6,426 of 528,155 path
+entries are orphaned, so the scoped `mdfind` count is 521,729. It was not
+repaired; `mdutil -E` remains unauthorized.
+
+What that does and does not affect in this section:
+
+- **Not affected:** readiness, the reported document count (528,155), the
+  100-sample name and content probes, and the run's own 5-sample gate. B, C and
+  D return 528,155 paths with no loss.
+- **Affected:** A's candidate sets are drawn from an index that is missing those
+  entries, so A's candidate counts, and any hit that depended on an orphaned
+  entry, are a **lower bound**. A is comparable with the post-loss A rows in
+  15.3, not with the pre-loss A rows in 14.3–14.4. None of the four conditions
+  changed state during this round; no index was rebuilt and no scatter was
+  written.
+
+### 17.3 Result
+
+All four runs used the full 100-input frozen manifest, seed 42, `K = 100`, each
+condition's own corpus and index, and one new private run root per condition.
+Every run recorded `skipped_missing_input=0`, 0 errors, 0 timeouts, and a search
+scope equal to that condition's scattered root. Runs were serial; no other
+benchmark process existed at any start or end check.
+
+| Condition | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero cand | Terms mean / median / p95 | Term source | Empty queries | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|---:|---:|
+| A | 0.14 | 0.16 | 0.16 | 0.17 | 0.17 | 0.17 | 0.25 | 75 | 20.0 / 20 / 20 | `body` | 0 | 296.67 / 269 / 467 | 137.42 | 343,048,192 B |
+| B | 0.12 | 0.16 | 0.16 | 0.17 | 0.17 | 0.17 | 0.25 | 75 | 20.0 / 20 / 20 | `body` | 0 | 297.71 / 279 / 426 | 116.63 | 482,459,648 B |
+| C | 0.13 | 0.16 | 0.16 | 0.17 | 0.17 | 0.17 | 0.25 | 75 | 20.0 / 20 / 20 | `body` | 0 | 284.69 / 269 / 394 | 100.49 | 458,145,792 B |
+| D | 0.13 | 0.16 | 0.17 | 0.17 | 0.17 | 0.17 | 0.25 | 75 | 20.0 / 20 / 20 | `body` | 0 | 308.05 / 303 / 401 | 114.33 | 471,629,824 B |
+
+Denominator: **100 evaluated inputs per row**, 0 skipped, 0 errors, 0 timeouts.
+`Coverage` is the share of inputs with at least one candidate (25/100), equal to
+1 − `no_result_rate`; `Zero cand` is `diagnostics.inputs_with_zero_candidates`.
+`Terms` is `diagnostics.discovery_terms.terms`; `Empty queries` is its
+`inputs_with_empty_terms`, identical to the run-level count. Candidate counts
+were mean 2.11 / max 48 on A and B and mean 2.11 / max 49 on C and D. Wall time
+and max RSS come from `/usr/bin/time -l` around the whole command, so they
+include the run's own 5-sample gate; they are single runs on a 4-vCPU VM, not a
+latency series.
+
+**The block the default path now records** (condition A shown; B, C and D are
+identical in shape):
+
+```json
+"discovery_terms": {
+  "source": "body",
+  "terms": { "mean": 20.0, "median": 20.0, "p95": 20.0, "max": 20.0 },
+  "inputs_with_empty_terms": 0
+}
+```
+
+### 17.4 Reading the numbers
+
+- **The fallback never fired on this corpus.** The recorded source is `body` on
+  all 100 inputs in all four conditions and no input produced an empty query, so
+  the `name-and-metadata` arm of the product rule was not exercised. The default
+  row is therefore not a mixture of the two sources here; a corpus whose files
+  are not readable UTF-8 text would be where the fallback shows up.
+- **The default is not a re-measurement of either pinned arm.** The pinned
+  `body-sanitized` arm reads only the `<TEXT>` section, lossily; the product
+  path's body reader (`repo_policy::extract_text`) reads the **whole file** as
+  strict UTF-8 and then applies the same markup-stripping, stopword and 20-term
+  rule. On a TREC file that means the query's eligible text includes the
+  `<DOCNO>` value and headline words, which the `<TEXT>`-only arms never see.
+  That is why every input reaches exactly 20 terms (the pinned arm averaged
+  19.93) and why coverage is 0.25 here against 0.27 for the pinned sanitized arm
+  and 0.73 for the unsanitized `<TEXT>` arm (15.3): the document-number-like
+  tokens narrow the query.
+- **Layout does not move it.** Hit@1 moves by 0.02 across A–D and coverage,
+  zero-candidate count and term statistics are identical. As in 15.3 that
+  variation is not separated from run noise, so no layout effect is claimed.
+- **Top-1 is concentrated.** Candidate Hit@5 is 0.16 in every condition and
+  Candidate Hit@100 is 0.17, so of the 12–14 inputs with a hit, most are hit at
+  rank 1 and only a few gain a relevant document deeper in the list.
+- **Comparison with the pinned sanitized arm** (post-loss A, 15.3.1): Hit@1
+  0.14 on A both times, 0.12/0.13/0.14 → 0.12/0.13/0.13 on B/C/D; coverage 0.27
+  → 0.25 in every condition. The differences are consistent with the different
+  body reader described above, not with a change in the index (B, C and D are
+  complete and move the same way).
+
+### 17.5 Commands and exit codes
+
+Placeholders: `$B` the installed binary, `$W` a condition workspace root
+(`/Volumes/TartTrecDiscovery` for A, `.../cond-<X>` for B–D), `$R` the new
+private root (`measure-20261202f/`), `$D` a run root under it. Every command
+exited 0.
+
+```bash
+# gates, serially, A–D (4 runs)
+$B --workspace $W check-index --samples 100 --timeout-ms 30000 --format json
+
+# scoped name counts, A–D
+mdfind -onlyin $W/workspace/scattered 'kMDItemFSName == "*.txt"' | wc -l
+
+# the product default, serially, A–D (4 runs)
+/usr/bin/time -l $B --workspace $D run --system kaseifu --seed 42 \
+  --candidate-k 100 --format json
+```
+
+Each run root holds symlinks to the condition's `workspace/scattered`,
+`workspace/manifests/scattering.json` and the shared qrels, plus a private copy
+of the frozen manifest. `pgrep -fl kaseifu-bench` was empty before and after
+each of the eight commands that read the index; the four gates ran 18:34–18:49
+UTC and the four runs 18:52–19:00 UTC.
+
+### 17.6 Private artefacts
+
+Everything new is under the new private root
+`/Volumes/TartTrecDiscovery/measure-20261202f/`: `gates/` (four gate reports and
+their stderr), and `default-<A–D>/` with `reports/` (stdout report, `/usr/bin/time -l`
+output, stderr) and `runs/` (report JSON, per-input CSV, candidate sidecar). The
+tree is `0700`, its files `0600`. No per-input CSV, candidate list, document id
+or body left the guest; this section is aggregates only. The image was
+detached at the end (`hdiutil detach` exit 0, only `Macintosh HD` mounted
+afterwards) and the guest was left running with no benchmark process.
+
+### 17.7 What this does and does not measure
+
+- It measures the product default's term counts, term source and candidate
+  metrics on the frozen 100-input manifest for A–D, on the index state recorded
+  in 17.2.
+- It does not repair or re-measure condition A's complete index, and it does not
+  compare A against its pre-loss values.
+- It does not measure the fallback: no input in this corpus needed it.
+- It does not measure a separate Spotlight index-build time, a 100-input subset
+  series, or the #23 real-index calibration; those remain as 15.12 records them.

@@ -209,6 +209,36 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   subset series with a 100-input denominator, full-corpus per-input latency for
   Spotlight and Discovery, and the real-index #23 calibration.
 
+### Third round, same day (report section 17)
+
+- Binary identity: worktree commit `378d588e`, with the term-block change
+  uncommitted, built to SHA-256
+  `23831e7535469de2155292f992b969903a2eaed2928142db142623d38360c7db` and
+  installed as `kaseifu-bench.20261202f-378d588b`. The change makes a
+  `--system kaseifu` run with no `--discovery-terms` record
+  `diagnostics.discovery_terms` (source `body` or `name-and-metadata`, plus
+  `body+name-and-metadata` when a fallback split the inputs); every other
+  system's report is unchanged.
+- Gates re-ran serially on that build: `check-index --samples 100` ready for
+  A–D, 528,155 documents, 100/100 name, 100/100 content, 0 reasons. Scoped
+  `mdfind` name counts: **A 521,729** (still the incomplete index of 15.9),
+  B/C/D 528,155. Do not report A as a complete-index value.
+- Product default on A–D, 100 inputs, seed 42, `K = 100`: source `body` on all
+  100 inputs in every condition, 0 empty queries, exactly 20 terms per input
+  (mean = median = p95 = 20); Hit@1 0.14/0.12/0.13/0.13; Candidate Hit@5 0.16 in
+  every condition and Hit@100 0.17; coverage 0.25 with 75 zero-candidate inputs
+  in every condition; latency mean 285–308 ms, wall 100–137 s, max RSS
+  343–482 MB. Denominator: 100 evaluated per condition, 0 skipped, 0 errors, 0
+  timeouts.
+- The default is **not** a re-measurement of either pinned arm: the product's
+  body reader reads the whole file as strict UTF-8, while the pinned `body` and
+  `body-sanitized` arms read only `<TEXT>`. Coverage 0.25 against 0.27 for
+  `body-sanitized` and 0.73 for `body`; the default's document-number-like
+  tokens narrow the query.
+- The image was detached (`hdiutil detach` exit 0), the guest left running and
+  `/System/Volumes/Data` at 11 GiB. All new artefacts are under one new private
+  root (`measure-20261202f/`).
+
 ## Current-session authorization (2026-12-02)
 
 - The owner authorized enabling Spotlight indexing on `TartTrecDiscovery` and

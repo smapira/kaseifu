@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use super::scatter::ScatterManifest;
 use super::{keyed_rng, normalize_path};
 use crate::classifier::jev::FILE_CHOICE_MAX_CANDIDATES;
+use crate::discovery::QueryTermSource;
 use crate::models::SimilarFile;
 use crate::models::decision::DecisionContext;
 use crate::models::file_context::NormalizedFileContext;
@@ -215,6 +216,12 @@ pub struct Prediction {
     pub candidate_count: usize,
     /// Search terms produced for this input (diagnostics).
     pub terms: usize,
+    /// Where those terms came from, recorded only where the run has no single
+    /// named rule: the product path (`term_source=None`), whose body-first rule
+    /// can fall back to the file name and metadata per input. A pinned term
+    /// variant is named by the request, and every other system has no
+    /// Discovery term rule at all, so both leave this `None`.
+    pub term_source: Option<QueryTermSource>,
 }
 
 /// kaseifu's D2D prediction, taken from the document level of Discovery.
@@ -383,25 +390,34 @@ where
     )?;
     // Each arm states the whole term rule it applies, so a variant can only
     // differ from the default in the one rule it is named for.
-    let terms = match term_source {
+    let (terms, observed_source) = match term_source {
         // The product path: the same function the product pipeline calls, so the
-        // benchmark default cannot drift from the shipped behaviour.
-        None => crate::discovery::query_terms(&normalized).terms,
-        Some(DiscoveryTermSource::Metadata) => {
-            crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized))
+        // benchmark default cannot drift from the shipped behaviour. It also
+        // reports which of its own two sources it took, because no request field
+        // names a fallback that happened inside the run.
+        None => {
+            let query = crate::discovery::query_terms(&normalized);
+            (query.terms, Some(query.source))
         }
-        Some(DiscoveryTermSource::MetadataSorted) => {
-            crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized))
-        }
-        Some(DiscoveryTermSource::MetadataWordFilter) => {
+        Some(DiscoveryTermSource::Metadata) => (
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized)),
+            None,
+        ),
+        Some(DiscoveryTermSource::MetadataSorted) => (
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized)),
+            None,
+        ),
+        Some(DiscoveryTermSource::MetadataWordFilter) => (
             crate::discovery::normalize_terms_whole_words(&crate::discovery::extract_terms(
                 &normalized,
-            ))
-        }
-        Some(DiscoveryTermSource::Body) => discovery_body_terms(&normalized.target.path)?,
-        Some(DiscoveryTermSource::BodySanitized) => {
-            discovery_body_sanitized_terms(&normalized.target.path)?
-        }
+            )),
+            None,
+        ),
+        Some(DiscoveryTermSource::Body) => (discovery_body_terms(&normalized.target.path)?, None),
+        Some(DiscoveryTermSource::BodySanitized) => (
+            discovery_body_sanitized_terms(&normalized.target.path)?,
+            None,
+        ),
     };
     // An explicitly pinned body rule that yields no terms is an empty
     // prediction, not a reason to fall back to the metadata terms: that would
@@ -439,6 +455,7 @@ where
         candidates: ranked_ids,
         candidate_count,
         terms: terms.len(),
+        term_source: observed_source,
     })
 }
 
@@ -777,6 +794,7 @@ impl Bm25Index {
             candidates,
             candidate_count,
             terms: query.len(),
+            term_source: None,
         }
     }
 }
@@ -1050,6 +1068,7 @@ impl TfIdfIndex {
             candidates,
             candidate_count,
             terms: query_counts.len(),
+            term_source: None,
         }
     }
 }
@@ -1267,6 +1286,7 @@ where
         candidates,
         candidate_count,
         terms: 0,
+        term_source: None,
     }
 }
 
@@ -1334,6 +1354,7 @@ where
         candidates: ranked,
         candidate_count,
         terms: query.split_whitespace().count(),
+        term_source: None,
     })
 }
 
@@ -1465,6 +1486,7 @@ pub fn predict_jev_rerank(
             candidates: Vec::new(),
             candidate_count,
             terms: candidate_count,
+            term_source: None,
         });
     }
     let doc_id = ordered.first().cloned();
@@ -1474,6 +1496,7 @@ pub fn predict_jev_rerank(
         candidates,
         candidate_count,
         terms: candidate_count,
+        term_source: None,
     })
 }
 
@@ -1499,6 +1522,7 @@ pub fn predict_random(corpus: &Corpus, source_doc_id: &str, seed: u64) -> Predic
         candidates: vec![candidate],
         candidate_count: 1,
         terms: 0,
+        term_source: None,
     }
 }
 
@@ -2514,6 +2538,63 @@ mod tests {
             expected,
             "the metadata rule is a different query on this fixture"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Issue #44: the product path records the term source it actually took, so
+    /// the run report can name `body` or `name-and-metadata` without a flag. A
+    /// pinned variant is already named by the request, so it records none.
+    #[test]
+    fn the_product_path_records_the_term_source_it_used() {
+        let (dir, corpus, input, hits) = synthetic_fixture("termsource", "LanternTide.txt");
+        let search = |_query: &str, _limit: usize| {
+            Ok(hits
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect::<Vec<String>>())
+        };
+        let product = predict_kaseifu_with_source(
+            &input,
+            &corpus,
+            None,
+            DiscoveryRankOrder::ScoreMtimePath,
+            search,
+            10,
+        )
+        .unwrap();
+        assert_eq!(product.term_source, Some(QueryTermSource::Body));
+        assert!(product.terms > 0);
+
+        // A body that yields no term falls back inside the same product call,
+        // and the recorded source follows the fallback instead of the rule.
+        std::fs::write(&input, "").unwrap();
+        let fallback = predict_kaseifu_with_source(
+            &input,
+            &corpus,
+            None,
+            DiscoveryRankOrder::ScoreMtimePath,
+            |_query, _limit| {
+                Ok(hits
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect())
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(fallback.term_source, Some(QueryTermSource::NameAndMetadata));
+
+        // A pinned rule is named by the request, so the prediction adds nothing.
+        let pinned = predict_kaseifu_with_source(
+            &input,
+            &corpus,
+            Some(DiscoveryTermSource::Metadata),
+            DiscoveryRankOrder::ScoreMtimePath,
+            |_query, _limit| Ok(Vec::new()),
+            10,
+        )
+        .unwrap();
+        assert_eq!(pinned.term_source, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

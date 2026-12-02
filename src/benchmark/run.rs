@@ -116,8 +116,10 @@ pub struct Diagnostics {
     /// Old reports without this field still parse.
     #[serde(default)]
     pub jev_live: Option<JevLiveStats>,
-    /// Query-term statistics for an explicit `--discovery-terms` run
-    /// (issue #47). `None` keeps every other report byte-identical.
+    /// Query-term statistics for a Kaseifu Discovery run (issue #44): an
+    /// explicit `--discovery-terms` run names the rule it pinned, and a run on
+    /// the product path names the source its inputs actually took. Every other
+    /// system records no block, so its report is byte-identical to before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_terms: Option<DiscoveryTermStats>,
     /// Aggregate normalization of the candidate sidecar this run consumed
@@ -199,16 +201,21 @@ impl CandidateNormalization {
     }
 }
 
-/// Query-term statistics for one explicit `--discovery-terms` run: how many
-/// terms Discovery actually searched with, per input (issue #47).
+/// Query-term statistics for one Kaseifu Discovery run: how many terms
+/// Discovery actually searched with, per input (issue #47), and where they came
+/// from (issue #44).
 ///
-/// A run on the product path (no flag) records no block, as before; its term
-/// rule is stated in `reproducibility.information_source` and in the constraint
-/// lines instead.
+/// A run with `--discovery-terms` records the rule it pinned. A run on the
+/// product path has no single named rule - it takes the target's body when the
+/// body yields terms and its file name and metadata when it does not - so its
+/// `source` names what the evaluated inputs actually used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryTermStats {
-    /// Source recorded for this run: `metadata`, `metadata-sorted`,
-    /// `metadata-word-filter`, `body` or `body-sanitized`.
+    /// The term source recorded for this run: a pinned rule (`metadata`,
+    /// `metadata-sorted`, `metadata-word-filter`, `body`, `body-sanitized`), or,
+    /// on the product path, the observed source(s) - `body`,
+    /// `name-and-metadata`, or `body+name-and-metadata` when the inputs'
+    /// fallback split them.
     pub source: String,
     /// `terms` distribution over the evaluated inputs.
     pub terms: Distribution,
@@ -606,6 +613,9 @@ where
     let mut skipped_missing_input = 0usize;
     let mut inputs_with_empty_terms = 0usize;
     let mut term_counts: Vec<f64> = Vec::new();
+    // Issue #44: the product path's source is a fact about the run, not a flag,
+    // so it is counted per input and reported once.
+    let mut term_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut normalization = CandidateNormalization::default();
     for entry in &request.manifest.entries {
         let Some(path) = corpus
@@ -645,11 +655,14 @@ where
             canonical.as_deref(),
             jev,
         )?;
-        if request.system == System::Kaseifu && prediction.terms == 0 {
-            inputs_with_empty_terms += 1;
-        }
-        if request.discovery_terms.is_some() && request.system == System::Kaseifu {
+        if request.system == System::Kaseifu {
+            if prediction.terms == 0 {
+                inputs_with_empty_terms += 1;
+            }
             term_counts.push(prediction.terms as f64);
+            if let Some(source) = prediction.term_source {
+                *term_sources.entry(source.as_str()).or_insert(0) += 1;
+            }
         }
         let predicted_doc_id = prediction.doc_id.clone().unwrap_or_default();
         let hit = prediction_is_hit(&prediction, &truth);
@@ -691,6 +704,7 @@ where
             skipped_missing_input,
             inputs_with_empty_terms,
             term_counts,
+            term_sources,
             body_index: body_index_stats,
         },
         Timestamps {
@@ -975,6 +989,9 @@ struct RunCounts {
     skipped_missing_input: usize,
     inputs_with_empty_terms: usize,
     term_counts: Vec<f64>,
+    /// Of `term_counts`, the source each input took, counted by the name the
+    /// report uses. Pinned runs leave it empty: their one rule is the request's.
+    term_sources: BTreeMap<&'static str, usize>,
     /// Directly timed body index for a BM25/TF-IDF run (issue #44); `None`
     /// when the run built no index. Kept here so the report builder keeps its
     /// argument count.
@@ -1021,8 +1038,8 @@ fn build_report(
             inputs_with_zero_candidates: rows.iter().filter(|row| row.candidate_count == 0).count(),
             skipped_missing_input: counts.skipped_missing_input,
             jev_live: None,
-            discovery_terms: request.discovery_terms.map(|source| DiscoveryTermStats {
-                source: source.as_str().to_string(),
+            discovery_terms: (request.system == System::Kaseifu).then(|| DiscoveryTermStats {
+                source: discovery_terms_source(request.discovery_terms, &counts.term_sources),
                 terms: distribution(&counts.term_counts),
                 inputs_with_empty_terms: counts.inputs_with_empty_terms,
             }),
@@ -1038,6 +1055,20 @@ fn build_report(
             stamps.finished_at,
         ),
         constraints: constraints_for(request.discovery_terms),
+    }
+}
+
+/// The source the term block names. A pinned run names its rule. The product
+/// path has none, so it names the sources its inputs took: one name when they
+/// agreed, both joined with `+` when a body's fallback split them - a run that
+/// fell back is not reported as if every input read its body.
+fn discovery_terms_source(
+    pinned: Option<DiscoveryTermSource>,
+    observed: &BTreeMap<&'static str, usize>,
+) -> String {
+    match pinned {
+        Some(source) => source.as_str().to_string(),
+        None => observed.keys().copied().collect::<Vec<_>>().join("+"),
     }
 }
 
@@ -2109,6 +2140,7 @@ impl LiveAccumulation {
                 skipped_missing_input,
                 inputs_with_empty_terms: 0,
                 term_counts: Vec::new(),
+                term_sources: BTreeMap::new(),
                 body_index: None,
             },
             Timestamps {
@@ -2198,6 +2230,7 @@ fn rank_live_answer(
         candidates: Vec::new(),
         candidate_count,
         terms: candidate_count,
+        term_source: None,
     };
     let none = answer
         .choice
@@ -2419,6 +2452,7 @@ pub fn evaluate_jev_live(
                         candidates: Vec::new(),
                         candidate_count,
                         terms: candidate_count,
+                        term_source: None,
                     },
                     false,
                 )
@@ -2680,6 +2714,7 @@ mod tests {
             candidates: Vec::new(),
             candidate_count: 10,
             terms: 1,
+            term_source: None,
         };
         assert!(prediction_is_hit(&prediction, &truth));
         assert!(!prediction_is_hit(&Prediction::default(), &truth));
@@ -3209,6 +3244,42 @@ mod tests {
             parsed.diagnostics.body_index.is_none(),
             "a report without the block parses, so the field is additive"
         );
+    }
+
+    /// Issue #44: the block names a pinned rule, or, on the product path, what
+    /// the inputs actually used. A run whose body fallback split the inputs is
+    /// named as both instead of as the body rule alone.
+    #[test]
+    fn the_discovery_term_source_names_the_rule_or_what_ran() {
+        assert_eq!(
+            discovery_terms_source(None, &BTreeMap::from([("body", 100)])),
+            "body"
+        );
+        assert_eq!(
+            discovery_terms_source(None, &BTreeMap::from([("name-and-metadata", 100)])),
+            "name-and-metadata"
+        );
+        assert_eq!(
+            discovery_terms_source(
+                None,
+                &BTreeMap::from([("body", 97), ("name-and-metadata", 3)])
+            ),
+            "body+name-and-metadata",
+            "a fallback is visible in the source name"
+        );
+        for pinned in [
+            DiscoveryTermSource::Metadata,
+            DiscoveryTermSource::MetadataSorted,
+            DiscoveryTermSource::MetadataWordFilter,
+            DiscoveryTermSource::Body,
+            DiscoveryTermSource::BodySanitized,
+        ] {
+            assert_eq!(
+                discovery_terms_source(Some(pinned), &BTreeMap::new()),
+                pinned.as_str(),
+                "a pinned run names the rule it pinned"
+            );
+        }
     }
 
     #[test]

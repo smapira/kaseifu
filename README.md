@@ -1199,9 +1199,14 @@ body-term rule it found a known positive first on 14 inputs, and with file name
 and metadata terms it found none (Candidate Hit@100 was also 0, with candidates
 returned for 24 inputs and none for 76). Both arms pin one rule each, chosen on
 the command line. The product default is now the body rule *with* the file name
-and metadata fallback (see [Discovery query terms](#discovery-query-terms)), so
-neither arm is a measurement of today's default. This is a Discovery-stage
-result, not a test of Kaseifu's full destination decision.
+and metadata fallback (see [Discovery query terms](#discovery-query-terms)) and
+was measured separately afterwards: with no flag it found a known positive first
+on 14 of 100 condition-A inputs (Hit@1 0.14), returned candidates for 25 and
+none for 75, and built its query from the target's body on all 100 inputs. B, C
+and D measure 0.12, 0.13 and 0.13 with the same coverage; the aggregate report's
+[section 17](documents/plans/dev/20261128-trec-pilot-condition-a-results.md#17-issue-44-the-product-default-discovery-measurement-on-ad-2026-12-02-third-round)
+has all four rows. This is a Discovery-stage result, not a test of Kaseifu's
+full destination decision.
 
 | Method | Hit@1 | Percent | Information source |
 |---|---:|---:|---|
@@ -1288,16 +1293,16 @@ body` is the unsanitized V1 rule of #47, and `--discovery-terms metadata` is the
 file name and metadata rule the product used before 2026-12-02.
 
 Measured on the frozen 100-input manifest, seed 42, candidate depth `K = 100`,
-100 evaluated inputs in every cell. The two Discovery rows are the two flags, so
-neither is a measurement of the current default (which falls back to the file
-name when a body yields no term, and therefore covers at least the body arm's
-inputs):
+100 evaluated inputs in every cell. The flag rows pin one rule each on the
+command line; the first row is the product default with no flag, measured on
+2026-12-02:
 
 | Discovery query | Hit@1 A / B / C / D | Coverage A / B / C / D | Inputs with no candidate |
 |---|---|---|---|
-| File name and metadata (`metadata`) | 0.00 / 0.00 / 0.00 / 0.00 | 0.24 / 0.24 / 0.00 / 0.00 | 76 / 76 / 100 / 100 |
-| `<TEXT>` body, unsanitized (`body`) | 0.15 / 0.16 / 0.17 / 0.17 | 0.73 in every condition | 27 in every condition |
-| `<TEXT>` body, #51 rule (`body-sanitized`) | 0.14 / 0.12 / 0.13 / 0.14 | 0.27 in every condition | 73 in every condition |
+| Product default (no flag: body first, file name and metadata as fallback) | 0.14 / 0.12 / 0.13 / 0.13 | 0.25 in every condition | 75 in every condition |
+| File name and metadata (flag `--discovery-terms metadata`) | 0.00 / 0.00 / 0.00 / 0.00 | 0.24 / 0.24 / 0.00 / 0.00 | 76 / 76 / 100 / 100 |
+| `<TEXT>` body, unsanitized (flag `--discovery-terms body`) | 0.15 / 0.16 / 0.17 / 0.17 | 0.73 in every condition | 27 in every condition |
+| `<TEXT>` body, #51 rule (flag `--discovery-terms body-sanitized`) | 0.14 / 0.12 / 0.13 / 0.14 | 0.27 in every condition | 73 in every condition |
 | TF-IDF over the full corpus | 0.40 in every condition | 1.00 in every condition | 0 |
 
 - **Body terms are what produce a first hit.** Against the file-name path the
@@ -1313,6 +1318,16 @@ inputs):
   A–D and coverage is identical, which is expected when the query comes from the
   body rather than the name or the layout. That variation is not separated from
   index and run noise, so no layout effect is claimed.
+- **The product default was measured separately.** On 2026-12-02, with no flag,
+  it recorded the target's body as its query source on all 100 inputs in every
+  condition, 20 terms per input and no empty query. It returned a candidate for
+  25 inputs and none for 75, with Hit@1 0.14 on A and 0.12, 0.13, 0.13 on B, C
+  and D. It is not a re-measurement of either body arm: the product reads the
+  whole file as UTF-8 text, while the pinned arms read only the `<TEXT>`
+  section, so its queries carry document-number-like tokens and its coverage is
+  0.25 rather than 0.27 or 0.73. Condition A's Spotlight index is missing 6,426
+  of 528,155 path entries (aggregate report section 15.9), so A's rows here are
+  a lower bound; B, C and D are complete.
 - **The 50-input subset overstated both body rules.** The same arms scored 0.20
   and 0.22 on the fixed first-50 subset, against 0.15 and 0.14 on all 100
   inputs. The subset stays in the aggregate report as the protocol's calibration
@@ -1320,9 +1335,10 @@ inputs):
 
 The full tables with per-K thresholds, latency and per-input contingencies are in
 the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
-(sections 14.3 and 14.12). In those tables and in the chart labels above (which
-were drawn before 2026-12-02), "default" means the file name and metadata rule,
-which is not the default any more.
+(sections 14.3, 14.12 and 17). In the tables written before 2026-12-02 and in
+the chart labels above, "default" means the file name and metadata rule, which
+is not the default any more; section 17 is the measurement of the default that
+ships.
 
 ## Safety
 

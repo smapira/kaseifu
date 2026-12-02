@@ -16,7 +16,8 @@ use kaseifu::benchmark::qrels::{
 use kaseifu::benchmark::run::{RunRequest, evaluate, write_outputs};
 use kaseifu::benchmark::scatter::{cleanup, scatter, verify_scatter};
 use kaseifu::benchmark::systems::{
-    Bm25Params, Corpus, DiscoveryRankOrder, System, predict_kaseifu, predict_random, rank_documents,
+    Bm25Params, Corpus, DiscoveryRankOrder, DiscoveryTermSource, System, predict_kaseifu,
+    predict_random, rank_documents,
 };
 use kaseifu::benchmark::{Workspace, is_inside, normalize_path};
 
@@ -367,6 +368,141 @@ fn v090_hit_at_1_matches_the_worked_example() {
     })
     .expect("evaluation runs");
     assert!(unrelated.report.results.hit_at_1 < 1.0);
+}
+
+/// One request over the fixture, so the three issue-#44 tests below differ only
+/// in the system and the term source.
+fn run_request<'a>(
+    fx: &'a Fixture,
+    gate: &'a IndexReport,
+    system: System,
+    discovery_terms: Option<DiscoveryTermSource>,
+) -> RunRequest<'a> {
+    RunRequest {
+        workspace: &fx.workspace,
+        manifest: &fx.manifest,
+        manifest_path: fx.manifest_path.clone(),
+        scatter: &fx.scatter,
+        qrels: &fx.qrels,
+        gate,
+        system,
+        seed: 42,
+        bm25: Bm25Params::default(),
+        bm25_max_docs: 0,
+        candidate_k: 100,
+        timeout_ms: 1000,
+        discovery_terms,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
+        timeout_counter: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #44: the measurement the product path records for itself
+// ---------------------------------------------------------------------------
+
+/// Issue #44: a run on the product default has no `--discovery-terms` flag, so
+/// the block it records must name the source the inputs actually took. The
+/// fixture documents have bodies, so that source is `body`.
+#[test]
+fn v090_the_default_run_records_the_discovery_term_block_and_its_source() {
+    let fx = fixture("default-terms");
+    let gate = ready_gate(&fx.workspace.scattered_dir());
+    let request = run_request(&fx, &gate, System::Kaseifu, None);
+    let outcome = evaluate(&request, |_query, _limit| {
+        Ok(fx
+            .scatter
+            .paths()
+            .into_iter()
+            .map(|(_, path)| path.to_string_lossy().to_string())
+            .collect())
+    })
+    .expect("evaluation runs");
+
+    let block = outcome
+        .report
+        .diagnostics
+        .discovery_terms
+        .as_ref()
+        .expect("the product path records the term block");
+    assert_eq!(block.source, "body", "the fixture bodies yield terms");
+    assert!(
+        block.terms.mean > 0.0 && block.terms.median > 0.0,
+        "every input searched with terms: {block:?}"
+    );
+    assert_eq!(block.inputs_with_empty_terms, 0);
+    assert_eq!(
+        block.inputs_with_empty_terms, outcome.report.diagnostics.inputs_with_empty_terms,
+        "the block repeats the run's own count"
+    );
+    assert_eq!(
+        outcome.report.results.evaluated, 4,
+        "the denominator stays the evaluated inputs"
+    );
+
+    // The block is what a saved report carries, not only an in-memory field.
+    let json = serde_json::to_string(&outcome.report).expect("the report serializes");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("one document");
+    assert_eq!(parsed["diagnostics"]["discovery_terms"]["source"], "body");
+}
+
+/// Issue #44: an explicit `--discovery-terms metadata` run records the rule it
+/// pinned, not the source the product path takes.
+#[test]
+fn v090_an_explicit_metadata_run_records_the_metadata_source() {
+    let fx = fixture("metadata-terms");
+    let gate = ready_gate(&fx.workspace.scattered_dir());
+    let request = run_request(
+        &fx,
+        &gate,
+        System::Kaseifu,
+        Some(DiscoveryTermSource::Metadata),
+    );
+    let outcome = evaluate(&request, |_query, _limit| {
+        Ok(fx
+            .scatter
+            .paths()
+            .into_iter()
+            .map(|(_, path)| path.to_string_lossy().to_string())
+            .collect())
+    })
+    .expect("evaluation runs");
+
+    let block = outcome
+        .report
+        .diagnostics
+        .discovery_terms
+        .expect("a pinned run still records its block");
+    assert_eq!(block.source, "metadata");
+    assert_eq!(outcome.report.results.evaluated, 4);
+}
+
+/// Issue #44: only Kaseifu Discovery has a Discovery term rule, so every other
+/// system's report keeps the shape it had before the block existed.
+#[test]
+fn v090_a_bm25_run_records_no_discovery_term_block() {
+    let fx = fixture("bm25-no-terms");
+    let gate = ready_gate(&fx.workspace.scattered_dir());
+    let request = run_request(&fx, &gate, System::Bm25, None);
+    let outcome = evaluate(&request, |_query, _limit| {
+        Ok(fx
+            .scatter
+            .paths()
+            .into_iter()
+            .map(|(_, path)| path.to_string_lossy().to_string())
+            .collect())
+    })
+    .expect("evaluation runs");
+
+    assert!(
+        outcome.report.diagnostics.discovery_terms.is_none(),
+        "BM25 has no Discovery term source"
+    );
+    let json = serde_json::to_string(&outcome.report).expect("the report serializes");
+    assert!(
+        !json.contains("discovery_terms"),
+        "the field stays absent, so the report is the one it always was"
+    );
 }
 
 #[test]
