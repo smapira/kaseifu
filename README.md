@@ -1175,34 +1175,37 @@ affect the values below, which were taken on the current scatter trees after
 See the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
 for the gates, the per-K comparison, the A–D matrix and the measured costs.
 
-![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Random 0%, Kaseifu Discovery 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
+![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Kaseifu Discovery with body terms 14%, Random 0%, Kaseifu Discovery with file name and metadata terms 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
 
 Each bar is the share of the 100 inputs whose first result was a known
-qrels-derived positive. Kaseifu Discovery's 0% means no first result matched a
-known positive; its Candidate Hit@100 was also 0, with candidates returned for
-24 inputs and none for 76. This is a Discovery-stage result, not a test of
-Kaseifu's full destination decision.
+qrels-derived positive. Kaseifu Discovery appears twice: with the standardized
+body-term rule it found a known positive first on 14 inputs, and with its
+product default of file name and metadata terms it found none (Candidate Hit@100
+was also 0, with candidates returned for 24 inputs and none for 76). This is a
+Discovery-stage result, not a test of Kaseifu's full destination decision.
 
 | Method | Hit@1 | Percent | Information source |
 |---|---:|---:|---|
 | BM25 | 0.44 | 44% | Input and corpus body text |
 | TF-IDF | 0.40 | 40% | Input and corpus body text (cosine similarity) |
 | Spotlight | 0.16 | 16% | Body terms against the Spotlight index |
+| Kaseifu Discovery (body terms) | 0.14 | 14% | `<TEXT>` body terms under the #51 rule, over Spotlight candidates |
 | Random | 0.00 | 0% | One seeded draw; no text |
-| Kaseifu Discovery | 0.00 | 0% | File name and metadata terms over Spotlight candidates |
+| Kaseifu Discovery (default terms) | 0.00 | 0% | File name and metadata terms over Spotlight candidates |
 | Jev | 0.00 | 0% | Target `<TEXT>` body; reranks the Spotlight top-20 candidates |
 
 - **Sample:** 100 inputs from the frozen D2D manifest, seed 42, candidate depth
   `K = 100`. Ground truth is qrels-derived positive judgments; unjudged
   documents are not counted as negative.
 - **Information sources differ** (table, right column): BM25 and TF-IDF read
-  corpus bodies, Spotlight queries its own full-text index, Kaseifu Discovery
-  sees file names and metadata, and Jev reranks a Spotlight candidate set. These
-  are end-to-end pipeline results, not retrieval quality under equal
-  information, and this is an exploratory pilot, not full-population
-  performance. BM25 and TF-IDF read body text only and Random draws without
-  text, so all three produced byte-identical candidate sets across the four A–D
-  scatter conditions (verified by sidecar hash); only condition A is charted.
+  corpus bodies, Spotlight queries its own full-text index, Kaseifu Discovery's
+  two rows read either file names and metadata or the target's body, and Jev
+  reranks a Spotlight candidate set. These are end-to-end pipeline results, not
+  retrieval quality under equal information, and this is an exploratory pilot,
+  not full-population performance. BM25 and TF-IDF read body text only and
+  Random draws without text, so all three produced byte-identical candidate sets
+  across the four A–D scatter conditions (verified by sidecar hash); only
+  condition A is charted.
 - **Jev eligibility:** 71 of 100 inputs have a non-empty Spotlight top-20
   candidate set; the other 29 are reported separately rather than dropped. The
   current-build runs on all four conditions made 284 requests, reported 752,383
@@ -1217,16 +1220,17 @@ Kaseifu's full destination decision.
   perfect reranker of that list could reach 0.40/0.39/0.40/0.39. The option is
   `kaseifu-bench run --system bm25 --shortlist <sidecar>`; it is rejected for
   other systems.
-- **Empty candidate sets:** Kaseifu Discovery produced no candidate for 76 of
-  100 inputs under `DOCNO` names (coverage 0.24) and for all 100 under opaque
-  names (coverage 0.00); Spotlight produced none for 29 inputs in every
-  condition (coverage 0.71).
+- **Empty candidate sets:** Discovery's default term path produced no candidate
+  for 76 of 100 inputs under `DOCNO` names (coverage 0.24) and for all 100 under
+  opaque names (coverage 0.00); with body terms it produced none for 27 inputs
+  under the unsanitized rule and 73 under the #51 rule, in every condition.
+  Spotlight produced none for 29 inputs in every condition (coverage 0.71).
 
 Candidate Hit@K shows how deep the first judged-relevant document sits; BM25 and
 TF-IDF score every corpus document positive, so their top-K is a slice of the
 whole corpus, while Jev can offer at most 20 candidates.
 
-![Line chart of Candidate Hit@K at K = 1, 5, 10, 20, 50 and 100 on the condition-A pilot: BM25 44-93%, TF-IDF 40-84%, Spotlight 16-46%, Random and Kaseifu Discovery 0%, Jev 0-5%.](assets/trec-pilot-candidate-hitk.svg)
+![Line chart of Candidate Hit@K at K = 1, 5, 10, 20, 50 and 100 on the condition-A pilot: BM25 44-93%, TF-IDF 40-84%, Spotlight 16-46%, Random and Kaseifu Discovery with default terms 0%, Jev 0-5%.](assets/trec-pilot-candidate-hitk.svg)
 
 Each point is the share of inputs with at least one known positive in the first
 K candidates. Higher values mean a positive appeared within a shorter candidate
@@ -1246,41 +1250,48 @@ on a 4-vCPU test VM, not a multi-size scaling comparison.
 
 ### Discovery query terms
 
-The Discovery row above is the product path: Discovery queries Spotlight with
-the file's name and metadata terms. Issue #51 decided the rule for the other
-option — building that query from the document's own `<TEXT>` body — and the
+The chart and table show Discovery twice, because issue #51 decided the rule for
+building a Discovery query from the document's own `<TEXT>` body, and the
 benchmark exposes it as `--discovery-terms body-sanitized`. The rule removes
 SGML markup and entity references, replacing each with a space; applies NFKC and
 full lowercase; keeps non-ASCII words; drops English stopwords before the cap;
 and takes the 20 most frequent remaining terms with ties broken by term order.
 It returns a short or empty query rather than falling back to file-name terms.
-The unsanitized `--discovery-terms body` variant (V1 of #47) is unchanged, so
-the two rules can be compared on the same inputs. Neither changes the product
-default.
+The unsanitized `--discovery-terms body` variant (V1 of #47) is unchanged, so the
+two rules can be compared on the same inputs. Neither changes the product
+default, which still queries with file name and metadata terms.
 
-Measured on the condition-A workspace, seed 42, candidate depth `K = 100`:
+Measured on the frozen 100-input manifest, seed 42, candidate depth `K = 100`,
+100 evaluated inputs in every cell:
 
-| Discovery query | Inputs | Hit@1 | Candidate Hit@100 | Coverage | Inputs with no candidate |
-|---|---:|---:|---:|---:|---:|
-| File name and metadata (product default) | 100 | 0.00 | 0.00 | 0.24 | 76 |
-| `<TEXT>` body, unsanitized (`body`) | 100 | 0.15 | 0.50 | 0.73 | 27 |
-| `<TEXT>` body, #51 rule (`body-sanitized`) | 50 | 0.22 | 0.28 | 0.34 | 33 |
-| TF-IDF over the full corpus | 50 | 0.52 | 0.88 | 1.00 | 0 |
+| Discovery query | Hit@1 A / B / C / D | Coverage A / B / C / D | Inputs with no candidate |
+|---|---|---|---|
+| File name and metadata (product default) | 0.00 / 0.00 / 0.00 / 0.00 | 0.24 / 0.24 / 0.00 / 0.00 | 76 / 76 / 100 / 100 |
+| `<TEXT>` body, unsanitized (`body`) | 0.15 / 0.16 / 0.17 / 0.17 | 0.73 in every condition | 27 in every condition |
+| `<TEXT>` body, #51 rule (`body-sanitized`) | 0.14 / 0.12 / 0.13 / 0.14 | 0.27 in every condition | 73 in every condition |
+| TF-IDF over the full corpus | 0.40 in every condition | 1.00 in every condition | 0 |
 
-The two 100-input rows share the manifest, index and ranking of the chart above;
-the 50-input rows are the first 50 entries of the same manifest, the fixed
-subset the #51 protocol used, so the two groups are not comparable one to one.
-On 100 inputs the body-derived query gained a top-1 hit on 15 inputs and never
-lost one against the default path, lifting coverage from 24 to 73 inputs. On the
-50-input subset the #51 rule produced one more top-1 hit than the unsanitized
-body rule (11 inputs versus 10) while covering far fewer inputs (17 versus 37,
-and a strict subset of them), and TF-IDF was strongest at every threshold. That
-is a precision/coverage tradeoff on one subset, not a claim that either body
-rule ranks better in general, and the #51 rule has no 100-input measurement yet,
-which is why the chart keeps the default term path as its Discovery row. The
-full tables, per-input contingencies and latency are in the
-[aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
-(sections 14.3 and 14.4).
+- **Body terms are what produce a first hit.** Against the default path the
+  unsanitized body rule gained a top-1 hit on 15 inputs on A and lost none,
+  lifting coverage from 24 to 73 inputs. That is the largest single move in the
+  pilot.
+- **The #51 rule trades coverage for precision.** Its covered inputs are a strict
+  subset of the unsanitized rule's (27 against 73). On A it still produced 14
+  top-1 hits: 7 on inputs `body` also hit and 7 on inputs `body` missed. The two
+  body rules are therefore close on Hit@1 while differing sharply in how often
+  they return anything.
+- **Layout barely moves body-term results.** Hit@1 varies by 0.02–0.03 across
+  A–D and coverage is identical, which is expected when the query comes from the
+  body rather than the name or the layout. That variation is not separated from
+  index and run noise, so no layout effect is claimed.
+- **The 50-input subset overstated both body rules.** The same arms scored 0.20
+  and 0.22 on the fixed first-50 subset, against 0.15 and 0.14 on all 100
+  inputs. The subset stays in the aggregate report as the protocol's calibration
+  subset, not as a headline result.
+
+The full tables with per-K thresholds, latency and per-input contingencies are in
+the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
+(sections 14.3 and 14.12).
 
 ## Safety
 
