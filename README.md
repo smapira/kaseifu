@@ -164,14 +164,46 @@ disk, is in [Safety](documents/reference/safety.md).
 `kaseifu-bench` is a separate research binary. It measures related-document
 ranking on a TREC Robust04-derived document-to-document ground truth: for a
 query document, did a system put a document that shares a judged-relevant topic
-first? It compares Kaseifu Discovery with Spotlight, BM25, TF-IDF, Random and a
-Jev rerank, on four filename and layout conditions, on a macOS guest VM.
+first? The judgements are NIST's public set, so kaseifu cannot tune the ground
+truth, and a scoring change cannot move it.
 
-The results, the four conditions and the caveats — including that this measures
-Discovery, not destination accuracy — are summarised in
-[Benchmark](documents/reference/benchmark.md); the guest setup and run steps are
-in [benchmark-environment.md](documents/benchmark-environment.md), and every
-measured number is in the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md).
+The comparison below is condition A (one flat directory, `DOCNO` file names) of
+the frozen 100-input pilot: seed 42, candidate depth `K = 100`, macOS guest VM.
+It compares Kaseifu Discovery with Spotlight, BM25, TF-IDF, Random and a Jev
+rerank.
+
+![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Kaseifu Discovery with body terms 14%, Random 0%, Kaseifu Discovery with file name and metadata terms 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
+
+| Method | Hit@1 | Information source |
+|---|---:|---|
+| BM25 | 0.44 | Input and corpus body text |
+| TF-IDF | 0.40 | Input and corpus body text (cosine similarity) |
+| Spotlight | 0.16 | Body terms against the Spotlight index |
+| Kaseifu Discovery (body terms) | 0.14 | `<TEXT>` body terms under the #51 rule only (no fallback), over Spotlight candidates |
+| Random | 0.00 | One seeded draw; no text |
+| Kaseifu Discovery (file name and metadata terms) | 0.00 | File name and metadata terms only, over Spotlight candidates |
+| Jev | 0.00 | Target `<TEXT>` body; reranks the Spotlight top-20 candidates |
+
+- **Read the information source column, not just the order.** BM25 and TF-IDF
+  read every corpus body, Spotlight queries its own full-text index, Discovery
+  sees only the terms the product rule gives it, and Jev reranks a list that
+  Spotlight produced. These are end-to-end pipeline results, not retrieval
+  quality under equal information.
+- **The product default** (body terms with a file-name fallback, no flag) found
+  a known positive first on 14 of 100 condition-A inputs, with candidates for 25
+  and none for 75; B, C and D measure 0.12, 0.13 and 0.13 with the same
+  coverage.
+- **This measures Discovery, not destination accuracy.** It is a 100-input
+  pilot, not full-population performance, and unjudged documents are not
+  counted as negative.
+- **Condition A's Spotlight index is incomplete** (6,426 orphaned path entries),
+  so its candidate sets are a lower bound; B, C and D are complete.
+
+The other three conditions, the Candidate Hit@K and latency charts, the
+same-candidate comparison that freezes the Spotlight top-20, and the caveats
+are in [Benchmark](documents/reference/benchmark.md); the guest setup and run
+steps are in [benchmark-environment.md](documents/benchmark-environment.md), and
+every measured number is in the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md).
 
 ## Development
 
