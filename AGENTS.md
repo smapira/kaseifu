@@ -309,6 +309,20 @@ as:
 
 Proceed automatically when these actions are necessary to complete the task.
 
+### Avoid repeated permission checks
+
+- Record the user's explicit approval and its scope. Do not ask again for the
+  same action within that scope during the current task; proceed with ordinary
+  steps already covered by the approval.
+- If the user confirms Jev/API use and applicable data-sharing conditions for a
+  benchmark, treat that as approved for the stated scope. Do not present it as
+  unresolved or ask again. Continue required technical checks without turning
+  them into permission questions.
+- Ask again only if the next action exceeds the approved scope or introduces a
+  new material risk, such as a different endpoint, broader data payload, VM
+  resize, cleanup, or destructive index operation. Report actual technical
+  failures as blockers without re-asking the same permission.
+
 ---
 
 ## Safety
