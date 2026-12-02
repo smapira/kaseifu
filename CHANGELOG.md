@@ -67,6 +67,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and thresholds are untouched (that calibration is issue #23).
   `tests/v136_prior_presentation_test.rs`, `tests/v118_known_user_dirs_test.rs`.
 
+- **`kaseifu-bench run` times the body index it builds and records its size
+  (issue #44).** A BM25 or TF-IDF run now records
+  `diagnostics.body_index` with `build_ms`, `indexed_docs`, `terms`,
+  `postings` and `index_bytes`, and prints one `index:` line in the text
+  report. `build_ms` is a timer around the corpus read and the index
+  construction alone, so index-build time is no longer a subtraction of query
+  latency from wall time; `auxiliary.latency_ms` keeps the query figure. The
+  byte count is what the built structure holds (term text, posting pairs, the
+  per-document arrays and document ids), counted from its own lengths rather
+  than the allocator's capacity, so two runs over the same corpus and
+  `--bm25-max-docs` record the same value; `max RSS` remains the separate
+  process figure. The block is absent for every other system, so their reports
+  are unchanged, and a report written before the field parses as before.
+
 ### Removed
 
 - **The `scan` subcommand is gone (issue #49).** It printed a target banner and,

@@ -1157,6 +1157,20 @@ metrics are not a fair sample of the corpus and are not compared with the full
 arm; only the latency and build-time scaling are the measurement. The full arm
 reproduces the prior full-corpus retrieval metrics (BM25 0.44, TF-IDF 0.40).
 
+**Method change (2026-12-02, code):** the "derived index build s" column above
+is a subtraction and is labeled as one. `kaseifu-bench run` now times the body
+index construction directly and records it with the index size in
+diagnostics.body_index (`BodyIndexStats`, `src/benchmark/run.rs`; the footprint
+methods are on `Bm25Index`/`TfIdfIndex` in `src/benchmark/systems.rs`):
+`build_ms` is a timer around the corpus read and index construction alone, and
+`index_bytes` counts the structure's own payload (term text, posting pairs,
+per-document arrays, document ids), not allocator capacity, so two runs over the
+same corpus record the same size. The field is absent for every other system, so
+those reports keep their shape. The arms above have **not** been re-run with the
+direct timer, so the derived column stays the recorded figure until they are;
+the re-run is part of the pending #44 work (see
+[20261202b](20261202b-open-issue-acceptance-status.md)).
+
 ### 14.9 Issue #23: actual-index calibration remains blocked
 
 The guest's only thousands-scale Spotlight index material is the benchmark
@@ -1180,15 +1194,19 @@ failed command.
 - The #23 coefficient calibration remains blocked as described in 14.9.
 - The five retrieval systems' B–D rows are prior measurements, not re-run on
   2026-12-02; only A BM25/TF-IDF were re-run as a same-build regression.
-- Issue #47's later signal variants: V2 (deterministic term order) was deferred
-  because the baseline matched across two runs; V3 (word-level term filter)
-  would change product `normalize_terms` semantics and is deferred to a
-  product-level decision; V4 (parent-directory order) is benchmark-only but is
-  not required by the #47 acceptance criteria and was not implemented in this
-  measurement-only pass. V4 is the documented next investigation target;
-  section 14.13 records the reasoning and the acceptance checklist.
+- Issue #47's later signal variants: V2 (deterministic term order), V3
+  (word-level term filter) and V4 (parent-directory order) are all implemented
+  as benchmark-only variants with tests
+  (`--discovery-terms metadata-sorted`, `--discovery-terms
+  metadata-word-filter`, `--discovery-rank same-parent-first`); **none of them
+  has been measured yet**, so none is reported as a result here. V3's adoption
+  by the product path would change `normalize_terms` semantics and stays a
+  separate product decision. Section 14.13 records the review and the next
+  investigation target; `20261128d` section 13 holds the exact commands.
 - Kaseifu Discovery's per-condition query-term counts for the prior A–D default
-  runs are still not recorded in the aggregate report.
+  runs are still not recorded in the aggregate report. The 100-input body-term
+  arms in 14.12 do record their term distribution (19.98 and 19.93 terms per
+  input), but they are explicit `--discovery-terms` runs, not the default path.
 
 ### 14.11 Commands and exit codes
 
@@ -1382,3 +1400,42 @@ reattached for the second set and detached cleanly afterwards (`hdiutil detach`
 exited 0); before detach the guest root had 10 GiB available and the Discovery
 image had 9.4 GiB available, above the 3 GiB headroom. The separate
 `TartTrecIndex` image was not attached or modified.
+
+## 15. Issue #51: acceptance record (2026-12-02)
+
+This section ties each of #51's acceptance criteria to the evidence that
+satisfies it. It is an index, not a new measurement: every figure it cites is
+recorded in section 7 of
+[20261201b](20261201b-discovery-body-term-normalization.md), in 9.1 and 14.3
+above, or in 14.12 above.
+
+| #51 criterion | Evidence | State |
+|---|---|---|
+| The rule is recorded for markup, stopwords, Unicode, weighting/selection, the 20-term cap and query order; each open decision is decided or explicitly deferred with a reason | D1–D6 (decided) and the deferred table in `20261201b` sections 3 and 4 | met |
+| It is implemented as a distinct benchmark term source or variant, and V1 and the product filename/metadata default stay available and unchanged | `--discovery-terms body-sanitized` (`DiscoveryTermSource::BodySanitized`); `body` and `metadata` parse and behave as before (`src/benchmark/systems.rs`, `src/benchmark/cli.rs` tests unchanged) | met |
+| The product default does not change in this issue | Product code untouched by #51; the default promotion is a separate change with its own review (`20261201b` section 4, last row) | met |
+| Fixtures for punctuation, `<TEXT>` markup, stopwords, non-ASCII and mixed scripts pin the expected terms and order | `sanitized_body_query_pins_markup_stopword_and_punctuation_fixtures`, `sanitized_body_query_pins_unicode_and_mixed_script_fixtures`, `sanitized_body_query_is_empty_when_no_term_is_eligible` | met |
+| The same input twice returns the same terms in the same order and never more than 20 | `sanitized_body_query_caps_at_twenty_terms_without_padding` (re-calls and compares; cap asserted), `sanitized_body_terms_read_text_and_never_fall_back` (re-calls the file path) | met |
+| A body with fewer than 20 eligible terms is tested and never falls back to file name or metadata terms | Same two tests: three eligible terms stay three, and an empty body yields an empty query with no fallback | met |
+| The three arms are compared on one frozen subset with the same input ids, corpus, index, seed, candidate cap and ranking | 7.4 (50 inputs, condition A) and 14.12 (100 inputs, A–D); only the term source differs | met |
+| qrels are read only after the candidate list is frozen, and never for term selection or tuning | `20261201b` section 7.5 and 8 rows 8–9; scoring order is the run implementation's | met |
+| Aggregate metrics with explicit denominators, no doc ids, text, qrels rows, candidate lists, payloads, credentials or private paths | 7.4, 14.3 and 14.12 are aggregates with denominators; the private artefacts are named by directory only (14.14) | met |
+| If the comparison is incomplete or unreviewed, closing changes no product default | The comparison is complete (50 inputs and 100 inputs on A–D), so this clause does not bind; no default is changed by #51 either way | met |
+
+**What #51 does not settle.** Which body rule the *product* should use. The
+comparison shows a precision/coverage trade-off (`body` covers 73/100 inputs,
+`body-sanitized` 27/100, and the sanitized coverage is a proper subset of the
+body coverage in every condition) at one corpus and one input set. A product
+default that adopts either rule needs its own measured and reviewed decision,
+and must cite these sections rather than restate a general claim.
+
+**Test commands for the record** (this worktree, 2026-12-02):
+
+```bash
+cargo test --lib -- sanitized_body_query sanitized_body_terms body_and_sanitized english_stopword
+# 7 passed
+cargo test --lib benchmark            # 132 passed
+cargo fmt --all -- --check            # clean
+cargo clippy --all-targets -- -D warnings   # clean
+```
+

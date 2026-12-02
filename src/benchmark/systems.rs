@@ -880,6 +880,38 @@ impl Bm25Index {
         self.postings.len()
     }
 
+    /// Term-document pairs stored in the postings lists (issue #44).
+    pub fn postings(&self) -> usize {
+        self.postings.values().map(Vec::len).sum()
+    }
+
+    /// Bytes the index's own fields occupy: term text, posting pairs, the
+    /// per-document lengths and the document ids (issue #44).
+    ///
+    /// Counted from the structure's own lengths, never from the allocator's
+    /// capacity or the map's node overhead, so the same corpus and
+    /// `--bm25-max-docs` always record the same value and two runs are
+    /// comparable. It is therefore a payload figure and a lower bound on the
+    /// process footprint, which `max RSS` reports separately.
+    pub fn index_bytes(&self) -> u64 {
+        (self.term_bytes()
+            + self.posting_bytes()
+            + self.doc_id_bytes()
+            + self.lengths.len() * std::mem::size_of::<u32>()) as u64
+    }
+
+    fn term_bytes(&self) -> usize {
+        self.postings.keys().map(String::len).sum()
+    }
+
+    fn posting_bytes(&self) -> usize {
+        self.postings() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    fn doc_id_bytes(&self) -> usize {
+        self.doc_ids.iter().map(String::len).sum()
+    }
+
     /// Top-1 by BM25 score over the query document's own body terms.
     pub fn predict(&self, source_doc_id: &str, corpus: &Corpus) -> Prediction {
         self.predict_with_limit(source_doc_id, corpus, super::DEFAULT_CANDIDATE_K)
@@ -1130,6 +1162,25 @@ impl TfIdfIndex {
 
     pub fn terms(&self) -> usize {
         self.postings.len()
+    }
+
+    /// Term-document pairs stored in the postings lists (issue #44).
+    pub fn postings(&self) -> usize {
+        self.postings.values().map(Vec::len).sum()
+    }
+
+    /// Bytes the index's own fields occupy: term text, posting pairs, the
+    /// per-document norms and the document ids (issue #44).
+    ///
+    /// Same counting rule as [`Bm25Index::index_bytes`]: the structure's own
+    /// lengths, never the allocator's capacity, so the figure is reproducible
+    /// for the same corpus and comparable across runs.
+    pub fn index_bytes(&self) -> u64 {
+        let term_bytes: usize = self.postings.keys().map(String::len).sum();
+        let posting_bytes = self.postings() * std::mem::size_of::<(u32, u32)>();
+        let norm_bytes = self.doc_norms.len() * std::mem::size_of::<f64>();
+        let doc_id_bytes: usize = self.doc_ids.iter().map(String::len).sum();
+        (term_bytes + posting_bytes + norm_bytes + doc_id_bytes) as u64
     }
 
     /// Ranked positive cosine candidates, truncated to `candidate_limit`.
@@ -2791,6 +2842,53 @@ mod tests {
             words(&filtered[0]).iter().any(|word| word == "relatedness"),
             "the whole-word rule keeps the term: {filtered:?}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bm25_and_tfidf_report_their_own_index_size_and_not_the_allocator_s() {
+        // Issue #44: the run report has to carry an index size that two runs
+        // over the same corpus can be compared on, so the figure is counted
+        // from the structure's own lengths. The numbers below are that
+        // arithmetic spelled out for this fixture: three documents, six
+        // distinct terms, eight term-document pairs.
+        let dir =
+            std::env::temp_dir().join(format!("kaseifu-bench-indexsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f1.txt"), "apple banana cherry\n").unwrap();
+        std::fs::write(dir.join("f2.txt"), "apple banana\n").unwrap();
+        std::fs::write(dir.join("f3.txt"), "zebra yak xylophone\n").unwrap();
+        let manifest = test_manifest(&dir.to_string_lossy());
+        let corpus = Corpus::from_manifest(&manifest);
+
+        let bm25 = Bm25Index::build(&corpus, 0, Bm25Params::default()).unwrap();
+        assert_eq!(bm25.indexed_docs(), 3);
+        assert_eq!(bm25.terms(), 6);
+        assert_eq!(bm25.postings(), 8);
+        // term text 5+6+6+5+3+9 = 34, postings 8 * 8 bytes, doc ids 3 * 7,
+        // lengths 3 * 4 bytes (u32).
+        assert_eq!(bm25.index_bytes(), 34 + 8 * 8 + 3 * 7 + 3 * 4);
+        let again = Bm25Index::build(&corpus, 0, Bm25Params::default()).unwrap();
+        assert_eq!(
+            again.index_bytes(),
+            bm25.index_bytes(),
+            "the same corpus records the same index size, so two runs are comparable"
+        );
+
+        let tfidf = TfIdfIndex::build(&corpus, 0).unwrap();
+        assert_eq!(tfidf.indexed_docs(), 3);
+        assert_eq!(tfidf.terms(), 6);
+        assert_eq!(tfidf.postings(), 8);
+        // The TF-IDF index swaps the per-document lengths for f64 norms
+        // (3 * 8 bytes) and keeps the same terms, postings and ids.
+        assert_eq!(tfidf.index_bytes(), 34 + 8 * 8 + 3 * 7 + 3 * 8);
+
+        // Truncating the index shrinks the figure, which is what makes the
+        // index-size latency series' two arms distinguishable at all.
+        let truncated = Bm25Index::build(&corpus, 1, Bm25Params::default()).unwrap();
+        assert_eq!(truncated.indexed_docs(), 1);
+        assert!(truncated.index_bytes() < bm25.index_bytes());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1850,6 +1850,9 @@ fn print_run(
     {
         diag.say(line);
     }
+    if let Some(line) = body_index_line(report.diagnostics.body_index.as_ref()) {
+        diag.say(line);
+    }
     diag.say(format!(
         "scattering: {} seed {} dirs {} / {} / mtime {}",
         report.scattering.strategy,
@@ -1891,6 +1894,25 @@ fn candidate_sidecar_line(
         normalization.dropped_duplicates,
         normalization.dropped_unknown,
         normalization.dropped_source
+    ))
+}
+
+/// The body-index line, printed only for a BM25/TF-IDF run (issue #44).
+///
+/// The build time is a timer around the corpus read and index construction and
+/// the size is the payload the built structure holds; query latency is reported
+/// on its own line above and is never derived from either figure. Every other
+/// system keeps the wording it had (no line).
+fn body_index_line(stats: Option<&super::run::BodyIndexStats>) -> Option<String> {
+    let stats = stats?;
+    Some(format!(
+        "index: {} built in {} ms / {} documents / {} terms / {} postings / {} bytes (measurement method: timer around the build; bytes from the structure's own lengths, not allocator capacity)",
+        stats.system,
+        stats.build_ms,
+        stats.indexed_docs,
+        stats.terms,
+        stats.postings,
+        stats.index_bytes
     ))
 }
 
@@ -2349,6 +2371,39 @@ mod tests {
         assert!(
             line.contains("diagnostics.candidate_normalization"),
             "the line points at the recorded field: {line}"
+        );
+    }
+
+    /// Issue #44: the body-index line names the build time and the index size
+    /// as separate figures from query latency, and every other system keeps the
+    /// summary it printed before.
+    #[test]
+    fn the_body_index_line_appears_only_for_a_body_scorer() {
+        assert_eq!(
+            body_index_line(None),
+            None,
+            "a run that builds no body index prints no line"
+        );
+        let line = body_index_line(Some(&super::super::run::BodyIndexStats {
+            system: "bm25".to_string(),
+            build_ms: 357_100,
+            indexed_docs: 528_155,
+            terms: 2_500_000,
+            postings: 40_000_000,
+            index_bytes: 1_200_000_000,
+        }))
+        .expect("a body scorer reports its index");
+        assert!(
+            line.contains("bm25") && line.contains("357100 ms"),
+            "{line}"
+        );
+        assert!(
+            line.contains("528155 documents") && line.contains("1200000000 bytes"),
+            "{line}"
+        );
+        assert!(
+            line.contains("timer around the build"),
+            "the method is named, so the figure is not read as derived: {line}"
         );
     }
 

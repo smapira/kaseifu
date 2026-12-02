@@ -126,6 +126,40 @@ pub struct Diagnostics {
     /// its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_normalization: Option<CandidateNormalization>,
+    /// Directly timed body index for a BM25/TF-IDF run (issue #44). `None` for
+    /// every other system, so those reports keep their shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_index: Option<BodyIndexStats>,
+}
+
+/// The body index a BM25 or TF-IDF run built, measured rather than inferred
+/// (issue #44).
+///
+/// The benchmark instruction asks for index build time measured separately from
+/// query latency, and for the index size. Both are recorded here from the build
+/// itself: `build_ms` is a timer around the corpus read and index construction
+/// (no query work is inside it), and `index_bytes` is the payload the built
+/// structure holds. Query latency stays in `auxiliary.latency_ms`, so the two
+/// figures are never derived from one another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyIndexStats {
+    /// The system whose index this is: `bm25` or `tfidf`.
+    pub system: String,
+    /// Wall-clock milliseconds spent reading the corpus and building the
+    /// index, timed around the build alone.
+    pub build_ms: u64,
+    /// Documents the index holds (equal to `settings.*.indexed_docs`).
+    pub indexed_docs: usize,
+    /// Distinct terms in the index.
+    pub terms: usize,
+    /// Term-document pairs in the postings lists.
+    pub postings: usize,
+    /// Bytes the index's own fields occupy: term text, posting pairs, the
+    /// per-document arrays and the document ids. Counted from the structure's
+    /// lengths, not the allocator's capacity, so the same corpus and
+    /// `--bm25-max-docs` record the same value. `max RSS` is the separate
+    /// process figure.
+    pub index_bytes: u64,
 }
 
 /// How much of a candidate sidecar the canonical builder had to normalize for
@@ -547,7 +581,18 @@ where
     }
     let started_at = now_rfc3339();
     let corpus = Corpus::from_manifest(request.scatter);
+    // Issue #44: the build is timed on its own, so index-build time is a
+    // measurement and never a subtraction of query latency from wall time.
+    let build_started = Instant::now();
     let body_index = build_body_index_if_needed(request, &corpus)?;
+    let body_index_stats = body_index.as_ref().map(|index| BodyIndexStats {
+        system: request.system.as_str().to_string(),
+        build_ms: build_started.elapsed().as_millis() as u64,
+        indexed_docs: index.indexed_docs(),
+        terms: index.terms(),
+        postings: index.postings(),
+        index_bytes: index.index_bytes(),
+    });
 
     let mut rows: Vec<InputResult> = Vec::new();
     let mut truths: Vec<BTreeSet<String>> = Vec::new();
@@ -641,6 +686,7 @@ where
             skipped_missing_input,
             inputs_with_empty_terms,
             term_counts,
+            body_index: body_index_stats,
         },
         Timestamps {
             started_at,
@@ -685,6 +731,36 @@ fn shortlist_stats(
 enum BodyIndex {
     Bm25(Bm25Index),
     TfIdf(TfIdfIndex),
+}
+
+impl BodyIndex {
+    fn indexed_docs(&self) -> usize {
+        match self {
+            Self::Bm25(index) => index.indexed_docs(),
+            Self::TfIdf(index) => index.indexed_docs(),
+        }
+    }
+
+    fn terms(&self) -> usize {
+        match self {
+            Self::Bm25(index) => index.terms(),
+            Self::TfIdf(index) => index.terms(),
+        }
+    }
+
+    fn postings(&self) -> usize {
+        match self {
+            Self::Bm25(index) => index.postings(),
+            Self::TfIdf(index) => index.postings(),
+        }
+    }
+
+    fn index_bytes(&self) -> u64 {
+        match self {
+            Self::Bm25(index) => index.index_bytes(),
+            Self::TfIdf(index) => index.index_bytes(),
+        }
+    }
 }
 
 fn build_body_index_if_needed(
@@ -896,6 +972,10 @@ struct RunCounts {
     skipped_missing_input: usize,
     inputs_with_empty_terms: usize,
     term_counts: Vec<f64>,
+    /// Directly timed body index for a BM25/TF-IDF run (issue #44); `None`
+    /// when the run built no index. Kept here so the report builder keeps its
+    /// argument count.
+    body_index: Option<BodyIndexStats>,
 }
 
 /// Report timestamps, kept together so the report builder stays readable.
@@ -944,6 +1024,7 @@ fn build_report(
                 inputs_with_empty_terms: counts.inputs_with_empty_terms,
             }),
             candidate_normalization: None,
+            body_index: counts.body_index,
         },
         reproducibility: reproduce(
             request,
@@ -2017,6 +2098,7 @@ impl LiveAccumulation {
                 skipped_missing_input,
                 inputs_with_empty_terms: 0,
                 term_counts: Vec::new(),
+                body_index: None,
             },
             Timestamps {
                 started_at,
@@ -2790,6 +2872,7 @@ mod tests {
                 jev_live: None,
                 discovery_terms: None,
                 candidate_normalization: None,
+                body_index: None,
             },
             reproducibility: Reproducibility {
                 kaseifu_commit: "test".to_string(),
@@ -3051,6 +3134,38 @@ mod tests {
             constraints_for(None).len(),
             5,
             "the order variant needs no extra constraint line"
+        );
+    }
+
+    #[test]
+    fn the_body_index_block_is_recorded_for_a_body_scorer_only() {
+        // Issue #44: index build time and index size belong to the run that
+        // built the index. A run of another system keeps the field absent, so
+        // its report is the report it always was.
+        let mut report = sample_report("bm25", 0.44);
+        assert!(report.diagnostics.body_index.is_none());
+        report.diagnostics.body_index = Some(BodyIndexStats {
+            system: "bm25".to_string(),
+            build_ms: 357_100,
+            indexed_docs: 528_155,
+            terms: 2_500_000,
+            postings: 40_000_000,
+            index_bytes: 1_200_000_000,
+        });
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"body_index\""), "{json}");
+        let parsed: RunReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, report, "the block survives a JSON round trip");
+
+        // A report written before the field existed still parses, and a run
+        // that builds no index does not grow the field at all.
+        let absent = sample_report("spotlight", 0.16);
+        let json = serde_json::to_string(&absent).unwrap();
+        assert!(!json.contains("body_index"), "{json}");
+        let parsed: RunReport = serde_json::from_str(&json).unwrap();
+        assert!(
+            parsed.diagnostics.body_index.is_none(),
+            "a report without the block parses, so the field is additive"
         );
     }
 
