@@ -1157,20 +1157,23 @@ D2D pilot at candidate depth `K = 100`; Spotlight and the Jev rerank used the
 top 20 candidates.
 
 The four-condition scatter matrix also covers a 100-directory layout (B, D) and
-opaque file names (C, D). All five retrieval systems were measured on A–D after
-the guest index was rebuilt: BM25, TF-IDF and Random produced byte-identical
-candidate sets on all four conditions, Spotlight stayed within its ±0.02
-ordering noise, and Kaseifu Discovery's coverage fell from 0.24 with `DOCNO`
-names to 0.00 with opaque names (Hit@1 was 0.00 in every condition). Jev and the
-same-candidate comparison were measured on A and B only. Two qualifications are
+opaque file names (C, D). Every system was measured on A–D after the guest index
+was rebuilt, behind a readiness gate that passed on all four conditions:
+`check-index --samples 100` reported `ready=true` with 100/100 name and 100/100
+content probes and no reasons, and `verify-scatter` checked all 528,155 files per
+condition with zero missing, size, digest, mtime, filename or extra-file
+mismatches. BM25, TF-IDF and Random produced byte-identical candidate sets on
+all four conditions, Spotlight stayed within its ±0.02 ordering noise, and
+Kaseifu Discovery's coverage fell from 0.24 with `DOCNO` names to 0.00 with
+opaque names (Hit@1 was 0.00 in every condition). Jev answered `NONE` on every
+eligible input under opaque names, and BM25 stayed the stronger reranker of the
+frozen Spotlight list in all four conditions. One historical question is
 recorded in that report and not resolved here: the guest volume expansion the
-B–D work relied on is an open authorization question (section 3.1), and the C/D
-Jev and same-candidate cells are blocked with a named missing prerequisite, not
-merely unmeasured (section 9). The table below is a
-condition-A result, not an A–D average. See the
-[aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
-for the gates, the per-K comparison, the B–D compact table and the measured
-costs.
+B–D work relied on has no recorded authorization (section 3.1). It does not
+affect the values below, which were taken on the current scatter trees after
+`verify-scatter`. The table below is a condition-A result, not an A–D average.
+See the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
+for the gates, the per-K comparison, the A–D matrix and the measured costs.
 
 ![Horizontal bar chart of Hit@1 on the TREC Robust04-derived D2D pilot: BM25 44%, TF-IDF 40%, Spotlight 16%, Random 0%, Kaseifu Discovery 0%, and Jev with body rerank 0%.](assets/trec-pilot-hit1.svg)
 
@@ -1200,15 +1203,18 @@ Kaseifu's full destination decision.
   performance. BM25 and TF-IDF read body text only and Random draws without
   text, so all three produced byte-identical candidate sets across the four A–D
   scatter conditions (verified by sidecar hash); only condition A is charted.
-- **Jev eligibility:** the run was eligible on 71 of 100 inputs (those with a
-  non-empty Spotlight top-20 candidate set). It returned `NONE` on 64 of the 71
-  requests and never failed; the A live run reported 189,286 input tokens and
-  $0.007950012 of actual cost. A second live run on condition B reported
-  189,329 tokens and $0.007951818, also with no Hit@1.
+- **Jev eligibility:** 71 of 100 inputs have a non-empty Spotlight top-20
+  candidate set; the other 29 are reported separately rather than dropped. The
+  current-build runs on all four conditions made 284 requests, reported 752,383
+  input tokens and $0.031600086 of spend against a $0.105249522 upper bound,
+  with 0 failures and 0 requests without a body. Jev answered `NONE` on 65 of
+  the 71 eligible inputs on A, 63 on B and all 71 on C and D. An earlier A/B
+  pair used a 100-input denominator (189,286 and 189,329 tokens, $0.007950012
+  and $0.007951818); the two conventions are not mixed in one figure.
 - **Same-candidate comparison:** on the identical Spotlight top-20, BM25 scored
-  Hit@1 0.23 on A and 0.21 on B, TF-IDF 0.17 on both, and Jev chose a relevant
-  document in neither condition. A perfect reranker of that list could reach
-  0.40/0.39 overall. The option is
+  Hit@1 0.23 on A, 0.21 on B, 0.23 on C and 0.24 on D, TF-IDF 0.17, 0.17, 0.18
+  and 0.19, and Jev chose a relevant document in none of the four conditions. A
+  perfect reranker of that list could reach 0.40/0.39/0.40/0.39. The option is
   `kaseifu-bench run --system bm25 --shortlist <sidecar>`; it is rejected for
   other systems.
 - **Empty candidate sets:** Kaseifu Discovery produced no candidate for 76 of
@@ -1237,6 +1243,44 @@ For each system, the two bars show mean and p95 time per input; lower is
 faster. The log scale means equal visual distances represent ratios, not equal
 millisecond increments. These measurements are from one 528,155-document corpus
 on a 4-vCPU test VM, not a multi-size scaling comparison.
+
+### Discovery query terms
+
+The Discovery row above is the product path: Discovery queries Spotlight with
+the file's name and metadata terms. Issue #51 decided the rule for the other
+option — building that query from the document's own `<TEXT>` body — and the
+benchmark exposes it as `--discovery-terms body-sanitized`. The rule removes
+SGML markup and entity references, replacing each with a space; applies NFKC and
+full lowercase; keeps non-ASCII words; drops English stopwords before the cap;
+and takes the 20 most frequent remaining terms with ties broken by term order.
+It returns a short or empty query rather than falling back to file-name terms.
+The unsanitized `--discovery-terms body` variant (V1 of #47) is unchanged, so
+the two rules can be compared on the same inputs. Neither changes the product
+default.
+
+Measured on the condition-A workspace, seed 42, candidate depth `K = 100`:
+
+| Discovery query | Inputs | Hit@1 | Candidate Hit@100 | Coverage | Inputs with no candidate |
+|---|---:|---:|---:|---:|---:|
+| File name and metadata (product default) | 100 | 0.00 | 0.00 | 0.24 | 76 |
+| `<TEXT>` body, unsanitized (`body`) | 100 | 0.15 | 0.50 | 0.73 | 27 |
+| `<TEXT>` body, #51 rule (`body-sanitized`) | 50 | 0.22 | 0.28 | 0.34 | 33 |
+| TF-IDF over the full corpus | 50 | 0.52 | 0.88 | 1.00 | 0 |
+
+The two 100-input rows share the manifest, index and ranking of the chart above;
+the 50-input rows are the first 50 entries of the same manifest, the fixed
+subset the #51 protocol used, so the two groups are not comparable one to one.
+On 100 inputs the body-derived query gained a top-1 hit on 15 inputs and never
+lost one against the default path, lifting coverage from 24 to 73 inputs. On the
+50-input subset the #51 rule produced one more top-1 hit than the unsanitized
+body rule (11 inputs versus 10) while covering far fewer inputs (17 versus 37,
+and a strict subset of them), and TF-IDF was strongest at every threshold. That
+is a precision/coverage tradeoff on one subset, not a claim that either body
+rule ranks better in general, and the #51 rule has no 100-input measurement yet,
+which is why the chart keeps the default term path as its Discovery row. The
+full tables, per-input contingencies and latency are in the
+[aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
+(sections 14.3 and 14.4).
 
 ## Safety
 
