@@ -52,57 +52,59 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   read-only mount contains `.Spotlight-V100`, has no `.metadata_never_index`
   marker, but `mdutil -s` still reports indexing disabled. Do not infer the
   reason or enable indexing without authorization.
-- A read-only inventory of the image found the D2D manifest, the root
-  `workspace/scattered` tree, and `cond-B`, `cond-C`, and `cond-D` workspaces.
-  Each scatter manifest lists 528,155 files. A metadata-only check of five
-  evenly spaced manifest entries per condition found all 5 paths present with
-  recorded sizes matching. This is a sample, not a full integrity verification.
-- Full `verify-scatter` at the recorded mount path did not finish within six
-  minutes. A repeat of the same full scan was stopped after about two minutes to
-  avoid repeating the expensive I/O without new evidence. Do not claim the full
-  scatters are verified. No corpus file, manifest, run, or index was modified in
-  this investigation.
-- At the same snapshot, the guest Data volume had 10 GiB available; the data
-  image had a 48.3 GB virtual capacity, 21.0 GB in use and 27.3 GB available.
-  Spotlight indexing reported disabled on the Data, data-image and index-image
-  volumes, and a 5-sample `check-index` attempt did not finish. No
-  `.metadata_never_index` marker was present at the Data-volume root, `/Volumes`,
-  or either image-volume root; the cause of the disabled indexing is unknown.
-  `src/benchmark/gate.rs::check_index` currently reads `mdutil` status for `/`
-  and `/System/Volumes/Data`, not for the workspace scatter root, and prefers
-  the `/` result. In this guest `/` reports enabled while Data and both TREC
-  image volumes report disabled, so `IndexReport.indexing_enabled` can say
-  `true` without describing the corpus volume. With this image-based layout,
-  also query `mdutil -s /Volumes/TartTrecDiscovery` and rely on the actual scoped
-  `mdfind` probes for readiness.
-  Treat the index gate as blocked; do not start an index-dependent run or
-  rebuild/enable indexing without the required owner authorization. Read-only
-  checks of the guest's available zsh history found no `mdutil` commands; a
-  seven-day unified-log query for the `mdutil` process contained no recognizable
-  `-i on`, `-i off`, or `-E` action. This does not prove the cause or who changed
-  the state. The earlier #46 capacity calculation and the 2026-11-30
-  volume-expansion authorization remain unresolved; the presence of
-  this image alone does not settle either.
+- A read-only inventory of the data image found the D2D manifest, the root
+  `workspace/scattered` tree, runs, and `cond-B`, `cond-C`, and `cond-D`
+  workspaces. Each scatter manifest lists 528,155 files. Five evenly spaced
+  manifest entries per condition had matching file presence and sizes; this is
+  only a metadata sample.
+- Full `verify-scatter` completed for A, B and C: each checked 528,155 files with
+  zero missing files, size/digest/mtime/filename mismatches, or extras. D was
+  started but stopped when the owner requested a report; its full verification
+  has no result. No corpus file, manifest, run, or index was modified by these
+  verification commands.
+- At the first check, the guest Data volume had 10 GiB available and Spotlight
+  indexing was disabled on Data, Discovery, and Index volumes. No
+  `.metadata_never_index` marker was present at the checked roots; guest shell
+  history and seven-day `mdutil` unified logs contained no recognized command
+  that explained the disabled state. The cause remains unknown.
+- The owner authorized enabling Spotlight on `TartTrecDiscovery`. The command
+  `mdutil -i on /Volumes/TartTrecDiscovery` succeeded as the guest admin user,
+  without `sudo` or `mdutil -E`. `mdutil -s` then reported the Discovery volume
+  enabled. Data and the separate `TartTrecIndex` volume remain disabled. The
+  guest Data volume stayed at about 11 GiB free at `df`'s display precision;
+  the read-write image reported about 11 GiB available while mounted. No disk
+  resize, cleanup, data move, or index reset/rebuild was performed.
+- Five-sample `check-index` passed for A, B, C and D: each report had 5/5 name
+  hits, 5/5 content hits, zero reasons and 528,155 documents. This is a sample
+  check, not full index coverage and not the #44 required 100-sample gate.
+  `src/benchmark/gate.rs::check_index` reads `mdutil` status for `/` and
+  `/System/Volumes/Data`, preferring `/`, not the scatter root; `/` is enabled
+  while Data is disabled. Thus `IndexReport.indexing_enabled=true` alone is not
+  evidence of the image's indexing state; use `mdutil -s` on the Discovery
+  volume and the scoped probe results together.
+- The earlier #46 capacity calculation and 2026-11-30 volume-expansion
+  authorization remain unresolved. The current images' presence and the sample
+  checks do not settle that provenance or the capacity needed for further
+  indexing/writes. Do not resize or clean up without separate, specific
+  authorization.
 - The Tart Guest Agent was unavailable, but SSH to the guest worked. No agent
-  installation/configuration was needed or performed. The guest binary's
-  version is known, but its source commit/hash has not been matched to the
-  current worktree; verify identity before any new measurement.
+  installation/configuration was needed or performed. The guest binary is
+  version 0.16.0, but its source commit/hash has not been matched to the current
+  worktree; verify identity before new benchmark runs.
 
 ## Current-session authorization (2026-12-02)
 
-- The owner authorized enabling Spotlight indexing on the existing
-  `TartTrecDiscovery` volume, and asked that full scatter verification and a
-  5-sample index check be recorded without asking again before each ordinary
-  step in this investigation. This authorizes only the one volume's indexing
-  state and read-only validation; it does not authorize `mdutil -E`, deleting or
+- The owner authorized enabling Spotlight indexing on `TartTrecDiscovery` and
+  requested full scatter checks plus 5-sample index checks without repeated
+  confirmation for ordinary steps. `mdutil -i on` succeeded on that volume; no
+  erase/reset command was used. This does not authorize `mdutil -E`, deleting or
   replacing data/indexes, moving data, or resizing/reconfiguring the VM.
-- The project runbook says the agent does not run `sudo`. If `mdutil -i on`
-  requires root, stop at that prompt and give the owner the one command to run
-  in the guest; do not retrieve or request a password. Record the command's
-  actual result. Preserve the existing index; do not erase/rebuild it.
-- If available Data-volume headroom approaches the established 3 GiB safety
-  margin, stop indexing and report the exact state. Do not resize or clean up
-  to make room without separate, specific authorization.
+- The project runbook says the agent does not run `sudo`; if a future command
+  requires root, give the owner the one command to run in the guest instead of
+  retrieving or requesting a password.
+- Keep at least the established 3 GiB Data-volume headroom. Stop any indexing or
+  run that would approach that limit, and do not resize or clean up without
+  separate, specific authorization.
 
 ## Experimental design
 

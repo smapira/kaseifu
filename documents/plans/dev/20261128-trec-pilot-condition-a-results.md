@@ -183,37 +183,38 @@ this correction does not settle it. Neither side is edited to match the other.
   manifest, `workspace/scattered`, runs, and B/C/D condition directories. A
   second, separate `tart-trec-index.sparseimage` contains a `TartTrecIndex` APFS
   volume; it too was unmounted. Its read-only mount showed `.Spotlight-V100`, no
-  `.metadata_never_index` marker, and `mdutil` still reported indexing disabled.
-  That index volume has 12.7 GB virtual capacity, 3.4 GB in use, and 8.6 GiB
-  available when mounted. Each of the four scatter manifests lists 528,155
-  files, and a metadata-only sample
-  at five evenly spaced manifest positions per condition found all 5 paths with
-  recorded sizes matching. The manifests record roots below that mount point.
-  Attaching the image at a different path made `verify-scatter` report all
-  528,155 manifested files missing; this was a mount-path mismatch, not accepted
-  evidence of data loss. A full read-only `verify-scatter` at the recorded mount
-  point ran for over six minutes without completing; repeating the same scan was
-  stopped after about two minutes to avoid redundant I/O. Full content integrity
-  is still unverified. A five-sample `check-index` attempt also did not finish;
-  no readiness result was obtained. Both images were detached afterward. The
-  guest Data volume had 10 GiB available. Spotlight indexing reported enabled
-  on `/` but disabled on the Data, Discovery, and Index volumes. No
-  `.metadata_never_index` marker was found at the checked Data-volume root,
-  `/Volumes`, or either image-volume root; the cause remains unknown and
-  indexing was not enabled. Read-only checks of the available guest zsh history
-  found no `mdutil` commands; a seven-day unified-log query for the `mdutil`
-  process had no recognizable `-i on`, `-i off`, or `-E` action. This does not
-  prove who changed the state or why. The current `check-index` code reads
-  `mdutil` status for `/` and `/System/Volumes/Data`, preferring `/`, not the
-  scatter root. Its `indexing_enabled` field can therefore say `true` while the
-  corpus volume is disabled; the separate read-only `mdutil -s` result and
-  scoped `mdfind` probes are needed. The guest binary is version 0.16.0, but
-  its source commit/hash has not been matched to the current worktree. No
-  benchmark run, Jev request, data move, or index change was performed. SSH
-  worked; no Tart Guest Agent installation or configuration was attempted. This
-  explains why the data was not found at the initially searched path, but does
-  not settle whether the historical volume expansion was authorized or whether
-  all current files match the recorded run outputs.
+  `.metadata_never_index` marker, and `mdutil` reported indexing disabled. That
+  index volume has 12.7 GB virtual capacity, 3.4 GB in use, and 8.6 GiB free
+  when mounted. Each scatter manifest lists 528,155 files, and a metadata-only
+  sample at five evenly spaced positions per condition found all 5 paths present
+  with matching sizes. The manifests record roots under the `TartTrecDiscovery`
+  mount point. Attaching the data image at another path made `verify-scatter`
+  report all 528,155 files missing; that was a mount-path mismatch, not evidence
+  of data loss.
+
+  After the owner authorized indexing, `mdutil -i on` succeeded on the existing
+  `TartTrecDiscovery` volume (no `-E`, erase or index reset). `mdutil -s` reported
+  that volume enabled. The five-sample `check-index` passed for A, B, C and D:
+  each had 5/5 filename hits, 5/5 content hits, zero reasons and 528,155
+  documents. This is a sample gate only, not the #44 100-sample/full-coverage
+  gate. `IndexReport.indexing_enabled` reads `/` and `/System/Volumes/Data`,
+  preferring `/`; `/` is enabled while Data and `TartTrecIndex` remain disabled.
+  Use the direct `mdutil -s` result for the Discovery volume and scoped `mdfind`
+  probes when interpreting readiness. Data volume free space remained about 11
+  GiB at `df`'s display precision before and after the indexing command; no disk
+  resize was done. No corpus data or manifests were moved, deleted or changed.
+
+  Full `verify-scatter` completed for A, B and C: each checked 528,155 files
+  with zero missing files, size/digest/mtime/filename mismatches or extras. D's
+  full verification was in progress when the owner requested a report and was
+  stopped; it has no full-verification result yet. The images were detached
+  after the checks. The guest binary is version 0.16.0, but its source
+  commit/hash has not been matched to the current worktree. No benchmark run or
+  Jev request was made. SSH worked; no Tart Guest Agent installation or
+  configuration was needed. The reason indexing was originally disabled remains
+  unknown: the checked marker, shell history and unified log did not identify
+  the state change. Authorization for the historical volume expansion is also
+  unresolved.
 - **Evidence that would settle it, without a new measurement.** (1) The owner's
   statement of whether a guest disk/volume operation was authorized, and when.
   (2) The guest's own read-only record: `diskutil list` / `diskutil apfs list`
