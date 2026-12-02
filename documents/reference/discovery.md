@@ -1,0 +1,233 @@
+[Back to the README](../../README.md) · [Reference index](README.md) — how candidate discovery works: the query, the search, the scoring, the limits.
+
+# Candidate discovery
+
+Status: **implemented** (`src/discovery/`, `src/platform/macos/spotlight.rs`).
+
+Discovery answers one question: **which existing directories are plausible
+destinations for this file?** It reads nothing from the file's meaning and asks
+no model. Its output is a ranked list of `CandidateDestination` values (id, path,
+score, evidence count, reasons, origin) plus one index fact, `target_indexed`.
+
+```text
+NormalizedFileContext
+  → query terms            (body first, then file name and metadata)
+  → mdfind search          (scoped, 10,000-hit window)
+  → per-hit file score     (filename, tokens, extension)
+  → aggregate by directory (max + top-3 mean, age bonus, path shape)
+  → cap at 50              (after ranking)
+  → standard-folder prior  (one extra candidate, score 0.0)
+```
+
+## Scope
+
+| Precedence | Source |
+|---|---|
+| 1 | `--roots DIR` (repeatable) on `organize`, `classify`, `watch`, `discover` |
+| 2 | `[discovery] roots` in the configuration |
+| 3 | the home directory |
+
+`mdfind` takes one `-onlyin` scope per invocation, so a multi-root search runs
+once per root and concatenates the results in root order, bounded by the hit
+window across all of them. When the home directory cannot be resolved the search
+runs unscoped rather than returning nothing.
+
+**An external volume is searched only when it is named.** The scope decides what
+is *searched* and nothing else: `watch --path DIR` still monitors exactly the
+directories it was given, and states both in its start banner. The diagnostic
+`discover` does not read the configuration, only its own `--roots`.
+
+## Query terms
+
+The product rule (`src/discovery/query_terms.rs`) is: **the target's own body
+when it yields terms, otherwise the file name and metadata.** There is no flag
+and no setting for it.
+
+```rust
+query_terms = if body yields a non-empty term list { body } else { name-and-metadata }
+```
+
+`QueryTerms` carries the source (`body` or `name-and-metadata`) so a diagnostic
+can name it. Its `Debug` output prints the source and the term count only - never
+a term, because a term can be a word from the user's document.
+
+### The body rule, exactly
+
+Applied to the text `repo_policy::extract_text` returns:
+
+| Step | Rule |
+|---|---|
+| 1. Markup | A tag-shaped span (`<`, optional `/` `!` `?`, an ASCII letter, a run without `<` or `>`, then `>`) is removed. A comment (`<!--` … `-->`) is its own span. Text that only looks like markup (`< 5`, `a < b`) stays text. |
+| 2. Entities | An entity-shaped span (`&`, two to ten ASCII alphanumerics or `#`, then `;`) is removed. |
+| 3. Replacement | Every removed span becomes **one space**, so a tag between two words can never join them. |
+| 4. Normalization | NFKC, then full Unicode lowercase (`to_lowercase`, so final sigma and `ß`/`ss` stay distinct). |
+| 5. Tokens | Split on every non-alphanumeric character; empty tokens dropped. Non-ASCII words survive because the test is `char::is_alphanumeric`. A script written without spaces stays one token. |
+| 6. Stopwords | English function words dropped **before** the cap. The list is 129 sorted lowercase entries; a test pins both properties so an edit cannot silently stop matching. |
+| 7. Cap | The 20 most frequent remaining terms, ties broken by the term in byte order (code point order for UTF-8). A shorter list is never padded. |
+
+There is no case folding table and no word segmentation (the only Unicode
+dependency available is `unicode-normalization`); both costs are recorded in the
+decision record `../plans/dev/20261201b-discovery-body-term-normalization.md`.
+
+### The reader (`repo_policy::extract_text`)
+
+| Property | Rule |
+|---|---|
+| Formats | `.txt`, `.md`, `.markdown` (extension compared case-insensitively). Everything else is `UnsupportedFormat`, decided from the name before the file is touched. |
+| Size | At most 1 MiB (`MATCH_TEXT_MAX_BYTES`), checked from metadata first and again on the read; one byte over is refused. |
+| Encoding | Strict UTF-8. A file that is not valid UTF-8 is refused rather than decoded with replacements, so bytes that merely spell a word cannot become a query term. |
+| Shape | A regular file (a symbolic link is followed to its target). |
+
+### Every refusal
+
+A refused read is not an error: it means "no body terms", and the fallback runs.
+A body that was read but has no eligible term after the stopword filter falls
+back too. The two are kept apart in code because they are different facts about
+the file.
+
+| Refusal | Cause |
+|---|---|
+| `UnsupportedFormat` | Not one of the three text extensions: a PDF, an image, audio, video, an office document, an unknown type. No byte of it is read. |
+| `NotAFile` | The path is a directory, socket or similar. |
+| `TooLarge` | Above 1 MiB, from metadata or on the read. |
+| `Unreadable` | Metadata, open or read failed (missing, permission). |
+| `NotUtf8` | Not valid UTF-8. |
+| `Empty` | Valid UTF-8 with nothing in it. |
+
+### The fallback rule
+
+File name and metadata terms come from the normalized semantic signals
+(`M:`, `K:`, `F:`, `X:`, `FB:` prefixes, or the raw signal). A term is dropped
+when any of the 34 boilerplate entries (extension names, `screenshot`, `library`,
+`trash`, preview words, …) occurs anywhere inside it. The **set** is stable; the
+**order** is `HashSet` iteration order, so two runs on one input can build the
+query string in a different order. The benchmark's `metadata-sorted` variant
+exists to remove that non-determinism; the product path does not call it.
+
+## The search
+
+| Target | `mdfind` query |
+|---|---|
+| Any file | The terms joined by spaces (AND semantics), searched within the scope. |
+| An image (`.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.hif`, `.tif`, `.tiff`, `.webp`) | `kMDItemContentTypeTree == 'public.image'` AND one `kMDItemFSName == '*term*'c` condition per usable term, ORed together |
+
+The image row's conditions are built only from terms that occur in the file's own
+name and are query-safe (letters, digits and `. - _ @ # +`); the conditions are
+ORed because the words describe a series, and requiring all of them returns only
+the target itself.
+
+An image target uses an attribute expression because `mdfind` refuses a query
+that mixes bare words with attributes (`Failed to create query`). The name-based
+form applies the image scope inside Spotlight, because a Rust-side filter would
+only ever see the truncated hit list. When no query-safe name term exists, the
+image falls back to the plain word query.
+
+A hit is dropped when its parent directory is one a person could not have picked
+(system tree, app bundle, Library tree, cache or temporary area, hidden name,
+machine-generated folder name; `src/discovery/destinations.rs` is the single
+authority), when the path no longer exists, or when it is the target itself. The
+first rule is applied before any filesystem call; on a measured real photo it
+dropped 2,276 of 3,526 hits.
+
+## Scoring
+
+### One hit
+
+| Component | Weight | Measure |
+|---|---|---|
+| Filename similarity | 0.60 | Normalized stem compared by normalized edit distance: `1 - levenshtein / longer length` (full-width folding, lowercase, separators unified first) |
+| Token similarity | 0.25 | Jaccard over the stem tokens |
+| Extension match | 0.15 | 1.0 for an equal extension, 0.0 otherwise, 1.0 for both absent |
+
+The file score is the weighted sum, clamped to 0-1.
+
+### One directory
+
+`0.85 × best file score + 0.15 × mean of the top three`, clamped to 0-1, plus
+an age bonus of up to `0.10` (median evidence age, linear to 365 days; a median
+age under a day is ignored), then the path-shape adjustment.
+
+| Path-shape coefficient | Shipped value | Effect |
+|---|---|---|
+| `depth_per_level` | `0.015` | Subtracted once per level below the home directory beyond the first **3** levels, counted at most 8 times |
+| `worktree` | `0.18` | Subtracted once when an ancestor holds `.git` (a checkout, a linked worktree and its subdirectories) |
+| `known_dir` | `0.10` | Added once for the OS standard folder of the target's own type |
+
+These are **implemented** in the product path, which always applies the shipped
+values (`ShapeCoefficients::default()`). Penalties are capped and the score is
+clamped, so a penalised directory stays a candidate: the rule is a subtraction,
+never an exclusion. Rank order: score descending, then the older median evidence
+timestamp first, then the path ascending.
+
+### Calibration status
+
+The three coefficients have been calibrated only against a **synthetic fixture**
+(`kaseifu-bench calibrate`: 16 files, 4 labelled inputs, 12 coefficient arms).
+The shipped values sit at that fixture's ceiling (nDCG@5 1.000, top-1 1.00), and
+each arm's ladder drops only below a threshold (depth < 0.015, worktree < 0.09,
+known-dir < 0.10). The **real-index calibration is still open**: the only
+thousands-scale index available in the benchmark guest is the benchmark corpus
+itself, which has no owner-labelled "correct folder" for any file, so the values
+were not re-measured or changed. Treat them as fixture-calibrated, not
+user-index-calibrated.
+
+## Index dependency
+
+Discovery reads the Spotlight index; it never walks the filesystem looking for
+candidates.
+
+| What macOS does | What kaseifu does |
+|---|---|
+| Imports new and changed files asynchronously, in the background | Reports `Index  not indexed yet; candidates may be incomplete` when the target has no usable entry, and sets `target_indexed` to `false` (`null` when no search ran) |
+| Leaves a stale entry for a path that has gone | Drops the hit: `exists()` decides, so a stale entry can never become a candidate |
+| Omits hidden paths (any `.`-prefixed component) and excluded areas (`/tmp`, the privacy list) from search | Nothing: `mdls` may still print values for those files, but search does not return them |
+| Provides content-derived attributes per type importer | Nothing: a missing value stays missing. `inspect` shows the gaps; EXIF is read from the file as an image fallback |
+
+`mdls` showing a value does not mean `mdfind` finds the file. A file created,
+copied or moved seconds ago may not be found at all: about 4 s was measured on
+an idle machine, and later under load or after bulk copies. `mdimport <file>`
+forces an import; `KASEIFU_DEBUG=1` shows where the query terms came from, how
+many there are and how many hits came back.
+
+Destination existence is always read from the filesystem (`stat`), never from the
+index: an index entry for a missing path can neither become a candidate nor cause
+a `destination already exists`.
+
+## Limits and privacy
+
+| Limit | Value |
+|---|---|
+| Raw Spotlight hits fetched and scored | 10,000 (`mdfind` has no result limit; truncating before ranking made the result depend on hit order) |
+| Candidate destinations returned | 50, after ranking (this is what bounds the Jev payload and the `discover` listing) |
+| Body query terms | 20 |
+| Body text read | 1 MiB, plain text and Markdown only |
+| Search scope | `--roots`, else the configured roots, else the home directory |
+
+The body is read **on the local machine only**. It is not sent to Jev, not
+written to a log, and not printed: `KASEIFU_DEBUG=1` prints the source, the term
+count, the hit count and the candidate counts. The standard-folder prior is the
+one candidate with score 0.0, no evidence rows and `origin: prior`; it exists so
+an unindexed file is still negotiable, and it only points at a folder the OS
+defines for that type.
+
+## Product path and benchmark systems
+
+The benchmark can pin one query rule or one ordering at a time. That is a
+research surface, not a product feature.
+
+| Name | Where it exists | What it is |
+|---|---|---|
+| product default (no flag) | **implemented** | Body terms first, file name and metadata as the fallback. Measured on the TREC pilot: see [benchmark.md](benchmark.md). |
+| `body` | **benchmark-only** | The unsanitized body rule (issue #47 V1): the target's `<TEXT>` body, no markup rule, no fallback. |
+| `body-sanitized` | **benchmark-only** | The #51 rule exactly as described above, applied to the `<TEXT>` section only, no fallback. |
+| `metadata` | **benchmark-only** | File name and metadata terms only: the product default before 2026-12-02. |
+| `metadata-sorted` | **benchmark-only** | `metadata` with the term order sorted (V2). Implemented, unmeasured. |
+| `metadata-word-filter` | **benchmark-only** | `metadata` with whole-word boilerplate filtering (V3). Implemented, unmeasured; adopting it in the product would change `normalize_terms` and is a separate decision. |
+| `--discovery-rank same-parent-first` | **benchmark-only** | Reorders candidates that share the input's parent directory first; the candidate set is unchanged (V4). Implemented, unmeasured. |
+| `--shortlist` | **benchmark-only** | Score only a frozen Spotlight candidate list with BM25 or TF-IDF instead of the whole corpus. |
+| BM25, TF-IDF | **benchmark-only** | Scorers over the corpus inside `kaseifu-bench`. They are not used by `kaseifu` and are not selectable in any product command. |
+
+**Not implemented.** RAKE and YAKE keyword extraction are absent from the source
+and from the dependencies, and no learned ranker exists; there is no keyword
+extractor or reranker to enable. Discovery ranks with the fixed formula above
+and selects nothing with a model.

@@ -65,7 +65,7 @@ fn watch_executed_move_log_line_is_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// ZC-10: README quick start
+// ZC-10: README quick start and the documentation map
 // ---------------------------------------------------------------------------
 
 fn read_readme() -> String {
@@ -85,8 +85,8 @@ fn readme_quick_start_comes_first_and_covers_the_one_command_flow() {
         "Quick Start must come before the design section"
     );
     assert!(
-        quick < readme.len() / 4,
-        "the quick start must be near the top of the README"
+        quick < readme.len() / 2,
+        "the quick start must be in the first half of the README"
     );
     let section = &readme[quick..how];
     for needle in [
@@ -104,26 +104,25 @@ fn readme_quick_start_comes_first_and_covers_the_one_command_flow() {
     }
 }
 
+/// The README is the landing page: it keeps the top-level sections and hands
+/// the detail to the guides and the reference set. ZC-10 moved from "every
+/// detail section lives in the README" to "the README links to the document
+/// that owns it", so the check now follows those links instead of the old
+/// headings.
 #[test]
-fn readme_keeps_the_detail_sections_and_resolves_its_links() {
+fn readme_keeps_the_landing_sections_and_every_link_resolves() {
     let readme = read_readme();
     for heading in [
-        "### Inspect a file",
-        "### Classify (dry run)",
-        "### Organize (dry run by default)",
-        "### Choose the destination yourself",
-        "### Undo",
-        "### Watch",
-        "### Setup",
-        "### Auth",
-        "### Config",
-        "### Doctor",
-        "### Uninstall",
-        "### Shell completion",
-        "## Configuration",
-        "### API key source (`KASEIFU_KEY_SOURCE`)",
+        "## Introduction",
+        "## Key features",
+        "## Quick Start",
+        "## How it works",
+        "## Commands",
+        "## Documentation",
         "## Safety",
-        "## Code quality",
+        "## Benchmark",
+        "## Development",
+        "## License",
     ] {
         assert!(
             readme.contains(heading),
@@ -132,16 +131,22 @@ fn readme_keeps_the_detail_sections_and_resolves_its_links() {
     }
 
     let anchors = heading_anchors(&readme);
-    let targets = link_targets(&readme);
-    assert!(
-        !targets.is_empty(),
-        "the quick start links into the details"
-    );
-    for target in targets {
+    for target in link_targets(&readme) {
         assert!(
             anchors.contains(&target),
             "#{target} does not resolve to a README heading"
         );
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = relative_links(&readme);
+    assert!(
+        files.len() >= 10,
+        "the README hands its detail to documents: {files:?}"
+    );
+    for target in files {
+        let path = root.join(&target);
+        assert!(path.exists(), "README links to a missing file: {target}");
     }
 }
 
@@ -153,6 +158,27 @@ fn link_targets(readme: &str) -> Vec<String> {
         let after = &rest[index + 3..];
         if let Some(end) = after.find(')') {
             targets.push(after[..end].to_string());
+        }
+        rest = after;
+    }
+    targets
+}
+
+/// Every relative Markdown link target (`](path)`), excluding anchors and
+/// absolute URLs, in order of appearance.
+fn relative_links(readme: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut rest = readme;
+    while let Some(index) = rest.find("](") {
+        let after = &rest[index + 2..];
+        let Some(end) = after.find(')') else { break };
+        let target = &after[..end];
+        if !target.starts_with('#')
+            && !target.starts_with("http://")
+            && !target.starts_with("https://")
+            && !target.starts_with("mailto:")
+        {
+            targets.push(target.trim_start_matches("./").to_string());
         }
         rest = after;
     }

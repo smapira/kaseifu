@@ -88,14 +88,18 @@ Status: implemented except the context cache
 ## Current Status
 
 As of v0.16.0 all six phases are implemented end to end, matching the
-development stages table in `README.md`. Jev classification, Discovery, the
-journaled move and undo path, and the FSEvents watcher are available from the
-CLI. The two unchecked items above (source URL normalization and the context
-cache) are supporting work, not missing phases.
+development stages table in
+[`documents/reference/development.md`](../reference/development.md). Jev
+classification, Discovery, the journaled move and undo path, and the FSEvents
+watcher are available from the CLI. The two unchecked items above (source URL
+normalization and the context cache) are supporting work, not missing phases.
 
 The TREC D2D benchmark harness (`kaseifu-bench`, `src/benchmark/**`,
 `src/bin/kaseifu_bench.rs`) is implemented. The exploratory 100-input pilot is
-reported in `README.md` under "TREC benchmark pilot". The current TREC Robust04
+summarised in [`documents/reference/benchmark.md`](../reference/benchmark.md)
+and measured in
+[`documents/plans/dev/20261128-trec-pilot-condition-a-results.md`](../plans/dev/20261128-trec-pilot-condition-a-results.md).
+The current TREC Robust04
 verification is not complete; its status, open gates and privacy rules are
 recorded in `documents/plans/dev/20261127-trec-verification-runbook.md`.
 
