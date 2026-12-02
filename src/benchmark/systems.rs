@@ -2455,7 +2455,13 @@ mod tests {
     /// between the two explicit metadata rules.
     #[test]
     fn the_word_filter_variant_keeps_a_term_that_contains_a_filter_word() {
-        let (dir, corpus, input, hits) = synthetic_fixture("metawords", "Relatedness.txt");
+        // The name carries a second word on purpose: "relatedness" alone is
+        // dropped by the substring rule, and a fixture whose only term is
+        // dropped leaves the run with no query at all. That made this test
+        // depend on ambient Spotlight metadata: it passed where `mdls`
+        // returned a kind or title for the fixture and failed on CI, where it
+        // returns nothing for a file written seconds earlier.
+        let (dir, corpus, input, hits) = synthetic_fixture("metawords", "RelatednessMeadow.txt");
         let words = |query: &str| -> Vec<String> {
             query
                 .split_whitespace()
@@ -2464,6 +2470,10 @@ mod tests {
         };
 
         let (metadata, _) = metadata_terms(&input);
+        assert!(
+            !metadata.is_empty(),
+            "the fixture must keep one term that survives the filter, or the run has no query: {metadata:?}"
+        );
         assert!(
             !metadata
                 .iter()
