@@ -102,10 +102,32 @@ Summary of the aggregate results; the tables are in the report (see below).
 | The body-term rule decision, including the exact term rules | [../plans/dev/20261201b-discovery-body-term-normalization.md](../plans/dev/20261201b-discovery-body-term-normalization.md) |
 | The scope and calibration plan behind the path-shape coefficients | [../plans/dev/20261201a-issue23-discovery-scope-and-calibration-plan.md](../plans/dev/20261201a-issue23-discovery-scope-and-calibration-plan.md) |
 | The verification and privacy workflow used for every run | [../../.github/skills/trec-robust04-validation/SKILL.md](../../.github/skills/trec-robust04-validation/SKILL.md) |
-| The published charts | `assets/trec-pilot-hit1.svg`, `assets/trec-pilot-candidate-hitk.svg`, `assets/trec-pilot-latency.svg` |
+| The published charts | The Hit@1 chart and its result table are in the [README](../../README.md#benchmark); the per-K and latency charts are below. |
 
 The report is the record. This page does not repeat its tables, and no result
 table here replaces a row that the report states with its denominator.
+
+## Candidate depth and latency
+
+Candidate Hit@K shows how deep the first judged-relevant document sits. BM25 and
+TF-IDF score every corpus document, so their top-K is a slice of the whole
+corpus; Jev can offer at most 20 candidates.
+
+![Line chart of Candidate Hit@K at K = 1, 5, 10, 20, 50 and 100 on the condition-A pilot: BM25 44-93%, TF-IDF 40-84%, Spotlight 16-46%, Random and Kaseifu Discovery with default terms 0%, Jev 0-5%.](../../assets/trec-pilot-candidate-hitk.svg)
+
+Each point is the share of inputs with at least one known positive in the first
+K candidates. Higher values mean a positive appeared within a shorter candidate
+list; this is Candidate Hit@K, not conventional Recall@K.
+
+Per-input latency on the same condition-A run, log scale. It was measured at one
+corpus size only (528,155 documents) on a 4-vCPU guest, so it is not a scaling
+curve and the absolute values are environment-specific.
+
+![Grouped horizontal bar chart on a log scale of mean and p95 per-input latency: random 4/7 ms, Kaseifu Discovery 228.8/265 ms, Jev 107.5/173 ms, TF-IDF 83.7/104 ms, Spotlight 491/1082 ms, BM25 1473/2463 ms.](../../assets/trec-pilot-latency.svg)
+
+For each system the two bars show mean and p95 time per input; lower is faster.
+The log scale means equal visual distances represent ratios, not equal
+millisecond increments.
 
 ## Constraints
 
