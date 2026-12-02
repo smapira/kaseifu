@@ -81,11 +81,12 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   while Data is disabled, so `IndexReport.indexing_enabled=true` alone is not
   evidence of the image volume's state. Use direct `mdutil -s` on Discovery and
   the actual scoped `mdfind` probes together.
-- The earlier #46 capacity calculation and the 2026-11-30 volume-expansion
-  authorization remain unresolved. The 2026-12-02 checks measured 11 GiB free
-  and passed the full gates, but they do not settle that historical
-  authorization or the expansion's provenance. Do not resize or clean up
-  without separate, specific authorization.
+- The earlier #46 capacity calculation is superseded by the 2026-12-02 checks (11
+  GiB free, full gates passing). The 2026-11-30 volume expansion was confirmed as
+  authorized in advance by the owner on 2026-12-02, so the B–D provenance is not
+  in question and #46's "this issue authorizes nothing" sentence is out of date
+  for that one action. Do not resize or clean up anything else without separate,
+  specific authorization.
 - The Tart Guest Agent was unavailable, but SSH to the guest worked. No agent
   installation/configuration was needed or performed. The pre-existing guest
   binary is version 0.16.0 (SHA-256 `8876efd3…`), but its source commit/hash has

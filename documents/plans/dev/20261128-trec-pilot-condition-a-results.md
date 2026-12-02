@@ -154,10 +154,16 @@ modified.
 | C | `fe9cb2f7…` | 528,155 checked, 0 mismatches | ready, 100/100 + 100/100 | 528,155 / 528,008 |
 | D | `05863b36…` | 528,155 checked, 0 mismatches | ready, 100/100 + 100/100 | 528,155 / 528,008 |
 
-### 3.1 Provenance question: the 2026-11-30 guest volume expansion (unresolved)
+### 3.1 Provenance question: the 2026-11-30 guest volume expansion (resolved by the owner's statement)
 
-The "2026-11-30 guest rebuild" paragraph above is inconsistent with #46, and
-this correction does not settle it. Neither side is edited to match the other.
+The "2026-11-30 guest rebuild" paragraph above is inconsistent with #46. **The
+owner resolved it on 2026-12-02: the volume expansion was authorized in advance**,
+so the operation was authorized outside #46 and that issue's "creating this issue
+does not authorize any of the above" sentence is out of date for that one action.
+Reading (a) below therefore applies: the B–D provenance is not in question and the
+recorded values stand as guest measurements. No repository artifact could supply
+this; it is the owner's statement, recorded here with its date, and the rest of
+this section is kept as the record of how far the repository alone could get.
 
 - **What #46 records.** #46 is the environment-preparation issue for exactly this
   work. Creating, resizing, reconfiguring or snapshotting a VM is listed as out
@@ -177,13 +183,11 @@ this correction does not settle it. Neither side is edited to match the other.
   observations below establish that a separate benchmark image and its
   condition directories exist, but do not validate their contents against the
   recorded run artifacts or settle authorization (section 13).
-- **State: unknown, pending the owner's confirmation.** Two readings stay open
-  and neither is asserted here. (a) The operation was authorized outside #46,
-  in which case #46's scope statement is out of date for that one action and
-  #46 needs the amendment. (b) It was not performed as described, in which case
-  the *provenance* of the B–D values is wrong — not the numbers themselves —
-  and those cells need re-measurement before they can be cited as guest
-  results.
+- **State (resolved 2026-12-02).** The owner confirmed reading (a): the operation
+  was authorized outside #46, so #46's scope statement is out of date for that one
+  action. Reading (b) - that the B–D values have no provenance - is therefore not
+  the case. Before that statement the section recorded both readings as open,
+  because the repository alone could not choose between them.
 - **Read-only current guest investigation (2026-12-02).** The first check used
   the runbook's expected `~/Documents/kaseifu-benchmark`, which is absent. That
   path assumption was wrong; it was not evidence that the prior data had

@@ -1184,11 +1184,10 @@ Kaseifu Discovery's coverage fell from 0.24 with `DOCNO` names to 0.00 with
 opaque names (Hit@1 was 0.00 in every condition); those runs used the file name
 and metadata terms, which is no longer the product default. Jev answered `NONE`
 on every eligible input under opaque names, and BM25 stayed the stronger reranker
-of the frozen Spotlight list in all four conditions. One historical question is
-recorded in that report and not resolved here: the guest volume expansion the
-B–D work relied on has no recorded authorization (section 3.1). It does not
-affect the values below, which were taken on the current scatter trees after
-`verify-scatter`. The table below is a condition-A result, not an A–D average.
+of the frozen Spotlight list in all four conditions. The guest volume expansion
+the B–D work relied on was authorized in advance, which the owner confirmed on
+2026-12-02 (the aggregate report's section 3.1 records when the repository alone
+could not settle it). The table below is a condition-A result, not an A–D average.
 See the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
 for the gates, the per-K comparison, the A–D matrix and the measured costs.
 
