@@ -62,6 +62,7 @@ pub fn shape_indicator(home: &Path, repository: &Path, user: &Path, score: f64) 
         &DirectoryShape {
             home: Some(home.to_path_buf()),
             known_dir: None,
+            ..DirectoryShape::default()
         },
     );
     ShapeIndicator {

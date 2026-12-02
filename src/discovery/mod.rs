@@ -19,8 +19,9 @@ pub use candidates::{
 pub use destinations::is_excluded_destination;
 pub use scope::{resolve_scope, resolve_scope_with};
 pub use scoring::{
-    DirectoryShape, adjust_for_shape, aggregate_directory_score, depth_below_home, extension_match,
-    filename_similarity, normalize_name, score_file, token_jaccard,
+    DirectoryShape, ShapeCoefficients, adjust_for_shape, aggregate_directory_score,
+    depth_below_home, extension_match, filename_similarity, is_inside_git_worktree, normalize_name,
+    score_file, token_jaccard,
 };
 pub use search_terms::{
     extract_terms, extract_terms_sorted, normalize_terms, normalize_terms_whole_words,
@@ -77,6 +78,8 @@ fn directory_shape(target_extension: Option<&str>) -> DirectoryShape {
     DirectoryShape {
         home: dirs::home_dir(),
         known_dir: known,
+        // The product path always applies the shipped coefficients.
+        coefficients: ShapeCoefficients::default(),
     }
 }
 
@@ -236,6 +239,26 @@ pub fn discover_with_outcome<F>(
 where
     F: Fn(&str, usize) -> anyhow::Result<Vec<String>>,
 {
+    let shape = directory_shape(normalized.target.extension.as_deref());
+    discover_with_outcome_and_shape(normalized, search, &shape)
+}
+
+/// [`discover_with_outcome`] with the path-shape facts and coefficients
+/// supplied by the caller instead of read from this machine.
+///
+/// The product path resolves the shape from the environment ([`directory_shape`]:
+/// the real home and the real standard folder). The issue #23 calibration
+/// supplies a fixture's own home and standard folder and the coefficient set it
+/// is measuring, so the same inputs can be ranked once per coefficient value
+/// without touching the real layout.
+pub fn discover_with_outcome_and_shape<F>(
+    normalized: NormalizedFileContext,
+    search: F,
+    shape: &DirectoryShape,
+) -> anyhow::Result<DiscoveryOutcome>
+where
+    F: Fn(&str, usize) -> anyhow::Result<Vec<String>>,
+{
     // Step 1: Extract search terms from normalized context
     let raw_terms = extract_terms(&normalized);
     let terms = normalize_terms(&raw_terms);
@@ -276,9 +299,8 @@ where
     // tree, generated name) is dropped by the aggregation itself - see
     // `destinations` for the rules. The path-shape facts of this run adjust
     // the directory score (issue #19) and never remove a candidate.
-    let shape = directory_shape(target_ext.as_deref());
     let mut candidates =
-        candidates::aggregate_by_directory_with_shape(similar_files, &[target_parent], &shape)?;
+        candidates::aggregate_by_directory_with_shape(similar_files, &[target_parent], shape)?;
 
     // Step 4: Keep the ranked head. Truncation lives here (and not in the
     // search) so the ranking, not the raw hit order, decides the cut.

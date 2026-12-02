@@ -144,6 +144,7 @@ fn v119_depth_penalty_orders_otherwise_equal_directories() {
     let shape = DirectoryShape {
         home: Some(root.clone()),
         known_dir: None,
+        ..DirectoryShape::default()
     };
 
     let candidates = ranked(vec![evidence(&deep, 0.5), evidence(&shallow, 0.5)], &shape);
@@ -178,6 +179,7 @@ fn v119_a_worktree_path_does_not_outrank_a_user_folder() {
     let shape = DirectoryShape {
         home: Some(home.to_path_buf()),
         known_dir: None,
+        ..DirectoryShape::default()
     };
 
     let (repository_score, repository_reasons) =
@@ -211,6 +213,7 @@ fn v119_a_worktree_path_does_not_outrank_a_user_folder() {
         &DirectoryShape {
             home: Some(home.to_path_buf()),
             known_dir: None,
+            ..DirectoryShape::default()
         },
     );
     assert_eq!(candidates[0].path, user_images);
@@ -233,6 +236,7 @@ fn v119_the_standard_folder_gets_the_prior_bonus() {
     let shape = DirectoryShape {
         home: Some(root.clone()),
         known_dir: Some(pictures.clone()),
+        ..DirectoryShape::default()
     };
 
     let candidates = ranked(
@@ -267,6 +271,7 @@ fn v119_shape_terms_are_penalties_not_exclusions() {
         &DirectoryShape {
             home: Some(root.clone()),
             known_dir: None,
+            ..DirectoryShape::default()
         },
     );
     assert!(score >= 0.0, "a score never goes negative: {score}");
@@ -277,6 +282,7 @@ fn v119_shape_terms_are_penalties_not_exclusions() {
         &DirectoryShape {
             home: Some(root.clone()),
             known_dir: None,
+            ..DirectoryShape::default()
         },
     );
     assert_eq!(candidates.len(), 1);
@@ -294,6 +300,7 @@ fn v119_a_shape_without_facts_changes_no_score() {
         &DirectoryShape {
             home: Some(root.clone()),
             known_dir: None,
+            ..DirectoryShape::default()
         },
     );
     assert_eq!(

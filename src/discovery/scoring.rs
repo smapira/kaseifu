@@ -275,6 +275,8 @@ pub fn aggregate_directory_score(mut scores: Vec<f64>) -> f64 {
 pub const DEPTH_BASE_LEVELS: usize = 3;
 
 /// Penalty per path level beyond [`DEPTH_BASE_LEVELS`].
+///
+/// The shipped default of [`ShapeCoefficients::depth_per_level`].
 pub const DEPTH_PENALTY_PER_LEVEL: f64 = 0.015;
 
 /// How many levels the depth penalty counts at most.
@@ -286,24 +288,59 @@ pub const MAX_DEPTH_LEVELS: usize = 8;
 /// outranked a user folder on equal filename evidence. Code belongs in a
 /// repository, pictures do not, and the path shape is the only evidence that
 /// says so without a list of banned paths.
+///
+/// The shipped default of [`ShapeCoefficients::worktree`].
 pub const WORKTREE_PENALTY: f64 = 0.18;
 
 /// Bonus for the standard folder of the target's own type (issue #18).
+///
+/// The shipped default of [`ShapeCoefficients::known_dir`].
 pub const KNOWN_DIR_BONUS: f64 = 0.10;
 
 /// How far up the tree the worktree check walks before giving up.
 const MAX_ANCESTOR_LEVELS: usize = 32;
 
-/// The path-shape facts a directory score is adjusted with.
+/// The three coefficients [`adjust_for_shape`] applies (issue #23).
 ///
-/// Default (no home, no standard folder) adjusts nothing, so a caller that does
-/// not know these facts keeps the historical score exactly.
+/// They are one value so a calibration can vary them without a rebuild: the
+/// constants above stay the shipped values, and [`ShapeCoefficients::default`]
+/// reproduces them exactly, so every caller that does not name them keeps the
+/// historical numbers (`0.015`, `0.18`, `0.10`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeCoefficients {
+    /// Subtracted once per level beyond [`DEPTH_BASE_LEVELS`].
+    pub depth_per_level: f64,
+    /// Subtracted from a directory inside a git working tree.
+    pub worktree: f64,
+    /// Added to the standard folder of the target's own type.
+    pub known_dir: f64,
+}
+
+impl Default for ShapeCoefficients {
+    fn default() -> Self {
+        Self {
+            depth_per_level: DEPTH_PENALTY_PER_LEVEL,
+            worktree: WORKTREE_PENALTY,
+            known_dir: KNOWN_DIR_BONUS,
+        }
+    }
+}
+
+/// The path-shape facts a directory score is adjusted with, and the
+/// coefficients they are adjusted by.
+///
+/// Default (no home, no standard folder, the shipped coefficients) applies only
+/// the working-tree term, so a caller that does not know these facts keeps the
+/// historical score exactly.
 #[derive(Debug, Clone, Default)]
 pub struct DirectoryShape {
     /// The user's home directory, the reference for depth.
     pub home: Option<PathBuf>,
     /// The standard folder for the target's type, when one exists.
     pub known_dir: Option<PathBuf>,
+    /// The coefficients this run applies (the shipped defaults unless a
+    /// calibration names others).
+    pub coefficients: ShapeCoefficients,
 }
 
 /// Path levels of `dir` below `home` (the whole component count when the
@@ -332,8 +369,8 @@ pub fn depth_below_home(dir: &str, home: Option<&Path>) -> usize {
 /// `.git` file) and its subdirectories all answer true, and a plain folder of
 /// documents answers false. The walk stops after [`MAX_ANCESTOR_LEVELS`] so a
 /// pathological path cannot make scoring unbounded.
-fn is_inside_git_worktree(dir: &str) -> bool {
-    let mut current = Path::new(dir);
+pub fn is_inside_git_worktree(dir: impl AsRef<Path>) -> bool {
+    let mut current = dir.as_ref();
     for _ in 0..MAX_ANCESTOR_LEVELS {
         if current.join(".git").exists() {
             return true;
@@ -361,19 +398,19 @@ pub fn adjust_for_shape(score: f64, dir: &str, shape: &DirectoryShape) -> (f64, 
         .saturating_sub(DEPTH_BASE_LEVELS)
         .min(MAX_DEPTH_LEVELS);
     if levels > 0 {
-        adjusted -= DEPTH_PENALTY_PER_LEVEL * levels as f64;
+        adjusted -= shape.coefficients.depth_per_level * levels as f64;
         reasons.push(format!("depth penalty: {depth} levels below home"));
     }
 
     if is_inside_git_worktree(dir) {
-        adjusted -= WORKTREE_PENALTY;
+        adjusted -= shape.coefficients.worktree;
         reasons.push("inside a git working tree".to_string());
     }
 
     if let Some(known) = shape.known_dir.as_deref()
         && same_directory(dir, known)
     {
-        adjusted += KNOWN_DIR_BONUS;
+        adjusted += shape.coefficients.known_dir;
         reasons.push("standard folder for this file type".to_string());
     }
 

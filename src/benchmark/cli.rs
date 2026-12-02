@@ -31,6 +31,7 @@ use super::{
     BENCHMARK_ID, DEFAULT_CANDIDATE_K, DEFAULT_INDEX_SAMPLES, DEFAULT_MAX_INPUTS, DEFAULT_SEED,
     DEFAULT_TIMEOUT_MS, Workspace,
 };
+use crate::discovery::ShapeCoefficients;
 
 /// Output format of the command itself (the run JSON/CSV files are always
 /// written; this only controls what the terminal shows).
@@ -49,6 +50,74 @@ fn parse_candidate_k(value: &str) -> Result<usize, String> {
     } else {
         Ok(parsed)
     }
+}
+
+/// The three path-shape coefficients, spelled as their constants are.
+const SHAPE_COEFFICIENT_NAMES: [&str; 3] = ["depth-per-level", "worktree", "known-dir"];
+
+/// `--shape-coefficients depth-per-level=<number>,worktree=<number>,known-dir=<number>`
+/// (issue #23).
+///
+/// All three are required: a calibration changes one coefficient at a time
+/// against the shipped values of the others, so a partial set would silently
+/// mean "the shipped value" for the missing one and the arm would be mislabelled.
+fn parse_shape_coefficients(value: &str) -> Result<ShapeCoefficients, String> {
+    let mut given: [Option<f64>; 3] = [None; 3];
+    for part in value.split(',') {
+        let (name, raw) = part
+            .split_once('=')
+            .ok_or_else(|| format!("shape coefficient is not name=value: {part}"))?;
+        let name = name.trim();
+        let slot = SHAPE_COEFFICIENT_NAMES
+            .iter()
+            .position(|known| *known == name)
+            .ok_or_else(|| {
+                format!(
+                    "unknown shape coefficient: {name} (expected {})",
+                    SHAPE_COEFFICIENT_NAMES.join(", ")
+                )
+            })?;
+        if given[slot].is_some() {
+            return Err(format!("shape coefficient given twice: {name}"));
+        }
+        given[slot] = Some(shape_coefficient_value(name, raw.trim())?);
+    }
+    let missing: Vec<&str> = SHAPE_COEFFICIENT_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(slot, _)| given[*slot].is_none())
+        .map(|(_, name)| *name)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "shape coefficients must give all three names; missing {}",
+            missing.join(", ")
+        ));
+    }
+    match given {
+        [Some(depth_per_level), Some(worktree), Some(known_dir)] => Ok(ShapeCoefficients {
+            depth_per_level,
+            worktree,
+            known_dir,
+        }),
+        // Unreachable: every name is checked above, so all three slots are filled.
+        _ => Err("shape coefficients are incomplete".to_string()),
+    }
+}
+
+/// One coefficient: a finite number between 0 and 1.
+///
+/// Directory scores are clamped to `0..=1`, so a coefficient outside that range
+/// is no longer a penalty or a bonus; `NaN` and the infinities are refused
+/// because they would make every comparison in the ranking arbitrary.
+fn shape_coefficient_value(name: &str, raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("{name} is not a number: {raw}"))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!("{name} must be between 0 and 1: {raw}"));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Parser)]
@@ -260,6 +329,33 @@ pub enum Command {
         jev_include_body: bool,
     },
 
+    /// Measure the path-shape coefficients on a generated fixture (issue #23).
+    ///
+    /// Writes the fixture under --fixture, ranks every labelled input with the
+    /// given coefficients, and prints the aggregates one calibration round
+    /// compares. No TREC data and no real home layout is read or written.
+    Calibrate {
+        /// Private directory for the generated fixture. Absolute, outside a git
+        /// working tree and outside the folders discovery never offers; it is
+        /// created when missing and its generated files are rewritten.
+        #[arg(long, value_name = "DIR")]
+        fixture: PathBuf,
+
+        /// All three path-shape coefficients, explicitly:
+        /// depth-per-level=<number>,worktree=<number>,known-dir=<number>, each
+        /// between 0 and 1. Omit to keep the shipped constants.
+        #[arg(
+            long,
+            value_name = "KEY=VALUE,...",
+            value_parser = parse_shape_coefficients
+        )]
+        shape_coefficients: Option<ShapeCoefficients>,
+
+        /// Per-mdfind timeout in milliseconds.
+        #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
+        timeout_ms: u64,
+    },
+
     /// Measure the Phase 9 numbers (FFI, inference, session reuse, folder
     /// sampling, video, memory) on this machine.
     Perf {
@@ -394,6 +490,16 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             },
         ),
         Command::Compare => compare_command(cli, &workspace),
+        Command::Calibrate {
+            fixture,
+            shape_coefficients,
+            timeout_ms,
+        } => calibrate_command(
+            cli,
+            fixture,
+            shape_coefficients.unwrap_or_default(),
+            *timeout_ms,
+        ),
         Command::Perf {
             generations,
             reuse_session,
@@ -855,6 +961,75 @@ fn cleanup_command(cli: &Cli, workspace: &Workspace, execute: bool, yes: bool) -
         println!("note: the raw corpus is never touched by cleanup");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// calibrate
+// ---------------------------------------------------------------------------
+
+/// `calibrate`: generate the path-shape fixture, rank it with one coefficient
+/// set and print the aggregates (issue #23).
+///
+/// The fixture is regenerated on every run, so every arm of one round reads the
+/// same tree, and the search is scoped to the fixture root and every hit is
+/// re-checked against it, so a calibration never sees the rest of the index.
+fn calibrate_command(
+    cli: &Cli,
+    root: &Path,
+    coefficients: ShapeCoefficients,
+    timeout_ms: u64,
+) -> Result<ExitCode> {
+    let diag = Diag::for_format(cli.format);
+    if let Err(error) = super::calibration::validate_fixture_root(root) {
+        diag.fail(format!("FAIL fixture: {error}"));
+        return Ok(ExitCode::from(1));
+    }
+    let fixture = super::calibration::generate(root)?;
+    let scope = fixture.root().to_path_buf();
+    let search = ScopedSearch::new(scope.clone(), timeout_ms);
+    let report =
+        super::calibration::measure(&fixture, &fixture.shape(coefficients), |query, limit| {
+            let hits = search.search(query, limit)?;
+            Ok(hits
+                .into_iter()
+                .filter(|hit| super::is_inside(&scope, Path::new(hit)))
+                .collect())
+        })?;
+    if cli.format == Format::Json {
+        emit_json(&report)?;
+    } else {
+        print_calibration(&report);
+    }
+    if report.no_candidate_rate >= 1.0 {
+        diag.fail("FAIL calibrate: no input produced a candidate");
+        diag.fail(format!(
+            "note: let Spotlight index {} and run the same command again",
+            report.fixture
+        ));
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_calibration(report: &super::calibration::CalibrationReport) {
+    println!("kaseifu-bench calibrate");
+    println!("fixture: {}", report.fixture);
+    println!(
+        "files: {} / labelled inputs: {} / correct folder: {}",
+        report.files, report.inputs, report.correct_dir
+    );
+    println!(
+        "coefficients: depth-per-level {} / worktree {} / known-dir {}",
+        report.depth_per_level, report.worktree, report.known_dir
+    );
+    println!(
+        "nDCG@5: {:.4} / top-1: {:.4} / in top-5: {:.4}",
+        report.ndcg_at_5, report.top1_accuracy, report.in_top5_accuracy
+    );
+    println!(
+        "no candidate: {:.4} / truncated inputs: {}",
+        report.no_candidate_rate, report.truncated_inputs
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1779,6 +1954,7 @@ mod tests {
             "verify-scatter",
             "cleanup",
             "run",
+            "calibrate",
             "compare",
         ] {
             assert!(help.contains(name), "missing subcommand {name}");
@@ -1801,6 +1977,119 @@ mod tests {
         .unwrap();
         assert_eq!(cli.workspace, Some(PathBuf::from("/tmp/ws")));
         assert_eq!(cli.format, Format::Json);
+    }
+
+    #[test]
+    fn calibrate_defaults_to_the_shipped_coefficients() {
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "calibrate",
+            "--fixture",
+            "/Volumes/CalibrationFixture",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Calibrate {
+                fixture,
+                shape_coefficients,
+                timeout_ms,
+            } => {
+                assert_eq!(fixture, PathBuf::from("/Volumes/CalibrationFixture"));
+                assert_eq!(
+                    shape_coefficients.unwrap_or_default(),
+                    ShapeCoefficients::default(),
+                    "omitting the option keeps the shipped constants"
+                );
+                assert_eq!(timeout_ms, DEFAULT_TIMEOUT_MS);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["kaseifu-bench", "calibrate"]).is_err(),
+            "the fixture directory is required"
+        );
+    }
+
+    /// Issue #23: one option, all three coefficients, and no silent default for
+    /// the ones an arm forgot - a mislabelled arm is worse than a usage error.
+    #[test]
+    fn the_shape_coefficients_are_all_three_or_nothing() {
+        assert_eq!(
+            parse_shape_coefficients("depth-per-level=0.030,worktree=0.300,known-dir=0.200")
+                .expect("a complete set"),
+            ShapeCoefficients {
+                depth_per_level: 0.030,
+                worktree: 0.300,
+                known_dir: 0.200,
+            }
+        );
+        assert_eq!(
+            parse_shape_coefficients(" depth-per-level = 0 , worktree = 0 , known-dir = 0 ")
+                .expect("spacing is tolerated"),
+            ShapeCoefficients {
+                depth_per_level: 0.0,
+                worktree: 0.0,
+                known_dir: 0.0,
+            }
+        );
+
+        for (value, expected) in [
+            ("depth-per-level=0.030", "missing worktree, known-dir"),
+            ("depth-per-level=0.030,worktree=0.1", "missing known-dir"),
+            (
+                "depth=0.030,worktree=0.1,known-dir=0.1",
+                "unknown shape coefficient",
+            ),
+            (
+                "depth-per-level=0.030,worktree=0.1,known-dir=0.1,known-dir=0.2",
+                "given twice",
+            ),
+            (
+                "depth-per-level=2,worktree=0.1,known-dir=0.1",
+                "must be between 0 and 1",
+            ),
+            (
+                "depth-per-level=-0.1,worktree=0.1,known-dir=0.1",
+                "must be between 0 and 1",
+            ),
+            (
+                "depth-per-level=nan,worktree=0.1,known-dir=0.1",
+                "must be between 0 and 1",
+            ),
+            (
+                "depth-per-level=high,worktree=0.1,known-dir=0.1",
+                "is not a number",
+            ),
+            ("worktree", "is not name=value"),
+        ] {
+            let error = parse_shape_coefficients(value).expect_err(value);
+            assert!(error.contains(expected), "{value}: {error}");
+        }
+
+        // The option reaches clap, so a bad value is a usage error rather than
+        // a silently shipped constant.
+        assert!(
+            Cli::try_parse_from([
+                "kaseifu-bench",
+                "calibrate",
+                "--fixture",
+                "/Volumes/CalibrationFixture",
+                "--shape-coefficients",
+                "depth-per-level=0.030,worktree=0.1,known-dir=0.1",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "kaseifu-bench",
+                "calibrate",
+                "--fixture",
+                "/Volumes/CalibrationFixture",
+                "--shape-coefficients",
+                "depth-per-level=0.030",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
