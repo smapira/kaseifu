@@ -192,29 +192,29 @@ this correction does not settle it. Neither side is edited to match the other.
   report all 528,155 files missing; that was a mount-path mismatch, not evidence
   of data loss.
 
-  After the owner authorized indexing, `mdutil -i on` succeeded on the existing
-  `TartTrecDiscovery` volume (no `-E`, erase or index reset). `mdutil -s` reported
-  that volume enabled. The five-sample `check-index` passed for A, B, C and D:
-  each had 5/5 filename hits, 5/5 content hits, zero reasons and 528,155
-  documents. This is a sample gate only, not the #44 100-sample/full-coverage
-  gate. `IndexReport.indexing_enabled` reads `/` and `/System/Volumes/Data`,
-  preferring `/`; `/` is enabled while Data and `TartTrecIndex` remain disabled.
-  Use the direct `mdutil -s` result for the Discovery volume and scoped `mdfind`
-  probes when interpreting readiness. Data volume free space remained about 11
-  GiB at `df`'s display precision before and after the indexing command; no disk
-  resize was done. No corpus data or manifests were moved, deleted or changed.
+  After the owner authorized indexing, `mdutil -i on /Volumes/TartTrecDiscovery`
+  succeeded as the guest admin user without `sudo` or `-E`; direct `mdutil -s`
+  reported the Discovery volume enabled. The 5-sample `check-index` passed for
+  A, B, C and D: each report had `ready: true`, 5/5 filename hits, 5/5 content
+  hits, zero reasons and 528,155 documents. This is sampled evidence only, not
+  the #44 100-sample/full-coverage gate. `IndexReport.indexing_enabled` reads
+  `/` and `/System/Volumes/Data`, preferring `/`; `/` is enabled while Data and
+  `TartTrecIndex` remain disabled. Use direct `mdutil -s` for Discovery and the
+  scoped `mdfind` probes when interpreting readiness. Data volume free space
+  remained about 11 GiB at `df`'s display precision before and after enabling.
+  No disk resize, corpus move/deletion, or index erase/reset occurred.
 
   Full `verify-scatter` completed for A, B and C: each checked 528,155 files
-  with zero missing files, size/digest/mtime/filename mismatches or extras. D's
-  full verification was in progress when the owner requested a report and was
-  stopped; it has no full-verification result yet. The images were detached
-  after the checks. The guest binary is version 0.16.0, but its source
-  commit/hash has not been matched to the current worktree. No benchmark run or
-  Jev request was made. SSH worked; no Tart Guest Agent installation or
-  configuration was needed. The reason indexing was originally disabled remains
-  unknown: the checked marker, shell history and unified log did not identify
-  the state change. Authorization for the historical volume expansion is also
-  unresolved.
+  with zero missing files, size/digest/mtime/filename mismatches or extras. A
+  full verification of D is in progress; the previous D attempt was interrupted
+  when the owner requested a report, so D has no completed result yet. The
+  images are detached between checks. The guest binary is version 0.16.0, but
+  its source commit/hash has not been matched to the current worktree. No
+  evaluation run or Jev request was made. SSH worked; no Tart Guest Agent
+  installation/configuration was needed.
+  The reason indexing was originally disabled remains unknown: the checked
+  marker, shell history and unified log did not identify the state change.
+  Authorization for the historical volume expansion is also unresolved.
 - **Evidence that would settle it, without a new measurement.** (1) The owner's
   statement of whether a guest disk/volume operation was authorized, and when.
   (2) The guest's own read-only record: `diskutil list` / `diskutil apfs list`

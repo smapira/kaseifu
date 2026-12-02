@@ -59,34 +59,31 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   only a metadata sample.
 - Full `verify-scatter` completed for A, B and C: each checked 528,155 files with
   zero missing files, size/digest/mtime/filename mismatches, or extras. D was
-  started but stopped when the owner requested a report; its full verification
-  has no result. No corpus file, manifest, run, or index was modified by these
-  verification commands.
-- At the first check, the guest Data volume had 10 GiB available and Spotlight
-  indexing was disabled on Data, Discovery, and Index volumes. No
-  `.metadata_never_index` marker was present at the checked roots; guest shell
-  history and seven-day `mdutil` unified logs contained no recognized command
-  that explained the disabled state. The cause remains unknown.
-- The owner authorized enabling Spotlight on `TartTrecDiscovery`. The command
-  `mdutil -i on /Volumes/TartTrecDiscovery` succeeded as the guest admin user,
-  without `sudo` or `mdutil -E`. `mdutil -s` then reported the Discovery volume
-  enabled. Data and the separate `TartTrecIndex` volume remain disabled. The
-  guest Data volume stayed at about 11 GiB free at `df`'s display precision;
-  the read-write image reported about 11 GiB available while mounted. No disk
-  resize, cleanup, data move, or index reset/rebuild was performed.
-- Five-sample `check-index` passed for A, B, C and D: each report had 5/5 name
-  hits, 5/5 content hits, zero reasons and 528,155 documents. This is a sample
-  check, not full index coverage and not the #44 required 100-sample gate.
-  `src/benchmark/gate.rs::check_index` reads `mdutil` status for `/` and
-  `/System/Volumes/Data`, preferring `/`, not the scatter root; `/` is enabled
-  while Data is disabled. Thus `IndexReport.indexing_enabled=true` alone is not
-  evidence of the image's indexing state; use `mdutil -s` on the Discovery
-  volume and the scoped probe results together.
+  started but interrupted when the owner requested a report; it has no completed
+  full-verification result yet. Completed verification did not modify corpus
+  files or manifests.
+- At the first check, indexing was disabled on Data, Discovery, and Index
+  volumes. No `.metadata_never_index` marker was present at the checked roots;
+  guest shell history and seven-day `mdutil` unified logs had no recognized
+  state-change command. The original cause remains unknown.
+- With explicit owner authorization, `mdutil -i on /Volumes/TartTrecDiscovery`
+  succeeded as the guest admin user without `sudo` or `mdutil -E`. Direct
+  `mdutil -s` reported Discovery indexing enabled; Data and the separate
+  `TartTrecIndex` volume remain disabled. Five-sample `check-index` passed for
+  A, B, C and D: each report had `ready=true`, 528,155 documents, 5/5 name hits,
+  5/5 content hits and zero reasons. This is sampled evidence only, not full
+  index coverage or the #44 required 100-sample gate. Data-volume free space
+  remained about 11 GiB at `df`'s display precision before and after enabling;
+  no resize, cleanup, data move, or index reset/rebuild was performed.
+- `src/benchmark/gate.rs::check_index` reads `mdutil` status for `/` and
+  `/System/Volumes/Data`, preferring `/`, not the scatter root. `/` is enabled
+  while Data is disabled, so `IndexReport.indexing_enabled=true` alone is not
+  evidence of the image volume's state. Use direct `mdutil -s` on Discovery and
+  the actual scoped `mdfind` probes together.
 - The earlier #46 capacity calculation and 2026-11-30 volume-expansion
-  authorization remain unresolved. The current images' presence and the sample
-  checks do not settle that provenance or the capacity needed for further
-  indexing/writes. Do not resize or clean up without separate, specific
-  authorization.
+  authorization remain unresolved; the presence of the sparse images and
+  sampled index checks do not settle full capacity or provenance. Do not resize
+  or clean up without separate, specific authorization.
 - The Tart Guest Agent was unavailable, but SSH to the guest worked. No agent
   installation/configuration was needed or performed. The guest binary is
   version 0.16.0, but its source commit/hash has not been matched to the current
