@@ -204,11 +204,9 @@ this correction does not settle it. Neither side is edited to match the other.
   remained about 11 GiB at `df`'s display precision before and after enabling.
   No disk resize, corpus move/deletion, or index erase/reset occurred.
 
-  Full `verify-scatter` completed for A, B and C: each checked 528,155 files
-  with zero missing files, size/digest/mtime/filename mismatches or extras. A
-  full verification of D is in progress; the previous D attempt was interrupted
-  when the owner requested a report, so D has no completed result yet. The
-  images are detached between checks. The guest binary is version 0.16.0, but
+  Full `verify-scatter` completed for A, B, C and D: each checked 528,155 files
+  with zero missing files, size/digest/mtime/filename mismatches or extras. The
+  images are detached after checks. The guest binary is version 0.16.0, but
   its source commit/hash has not been matched to the current worktree. No
   evaluation run or Jev request was made. SSH worked; no Tart Guest Agent
   installation/configuration was needed.

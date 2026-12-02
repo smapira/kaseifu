@@ -57,11 +57,9 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   workspaces. Each scatter manifest lists 528,155 files. Five evenly spaced
   manifest entries per condition had matching file presence and sizes; this is
   only a metadata sample.
-- Full `verify-scatter` completed for A, B and C: each checked 528,155 files with
-  zero missing files, size/digest/mtime/filename mismatches, or extras. D was
-  started but interrupted when the owner requested a report; it has no completed
-  full-verification result yet. Completed verification did not modify corpus
-  files or manifests.
+- Full `verify-scatter` completed for A, B, C and D: each checked 528,155 files
+  with zero missing files, size/digest/mtime/filename mismatches, or extras.
+  Completed verification did not modify corpus files or manifests.
 - At the first check, indexing was disabled on Data, Discovery, and Index
   volumes. No `.metadata_never_index` marker was present at the checked roots;
   guest shell history and seven-day `mdutil` unified logs had no recognized
