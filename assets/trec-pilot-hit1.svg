@@ -54,7 +54,7 @@
     <text x="274" y="378" font-size="15" font-weight="700" fill="#0b3d5c">0%</text>
 
     <!-- Kaseifu Discovery, file name and metadata (product default) -->
-    <text x="248" y="430" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">Kaseifu Discovery (default)</text>
+    <text x="248" y="430" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">Kaseifu Discovery (file name)</text>
     <rect x="262.5" y="410" width="3" height="30" fill="#9db4c2"/>
     <text x="274" y="430" font-size="15" font-weight="700" fill="#0b3d5c">0%</text>
 

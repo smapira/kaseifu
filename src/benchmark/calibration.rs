@@ -53,12 +53,20 @@ pub const FIXTURE_DEEP_DIR: &str = "Archive/2024/q1/q2/q3/q4/q5/q6/q7/q8/q9";
 /// The relative directories that hold one copy of every generated file name.
 const COPY_DIRS: [&str; 3] = [FIXTURE_CORRECT_DIR, FIXTURE_WORKTREE_DIR, FIXTURE_DEEP_DIR];
 
-/// Body of every generated file.
+/// Body of a generated file: its own file-name words.
 ///
-/// One line, identical everywhere, and containing none of the generated file
-/// names: a body hit can therefore never enter the measurement, which reads only
-/// what the name-and-directory evidence says.
-const FIXTURE_BODY: &str = "synthetic fixture text for the path shape calibration\n";
+/// Discovery reads a text file's body before its name (owner decision on
+/// 2026-12-02, so the #51 body rule is the product standard), so a body that
+/// said anything else would replace the name query the fixture is built around.
+/// Writing the name back keeps the search on the same words under either rule,
+/// and a name-word body adds no evidence the name does not already carry.
+fn body_of(path: &Path) -> String {
+    let words = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("{words}\n")
+}
 
 /// One generated input: the file to organize and the folder it belongs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,11 +174,12 @@ pub fn validate_fixture_root(root: &Path) -> Result<()> {
 
 /// Write the fixture under `root`.
 ///
-/// The layout and the text are fixed, so two generations produce the same tree
-/// and the same inputs for every coefficient value. Existing files are rewritten
-/// in place rather than removed: their paths stay in the Spotlight index, and
-/// their modification times stay fresh, which keeps the age adjustment (a median
-/// age under one day is ignored) out of the comparison.
+/// The layout and the text are fixed (each file's body is its own name words),
+/// so two generations produce the same tree and the same inputs for every
+/// coefficient value. Existing files are rewritten in place rather than removed:
+/// their paths stay in the Spotlight index, and their modification times stay
+/// fresh, which keeps the age adjustment (a median age under one day is ignored)
+/// out of the comparison.
 ///
 /// Call [`validate_fixture_root`] first: this function writes wherever it is
 /// pointed, and only the caller knows whether that place is inside a repository.
@@ -224,7 +233,7 @@ fn copy_name(index: usize, dir: &str) -> String {
 }
 
 fn write_body(path: &Path) -> Result<()> {
-    std::fs::write(path, FIXTURE_BODY).with_context(|| format!("cannot write {}", path.display()))
+    std::fs::write(path, body_of(path)).with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Rank the fixture's inputs with one coefficient set and report the aggregates.
@@ -253,10 +262,11 @@ where
             observed,
             &crate::context::image_metadata::MetadataOptions::default(),
         )?;
-        // Only the file name's own words become the query. The fixture's names
-        // are ours, so they need no metadata to describe them, and the machine's
-        // kind and content-type words would otherwise join the query and match
-        // every generated file alike - index state, not a coefficient effect.
+        // The query words are the fixture's own name words (its body carries
+        // them, so the body-first product path searches the same words). The
+        // machine's kind and content-type words would otherwise join a fallback
+        // query and match every generated file alike - index state, not a
+        // coefficient effect.
         normalized
             .semantic_signals
             .retain(|signal| signal.starts_with("F:"));

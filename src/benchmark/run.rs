@@ -17,9 +17,9 @@ use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
     Bm25Index, Bm25Params, Corpus, DiscoveryRankOrder, DiscoveryTermSource, DocRef, JevRerank,
-    KASEIFU_BODY_CONSTRAINT, KASEIFU_BODY_SANITIZED_CONSTRAINT, Prediction, System, TfIdfIndex,
-    canonical_candidates, canonical_docs, predict_jev_rerank, predict_kaseifu_with_source,
-    predict_random, predict_spotlight,
+    KASEIFU_BODY_CONSTRAINT, KASEIFU_BODY_SANITIZED_CONSTRAINT, KASEIFU_METADATA_ONLY_CONSTRAINT,
+    Prediction, System, TfIdfIndex, canonical_candidates, canonical_docs, predict_jev_rerank,
+    predict_kaseifu_with_source, predict_random, predict_spotlight,
 };
 use super::{
     BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
@@ -201,6 +201,10 @@ impl CandidateNormalization {
 
 /// Query-term statistics for one explicit `--discovery-terms` run: how many
 /// terms Discovery actually searched with, per input (issue #47).
+///
+/// A run on the product path (no flag) records no block, as before; its term
+/// rule is stated in `reproducibility.information_source` and in the constraint
+/// lines instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryTermStats {
     /// Source recorded for this run: `metadata`, `metadata-sorted`,
@@ -486,9 +490,10 @@ pub struct RunRequest<'a> {
     pub bm25_max_docs: usize,
     pub candidate_k: usize,
     pub timeout_ms: u64,
-    /// Benchmark-only term source for Kaseifu Discovery (issue #47). `None` and
-    /// `Some(Metadata)` both take the product path; the other values are the
-    /// experiment variants.
+    /// Benchmark-only term source for Kaseifu Discovery (issue #47). `None` is
+    /// the product path (the body first, the file name and metadata as its
+    /// fallback, since the owner made the #51 body rule the standard); the other
+    /// values pin one term rule for the experiment.
     pub discovery_terms: Option<DiscoveryTermSource>,
     /// Document order for the kaseifu document-level exit (issue #47 V4).
     /// [`DiscoveryRankOrder::ScoreMtimePath`] is the order this harness has
@@ -800,9 +805,7 @@ where
         let prediction = predict_kaseifu_with_source(
             path,
             corpus,
-            request
-                .discovery_terms
-                .unwrap_or(DiscoveryTermSource::Metadata),
+            request.discovery_terms,
             request.discovery_rank,
             search,
             request.candidate_k,
@@ -1039,7 +1042,9 @@ fn build_report(
 }
 
 /// Constraint texts for this run: the fixed five, except that the last line
-/// describes the actual term source when a body variant is used.
+/// describes the actual term source. The product path reads the body first, and
+/// a metadata-only run does not, so those two report different lines; the body
+/// variants name their own rule.
 fn constraints_for(discovery_terms: Option<DiscoveryTermSource>) -> Vec<String> {
     let mut lines: Vec<String> = CONSTRAINT_LINES
         .iter()
@@ -1050,7 +1055,12 @@ fn constraints_for(discovery_terms: Option<DiscoveryTermSource>) -> Vec<String> 
         Some(DiscoveryTermSource::BodySanitized) => {
             lines[4] = KASEIFU_BODY_SANITIZED_CONSTRAINT.to_string()
         }
-        _ => {}
+        Some(DiscoveryTermSource::Metadata)
+        | Some(DiscoveryTermSource::MetadataSorted)
+        | Some(DiscoveryTermSource::MetadataWordFilter) => {
+            lines[4] = KASEIFU_METADATA_ONLY_CONSTRAINT.to_string()
+        }
+        None => {}
     }
     lines
 }
@@ -1156,9 +1166,9 @@ pub fn distribution(values: &[f64]) -> Distribution {
     }
 }
 
-/// What this run actually looked at. A term-source variant or a document-order
-/// variant is a different information source from the product path, so the
-/// report must say so.
+/// What this run actually looked at. A term-source variant is a different
+/// information source from the product path, so the report must say so; the
+/// product path is body-first with the file name and metadata fallback.
 fn information_source_of(request: &RunRequest<'_>) -> String {
     information_source_for(
         request.system,
@@ -1179,6 +1189,7 @@ fn information_source_for(
         return system.information_source().to_string();
     }
     let base = match discovery_terms {
+        Some(DiscoveryTermSource::Metadata) => super::systems::KASEIFU_METADATA_INFORMATION_SOURCE,
         Some(DiscoveryTermSource::Body) => super::systems::KASEIFU_BODY_INFORMATION_SOURCE,
         Some(DiscoveryTermSource::BodySanitized) => {
             super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE
@@ -1189,7 +1200,7 @@ fn information_source_for(
         Some(DiscoveryTermSource::MetadataWordFilter) => {
             super::systems::KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE
         }
-        _ => system.information_source(),
+        None => system.information_source(),
     };
     match discovery_rank {
         DiscoveryRankOrder::ScoreMtimePath => base.to_string(),
@@ -2967,8 +2978,12 @@ mod tests {
     }
 
     /// Issue #51: the sanitized variant records its own constraint line and its
-    /// own information source, and both body variants keep the report shape (the
-    /// same five constraint lines, the same fields) that the first one had.
+    /// own information source, and every variant keeps the report shape (the
+    /// same five constraint lines, the same fields).
+    ///
+    /// The product default changed on the owner's instruction (2026-12-02): the
+    /// no-flag run now reads the target's body, so the generic last line describes
+    /// that, and a metadata-only run says so in its own line.
     #[test]
     fn the_sanitized_body_variant_records_its_own_source_and_constraint() {
         let fixed: Vec<String> = CONSTRAINT_LINES
@@ -2991,11 +3006,23 @@ mod tests {
             },
             "the first body rule keeps the line it had"
         );
-        assert_eq!(constraints_for(None), fixed);
+        assert_eq!(
+            constraints_for(None),
+            fixed,
+            "the no-flag run is the product path and the generic line describes it"
+        );
+        assert!(
+            fixed[4].contains("body"),
+            "the generic line names the body rule"
+        );
         assert_eq!(
             constraints_for(Some(DiscoveryTermSource::Metadata)),
-            fixed,
-            "the explicit product default is byte-identical to the default path"
+            {
+                let mut lines = fixed.clone();
+                lines[4] = super::super::systems::KASEIFU_METADATA_ONLY_CONSTRAINT.to_string();
+                lines
+            },
+            "a metadata-only run says it does not read the body"
         );
 
         let source = information_source_for(
@@ -3019,7 +3046,13 @@ mod tests {
         assert_eq!(
             information_source_for(System::Kaseifu, None, DiscoveryRankOrder::ScoreMtimePath),
             System::Kaseifu.information_source(),
-            "the product default path is untouched"
+            "the product path records the product text"
+        );
+        assert!(
+            System::Kaseifu
+                .information_source()
+                .contains("target document's own body"),
+            "the product text states the body-first rule"
         );
         assert_eq!(
             information_source_for(
@@ -3032,9 +3065,9 @@ mod tests {
         );
     }
 
-    /// Issue #47 V2 and V3: the two metadata rules name themselves in the report
-    /// without changing the fixed constraint lines, and the product default text
-    /// stays byte-identical.
+    /// Issue #47 V2 and V3: the two metadata rules name themselves in the report,
+    /// and they say they use no body terms - the product path reads the body
+    /// first since the owner's 2026-12-02 decision, these runs do not.
     #[test]
     fn the_metadata_variants_record_their_own_information_source() {
         let fixed: Vec<String> = CONSTRAINT_LINES
@@ -3047,8 +3080,12 @@ mod tests {
         ] {
             assert_eq!(
                 constraints_for(Some(source)),
-                fixed,
-                "{}: the five constraint lines are unchanged",
+                {
+                    let mut lines = fixed.clone();
+                    lines[4] = super::super::systems::KASEIFU_METADATA_ONLY_CONSTRAINT.to_string();
+                    lines
+                },
+                "{}: five lines, and the last names the metadata-only rule",
                 source.as_str()
             );
             let recorded = information_source_for(
@@ -3064,7 +3101,12 @@ mod tests {
             );
             assert!(
                 recorded.contains("file name and metadata terms"),
-                "{}: the term source is still the product one: {recorded}",
+                "{}: the term source is the metadata one: {recorded}",
+                source.as_str()
+            );
+            assert!(
+                recorded.contains("no body terms") || recorded.contains("no document body terms"),
+                "{}: the report says the body was not read: {recorded}",
                 source.as_str()
             );
         }
@@ -3090,8 +3132,8 @@ mod tests {
                 Some(DiscoveryTermSource::Metadata),
                 DiscoveryRankOrder::ScoreMtimePath,
             ),
-            System::Kaseifu.information_source(),
-            "the explicit product default is byte-identical to the default path"
+            super::super::systems::KASEIFU_METADATA_INFORMATION_SOURCE,
+            "the explicit metadata rule is the pre-2026-12-02 product default and names itself"
         );
     }
 

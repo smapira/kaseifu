@@ -5,8 +5,13 @@
 - **規則の正本は #47 の本文**。この文書は #47 の規則をこのリポジトリの実装に当てはめた実行計画で、
   食い違ったら #47 が優先する。
 - 制約: **guest のみ**（host ではベンチマーク・Spotlight・データ配置をしない）。**qrels は採点だけ**。
-  **製品既定を変えない**。**既存のデータ・結果を変更しない**。commit / push / issue close なし。
+  **既存のデータ・結果を変更しない**。commit / push / issue close なし。
   集約値だけを残す。
+- **製品既定について（2026-12-02 更新）**: この実験の実行時は製品既定を変えていな
+  い。その後 owner の指示で、issue #51 の本文語規則が製品の標準になった
+  （`20261201b-discovery-body-term-normalization.md` §0）。以下は当時の記録とし
+  て残し、フラグ無しの benchmark 実行は現在は製品経路（本文優先＋フォールバック）
+  を使う。
 - **外部 API（Jev）は下流の比較対象として使ってよい**（owner が本セッションで許諾条件を確認済み）。
   ただし Discovery の**候補生成はローカルのまま**で、Jev は候補を作らない（§5）。
 
@@ -107,7 +112,7 @@ Discovery の候補生成は**ローカルな信号だけ**で行う。Jev は�
 | B3 | 変種 V1 | 実行 | baseline と**1 つだけ**違う。語の出所と抽出規則が記録されている |
 | B4 | サブセットで利得 | 比較 | 同じ入力 ID 同士で per-input 比較されている（別サブセット・別設定と比べない）。利得を主張する前に 100 入力で再実行し、両方を報告する |
 | B5 | 結果が null / 負 | 記録 | 完了した実験として反復ログに残す（失敗ではない） |
-| B6 | 既定経路 | 変種フラグなしで `run` | 製品既定が変わらない（既存テストがそのまま通る） |
+| B6 | 既定経路 | 変種フラグなしで `run` | 製品既定が変わらない（既存テストがそのまま通る）。当時の基準。2026-12-02 以降はフラグ無しが製品経路（冒頭の注記） |
 | B7 | どの実行でも | — | host を使わない。既存データを書き換えない。出力は集約値のみ |
 | B8 | Jev 比較を使う | preflight・sidecar・payload・資格情報を確認 | レビュー済み preflight、既存の Spotlight sidecar、実バイトの sha256、env のみの資格情報、`<TEXT>` 本文のみ、が揃っている。1 つでも欠けたら **not applicable** として記録し、代替経路を使わない |
 | B9 | Jev 比較の結果 | 報告 | Discovery（ローカル）と Jev（下流）が別の列で報告され、Jev が候補を作ったとは書かない。トークン数と概算費用が併記される |
@@ -223,7 +228,7 @@ V2 は baseline が 2 回で一致しなかった場合の前提であり（§3�
 | サブセットで利得が出たら 100 入力で再実行 | **満たす**。50 入力の V1 後、100 入力で .15 / .73 / 27 を測定 |
 | 指標・分母・遅延スコープ・エラー/タイムアウト | **満たす**。§12.1 と §7.4 |
 | qrels は候補凍結後の採点だけ | **満たす**。語の選択・調整に使っていない |
-| 製品既定を変えない | **満たす**。既定経路は無変更 |
+| 製品既定を変えない | **満たす**（実験の実行時）。その後 2026-12-02 の owner 指示で本文語が製品標準になった（冒頭の注記） |
 | 既存データ・scatter・索引・結果を変更しない | **満たす**。`verify-scatter` と専用 run root |
 
 **次の調査対象は V4（同一親ディレクトリ優先）** とする。V1 は 100 入力 A で 73 入力を
@@ -233,8 +238,10 @@ V2 は baseline が 2 回で一致しなかった場合の前提であり（§3�
 ## 13. V2 / V3 / V4 の実装（未測定）
 
 3 変種を `kaseifu-bench` の opt-in として実装した。**測定はしていない**。
-製品既定（フラグなし）は語・クエリ・順位・JSON のすべてで従来のままで、
-それを固定する回帰テストを追加した（§13.4）。
+当時、製品既定（フラグなし）は語・クエリ・順位・JSON のすべてで従来のままで、
+それを固定する回帰テストを追加した（§13.4）。2026-12-02 以降はフラグ無しが製品経路
+（本文優先＋フォールバック）になり、`--discovery-terms metadata` を明示したときだけ
+当時の既定（ファイル名・メタデータ語）になる。§13.4 の該当テストもその形に更新した。
 
 ### 13.1 フラグと実行コマンド
 
@@ -248,7 +255,7 @@ V2 は baseline が 2 回で一致しなかった場合の前提であり（§3�
 | V4 | `--discovery-rank same-parent-first` | 候補の**並び順だけ**を入力と同じディレクトリ優先にする |
 
 ```bash
-# 比較の基準（従来の既定。フラグなしの経路は不変）
+# 比較の基準（当時の既定。現在のフラグ無しは製品経路＝本文優先＋フォールバック）
 $B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
 
 # V2: 検索語の決定的順序
@@ -336,13 +343,13 @@ $B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
 | V3 がフィルタ語を含むだけの語を残す | `...::test_normalize_terms_whole_words_keeps_words_that_contain_a_filter` |
 | V3 がフィルタ語自体・大文字小文字・2 語の句を従来どおり落とす | `...::test_normalize_terms_whole_words_still_drops_the_filter_words` |
 | V4 が群の順だけを変え、集合を変えない | `benchmark::systems::tests::same_parent_first_orders_one_group_first_without_changing_the_set` |
-| **既定経路が不変**（同じ語・同じ候補・同じ順序で、従来の入口と同じ） | `...::the_sorted_metadata_variant_changes_only_the_query_order` |
-| V3 のクエリ差分と既定のクエリ | `...::the_word_filter_variant_keeps_a_term_that_contains_a_filter_word` |
+| **既定経路**（フラグ無し＝製品経路。2026-12-02 に owner 指示で本文優先へ変わった） | `...::the_sorted_metadata_variant_changes_only_the_query_order`、`...::the_benchmark_default_is_the_product_query_path` |
+| V3 のクエリ差分とメタデータ規則のクエリ | `...::the_word_filter_variant_keeps_a_term_that_contains_a_filter_word` |
 | 値の解析と Kaseifu 限定の検証 | `...::discovery_term_sources_parse_and_name_themselves`、`...::discovery_rank_orders_parse_and_name_themselves`、`benchmark::cli::tests::the_metadata_variants_and_the_order_variant_are_kaseifu_options` |
 | レポート文面（情報源と制約行） | `benchmark::run::tests::the_metadata_variants_record_their_own_information_source`、`...::the_order_variant_is_recorded_next_to_the_term_source` |
 
-**この節で主張できること**: 3 変種が実装され、フラグで選べ、既定経路が変わって
-いないこと。**主張できないこと**: どの変種も指標を改善すること（未測定）、
+**この節で主張できること**: 3 変種が実装され、フラグで選べ、当時は既定経路が変
+わっていなかったこと。**主張できないこと**: どの変種も指標を改善すること（未測定）、
 100 入力全体・条件 B〜D の値（V2/V3 は未測定、V4 は B/D が未測定）、
 統計的有意性。
 

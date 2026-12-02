@@ -6,26 +6,47 @@
   出と Debug 秘匿。抽出は変えない）、#44（ベンチマーク完成）、#43（条件 A の観測）
 - **この文書が規則の正本**。実装はこの文書の決定を写したもので、食い違ったら実装
   ではなくこの文書を直す。
-- 対象は **benchmark-only の本文由来語**。製品の Discovery 既定（ファイル名・メタ
-  データ語）、ランキング、閾値、係数は**変えない**。
+- 2026-12-02 の owner 指示により、この規則は **benchmark-only ではなく製品の
+  Discovery の標準**になった（§0）。ランキング・閾値・係数・文書スコアは変えない。
 - 制約: フィクスチャは**合成テキストのみ**（TREC 本文・qrels・実ユーザーパスを置
   かない）。集約値だけを残す。commit / push / issue comment / issue close はしな
   い。
 - 比較実行は **guest（`spotlight-test`）のみ**で行う。このワークスペースには
   guest も Spotlight 索引も無いため、比較は **blocked** として記録する（§7）。
 
+## 0. 決定記録（2026-12-02、owner 指示）: 本文語規則は製品標準
+
+- issue #51 が決めた本文語規則（§3）は、**製品の Discovery の標準**とする。owner
+  の指示は 2 回出ており、製品はこの規則を使う。
+- **規則**: 対象文書の本文が語を返すときは**本文の語**で Spotlight を検索し、本文が
+  語を返さないときは**ファイル名とメタデータの語**（`extract_terms` →
+  `normalize_terms`）にフォールバックする。1 回の実行で使う語源は 1 つだけ。
+- **本文の読み取り**: `crate::repo_policy::extract_text` を変更せずに再利用する。対
+  象は **UTF-8 の `txt` / `md` / `markdown`、1 MiB 以下**のみ。PDF・画像・音声・
+  動画などは読まない（#42 の決定のまま）。`TextRefusal`（未対応形式・ファイルでな
+  い・大きすぎる・読めない・UTF-8 でない・空）はエラーではなく「本文の語なし」で
+  あり、フォールバックする。
+- **実装は 1 つ**: 規則本体は `src/discovery/query_terms.rs` に置き、benchmark はそ
+  れを import する（2 つ持たない）。
+- **新しい設定項目・製品 CLI フラグは作らない**。フラグ無しの benchmark 実行も製
+  品経路（本文優先＋フォールバック）を使う。
+- **測定値は追加しない**。§7 の測定は「各規則を単独に固定した比較」のまま有効で、
+  フォールバック込みの製品既定そのものの測定ではない（§8）。
+
 ## 1. 変えないもの（先に固定する）
 
 | 項目 | 状態 |
 |---|---|
-| 製品の Discovery 既定語（`crate::discovery::extract_terms`） | 変更なし |
+| 製品の Discovery クエリ語 | **2026-12-02 の owner 指示で本文優先に変更**（§0）。ファイル名・メタデータ語（`extract_terms` / `normalize_terms`）はフォールバックとして不変 |
 | 製品のランキング・閾値・係数・並び | 変更なし |
-| 既存の `--discovery-terms metadata`（既定の明示） | 変更なし・バイト同一 |
-| 既存の `--discovery-terms body`（#47 の V1） | **変更なし**。規則も語順もそのまま |
-| レポート形状（`DiscoveryTermStats`、制約 5 行、`information_source`） | 形は同じ。新しい変種のときだけ文面が変わる |
+| 製品の文書スコア（ファイル名・拡張子） | 変更なし |
+| 既存の `--discovery-terms metadata` | 値と規則は**変更なし**（ファイル名・メタデータ語のみ）。レポートの `information_source` と制約行は「本文を読まない」と述べるようになった |
+| 既存の `--discovery-terms body`（#47 の V1） | **規則も語順も変更なし**。情報源・制約の文面だけ「本文のみ、フォールバックなし」と明示 |
+| レポート形状（`DiscoveryTermStats`、制約 5 行、`information_source`） | 形は同じ（フィールド・JSON キー・行数とも）。文面だけ新しい語源を述べる |
 
 新しい規則は `--discovery-terms body-sanitized` という**別の値**として入れる。
-`body` を書き換えないので、2 つの本文規則を同じ入力集合で比べられる。
+`body` を書き換えないので、2 つの本文規則を同じ入力集合で比べられる。2026-12-02 以
+降、この値は製品と同じ規則を単独で（フォールバック無しで）走らせる変種でもある。
 
 ## 2. 現行 `body` の規則（記録。変更しない）
 
@@ -43,10 +64,10 @@
 
 ## 3. 決定
 
-各問いについて「決定 / 理由 / 却下した案」を書く。実装箇所は
-`src/benchmark/systems.rs` の `sanitized_body_terms`（規則本体）、
-`strip_markup`（マークアップ除去）、`normalize_and_tokenize`（Unicode）、
-`ENGLISH_STOPWORDS`（語リスト）、`top_terms`（選択と順序）。
+各問いについて「決定 / 理由 / 却下した案」を書く。規則本体の実装は
+`src/discovery/query_terms.rs`（`sanitized_body_terms`、`strip_markup`、
+`normalize_and_tokenize`、`ENGLISH_STOPWORDS`、`top_terms`）。benchmark はこれを
+import する（`src/benchmark/systems.rs` の `discovery_body_sanitized_terms`）。
 
 ### D1. `<TEXT>` 内の SGML マークアップ
 
@@ -173,7 +194,8 @@
 
 ### D5. 20 語の上限とクエリの順序
 
-**決定**: 上限は **20 語**（`SPOTLIGHT_QUERY_TERMS`、現行と同じ）。クエリの語順
+**決定**: 上限は **20 語**（製品側の `BODY_QUERY_TERM_LIMIT`。実装移行前は
+benchmark の `SPOTLIGHT_QUERY_TERMS` で、値は同じ）。クエリの語順
 は**選択順そのもの**（頻度降順 → 語の昇順）で、1 個の空白で連結する。
 
 **理由**: 上限を変えると #47 の V1 との比較が「語規則の差」でなく「語数の差」に
@@ -204,26 +226,33 @@
 | アクセント除去（NFD + 結合文字除去） | 別語が混ざる。利得の根拠が無い | 測定でアクセント付きクエリの取りこぼしが観測されたとき |
 | コーパス依存の語重み（IDF など） | 1 文書 → 1 クエリの決定性が崩れる | 本文語の変種が採用候補になり、コーパス依存を許す別の決定がされるとき |
 | 数字だけの語の除去、最小長・最大長 | 根拠が無い（`1996` は正しい検索語になり得る） | 測定で数字語・短語がクエリを悪化させたと分かったとき |
-| 製品既定への昇格 | #51 の範囲外（比較とレビューが前提） | §7 の比較が完了し、別 issue で測定済みの決定がされるとき |
+| 製品既定への昇格 | #51 の範囲外（比較とレビューが前提） | **2026-12-02 に owner 指示で実施**（§0）。この行は保留の記録として残す |
 
 ## 5. 実装
 
 | 場所 | 内容 |
 |---|---|
-| `src/benchmark/systems.rs` | `DiscoveryTermSource::BodySanitized`（値 `body-sanitized`、`uses_body()`）、`KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE` / `KASEIFU_BODY_SANITIZED_CONSTRAINT`、`discovery_body_sanitized_terms`、`sanitized_body_terms`、`strip_markup`、`normalize_and_tokenize`、`ENGLISH_STOPWORDS`、`top_terms`（`body` と共通の選択・順序） |
-| `src/benchmark/run.rs` | `constraints_for` と `information_source_for` が新しい変種の文面を返す。制約行は 5 行のまま、フィールドも同じ |
-| `src/benchmark/cli.rs` | `--discovery-terms` のヘルプに `body-sanitized` を追加。値の検証は既存のまま（`--system kaseifu` のみ） |
+| `src/discovery/query_terms.rs` | **規則の本体と製品の語源選択**（2026-12-02 以降）。`sanitized_body_terms`（#51 の規則）、`strip_markup`、`normalize_and_tokenize`、`ENGLISH_STOPWORDS`、`top_terms`（`body` と共通の選択・順序）、`body_query_terms`（`extract_text` の拒否は `None`）、`query_terms`（本文優先＋ファイル名・メタデータのフォールバック、`QueryTermSource`）|
+| `src/discovery/mod.rs` | `discover_with_outcome_and_shape` が `query_terms` を使う。ログは語源と語数だけで、語は出さない（本文経路のため）|
+| `src/discovery/similarity.rs` | mdfind クエリのログを語数に変更（本文語を出さない）|
+| `src/benchmark/systems.rs` | `DiscoveryTermSource::{Metadata, MetadataSorted, MetadataWordFilter, Body, BodySanitized}`（フラグ無しは製品経路）、`KASEIFU_*_INFORMATION_SOURCE` / `KASEIFU_*_CONSTRAINT`、`discovery_body_sanitized_terms`（製品の `sanitized_body_terms` を import）、`spotlight_query`（`body` 用。選択と上限は製品の `top_terms`）|
+| `src/benchmark/run.rs` | `constraints_for` と `information_source_for` が各語源の文面を返す。制約行は 5 行のまま、フィールドも同じ |
+| `src/benchmark/cli.rs` | `--discovery-terms` のヘルプ。値の検証は既存のまま（`--system kaseifu` のみ、フラグ無しが製品経路）|
+| `src/benchmark/calibration.rs` | フィクスチャの本文をそのファイル名の語にする（本文優先の既定でも名前クエリと同じ語で測るため）|
 | `examples/discovery_body_query.rs` | 索引不要の手動確認: 同じ合成本文について 2 つの本文規則の語と順序を並べて出す |
 | `documents/plans/dev/20261201b-discovery-body-term-normalization.md` | この文書 |
 
 レポート互換: `DiscoveryTermStats` の形（`source` / `terms` /
 `inputs_with_empty_terms`）は変えない。新しい変種のときだけ `source` が
-`body-sanitized` になる。`serde` の既定値・`skip_serializing_if` も既存のまま。
-製品既定経路（フラグ無し）はバイト同一。
+`body-sanitized` などになる。`serde` の既定値・`skip_serializing_if` も既存の
+まま。フラグ無しの実行は従来どおり `diagnostics.discovery_terms` を持たず、語源は
+`reproducibility.information_source` と制約行が述べる（本文優先）。
 
 ## 6. フィクスチャ（期待する語と順序）
 
-すべて**合成テキスト**。テストは `src/benchmark/systems.rs` の `mod tests`。
+すべて**合成テキスト**。テストは `src/discovery/query_terms.rs` の `mod tests`
+（規則とフィクスチャ）、`src/benchmark/systems.rs` の `mod tests`（経路と 2 規則の
+一致）。
 
 ### 6.1 マークアップ・句読点・一般語
 
@@ -372,8 +401,9 @@ cap: 20 distinct terms, never padded
 ### 7.5 残る制約
 
 50 入力は §7.4、100 入力と条件 B〜D は §7.6 に記録した。統計的有意性、100 入力全体を
-代表する一般化、製品既定の変更は主張しない。候補集合が固定された後に qrels を読む順序は
-run の実装どおりで、語の選択・調整には使っていない。
+代表する一般化は主張しない。製品既定の変更はこの比較の結果ではなく、2026-12-02 の
+owner 指示による（§0）。候補集合が固定された後に qrels を読む順序は run の実装どお
+りで、語の選択・調整には使っていない。
 
 ### 7.6 100 入力・条件 B〜D の追加比較（2026-12-02）
 
@@ -415,20 +445,22 @@ missing/size/digest/mtime/filename の不一致 0、extra 0 だった。
 | # | 基準 | 状態 |
 |---|---|---|
 | 1 | 規則がマークアップ・ストップワード・Unicode・重み/選択・上限/順序について記録され、各問いが決定または理由付き保留 | **満たす**（§3、§4） |
-| 2 | 別の benchmark 語源／変種として実装され、V1 と製品既定が利用可能かつ不変 | **満たす**（`body-sanitized`。`body` と `metadata` のテストは変更なしで通る） |
-| 3 | 製品既定はファイル名・メタデータ語のまま | **満たす**（製品コード無変更。既定経路のレポートはバイト同一） |
-| 4 | 句読点・`<TEXT>` 内タグ・一般語・非 ASCII・混在スクリプトの期待語と順序をテストで固定 | **満たす**（§6.1、§6.2） |
+| 2 | 別の benchmark 語源／変種として実装され、V1 と製品既定が利用可能かつ不変 | **満たす**（`body-sanitized`。`body` と `metadata` は選択可能なまま。既定は 2026-12-02 に §0 のとおり変わった） |
+| 3 | 製品既定はファイル名・メタデータ語のまま | **2026-12-02 に owner 指示で撤回**。製品既定は本文優先＋フォールバック（§0） |
+| 4 | 句読点・`<TEXT>` 内タグ・一般語・非 ASCII・混在スクリプトの期待語と順序をテストで固定 | **満たす**（§6.1、§6.2。テストは製品側の `src/discovery/query_terms.rs` に移した） |
 | 5 | 同じ入力 2 回で同じ語・同じ順序、20 語を超えない | **満たす**（各フィクスチャで 2 回呼び比較、上限テスト） |
-| 6 | 20 語未満のときの挙動がテストされ、ファイル名/メタデータ語にフォールバックしない | **満たす**（§6.3、§6.4、§6.5。空本文は検索を呼ばず `Prediction::default()`） |
+| 6 | 20 語未満のときの挙動がテストされ、ファイル名/メタデータ語にフォールバックしない | **満たす**（§6.3、§6.4、§6.5。空本文は検索を呼ばず `Prediction::default()`）。ただし製品経路は本文が語を返さないときだけフォールバックする（§0） |
 | 7 | 3 変種を同じ凍結サブセット・同じ入力 ID・コーパス・索引・seed・候補上限・ランキングで比較し、語規則だけが違う | **満たす（2026-12-02 測定）**（§7.4、追加の 100 入力/B〜D は §7.6。設定は §7.2 のまま） |
 | 8 | 候補凍結後に qrels を読み、採点だけに使う | **満たす（2026-12-02 測定）**（run は候補リストを凍結してから採点する。語の選択・調整には使っていない） |
 | 9 | 集約指標と明示的な分母で報告し、doc ID・本文・qrels 行・候補リスト・payload・資格情報・私的パスを出さない | **満たす（2026-12-02 測定）**（§7.4 と §7.6 は集約値と分母のみ。個別文書は出していない） |
-| 10 | 比較が未完了・未レビューなら製品既定を変えない | **満たす**（製品既定は無変更） |
+| 10 | 比較が未完了・未レビューなら製品既定を変えない | **満たす**（比較は 2026-12-02 に §7 で完了した。既定の変更はその結果ではなく owner の指示による） |
 
 ## 9. やらないこと
 
-- 製品の Discovery 既定・ランキング・閾値・係数の変更。
-- `--discovery-terms body`（#47 の V1）の規則・語順・レポート文面の変更。
+- ランキング・閾値・係数・文書スコアの変更（語源の変更は 2026-12-02 の owner 指示で
+  実施済み、§0）。
+- `--discovery-terms body`（#47 の V1）の規則・語順の変更（レポートの情報源・制約行
+  は「本文のみ、フォールバックなし」と述べるためだけに更新した）。
 - crate 依存の追加（`unicode-normalization` 以外の Unicode 依存を入れない）。
 - レポート形状の変更（フィールド追加・削除・名前変更）。
 - guest の再 scatter・再索引・VM 変更・データ移動。

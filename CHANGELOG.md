@@ -81,6 +81,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process figure. The block is absent for every other system, so their reports
   are unchanged, and a report written before the field parses as before.
 
+### Changed
+
+- **Discovery queries with the document's own body (issue #51, owner decision).**
+  A run with no flag now builds its Spotlight query from the target document's
+  own body when that body yields terms, and from the file name and metadata when
+  it does not: the body is a `txt`, `md` or `markdown` file in UTF-8 up to 1 MiB
+  (the same reader and refusals `match_text_contains` uses, so a PDF, an image,
+  an unreadable or oversized file, and an empty file all get the file-name
+  query), SGML markup and entity references are removed, the text is normalized
+  (NFKC, lower case), English stopwords are dropped, and up to 20 of the most
+  frequent remaining words are searched. This is the rule issue #51 decided for
+  the benchmark, moved into the product (`src/discovery/query_terms.rs`) and
+  shared with the benchmark instead of copied there, because the owner directed
+  that the product use it. A file with no text keeps exactly the query it had,
+  so its candidates do not change. There is no new setting and no new flag. The
+  debug log now reports the term source and the term count instead of the words,
+  because a term can be a word from the user's document; the benchmark's
+  `--discovery-terms` values keep their meanings, and their help text,
+  information source and constraint line now say which rule each one runs
+  (`metadata` is the pre-2026-12-02 product rule, `body-sanitized` is the #51
+  rule without the fallback). `src/discovery/query_terms.rs`,
+  `src/discovery/mod.rs`, `src/discovery/similarity.rs`,
+  `src/benchmark/systems.rs`, `src/benchmark/run.rs`, `src/benchmark/cli.rs`,
+  `src/benchmark/calibration.rs`, `examples/discovery_body_query.rs`.
+
 ### Removed
 
 - **The `scan` subcommand is gone (issue #49).** It printed a target banner and,

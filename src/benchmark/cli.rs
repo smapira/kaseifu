@@ -256,15 +256,17 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         shortlist: Option<PathBuf>,
 
-        /// Kaseifu Discovery term source for this benchmark run: `metadata`
-        /// (the product default, explicit only to record query-term counts),
-        /// `metadata-sorted` (the same terms in a fixed order, issue #47 V2),
-        /// `metadata-word-filter` (the same terms with a whole-word boilerplate
-        /// filter, issue #47 V3), `body` (benchmark-only body terms, issue #47)
-        /// or `body-sanitized` (the reviewed body rule: markup removed, NFKC +
-        /// lowercase, Unicode-aware tokens, English stopwords dropped, issue
-        /// #51). Omit to keep the default path byte-identical; rejected for
-        /// every other system.
+        /// Kaseifu Discovery term source for this benchmark run. Omit to run
+        /// the product path: the target document's own body terms when the body
+        /// yields any (plain text or Markdown, UTF-8, at most 1 MiB), else its
+        /// file name and metadata terms. `metadata` uses the file name and
+        /// metadata only (the product default before the owner made the #51 body
+        /// rule the standard), `body` the unsanitized body terms only (issue
+        /// #47), `body-sanitized` the #51 body rule only (markup removed, NFKC +
+        /// lowercase, Unicode-aware tokens, English stopwords dropped), and
+        /// `metadata-sorted` / `metadata-word-filter` the metadata terms with
+        /// one rule changed (issue #47 V2 / V3). Nothing falls back when a body
+        /// rule is named. Rejected for every other system.
         #[arg(long, value_name = "SOURCE")]
         discovery_terms: Option<String>,
 

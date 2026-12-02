@@ -186,6 +186,10 @@ fn v042_image_without_name_terms_falls_back_to_the_word_query() {
 
 // ---------------------------------------------------------------------------
 // T2: non-image targets keep the historical word query (PDF regression)
+//
+// The product default changed on the owner's instruction (2026-12-02): a text
+// document now queries with its own body first. A PDF is still the word query,
+// because the body reader refuses a media format, which is what this test pins.
 // ---------------------------------------------------------------------------
 
 #[test]

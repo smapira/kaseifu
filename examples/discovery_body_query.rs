@@ -10,10 +10,13 @@
 //! a Spotlight index or a guest VM. It reads no file and writes nothing: every
 //! body below is synthetic, and no TREC document text is used.
 //!
-//! The rule itself is recorded in
+//! The #51 rule is the product standard and lives in `kaseifu::discovery`; the
+//! unsanitized rule is the benchmark variant beside it, and both use the same
+//! term selection and cap. The rule is recorded in
 //! `documents/plans/dev/20261201b-discovery-body-term-normalization.md`.
 
-use kaseifu::benchmark::systems::{SPOTLIGHT_QUERY_TERMS, sanitized_body_terms, spotlight_query};
+use kaseifu::benchmark::systems::spotlight_query;
+use kaseifu::discovery::{BODY_QUERY_TERM_LIMIT, sanitized_body_terms};
 
 /// Synthetic bodies, each aimed at one part of the rule.
 const BODIES: [(&str, &str); 4] = [
@@ -55,7 +58,7 @@ fn main() {
         );
         println!();
     }
-    println!("cap: {SPOTLIGHT_QUERY_TERMS} distinct terms, never padded");
+    println!("cap: {BODY_QUERY_TERM_LIMIT} distinct terms, never padded");
 }
 
 fn render(terms: &[String]) -> String {

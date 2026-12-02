@@ -192,10 +192,18 @@ fn v110_the_index_knowing_the_target_is_reported_and_stays_out_of_its_own_eviden
     );
 }
 
+/// No query term at all means no search, and a run that searched nothing may not
+/// claim anything about the index.
+///
+/// The product default changed on the owner's instruction (2026-12-02): a text
+/// document now queries with its own body before falling back to the file name
+/// and metadata, so a target with no term has neither readable text nor name
+/// signals. The fixture therefore keeps its text empty.
 #[test]
 fn v110_no_search_terms_claim_nothing_about_the_index() {
     let fixture = make_fixture("no-terms");
     let target = write_file(&fixture.root, "ai-generated-text.md");
+    std::fs::write(&target, b"").expect("an empty fixture file");
     let mut context = markdown_context(&target);
     context.semantic_signals = Vec::new();
 

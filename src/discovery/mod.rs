@@ -6,6 +6,7 @@ use std::path::PathBuf;
 // Internal functions have placeholder mode disabled for now
 mod candidates;
 mod destinations;
+mod query_terms;
 mod scope;
 mod scoring;
 mod search_terms;
@@ -17,6 +18,10 @@ pub use candidates::{
     aggregate_by_directory_with_shape, breakdown_line,
 };
 pub use destinations::is_excluded_destination;
+pub use query_terms::{
+    BODY_QUERY_TERM_LIMIT, QueryTermSource, QueryTerms, body_query_terms, query_terms,
+    sanitized_body_terms,
+};
 pub use scope::{resolve_scope, resolve_scope_with};
 pub use scoring::{
     DirectoryShape, ShapeCoefficients, adjust_for_shape, aggregate_directory_score,
@@ -29,6 +34,10 @@ pub use search_terms::{
 pub use similarity::{
     SimilarFiles, find_similar_files, find_similar_files_with, scan_similar_files_with,
 };
+
+/// The term selection the body rules share (the #51 rule and the older
+/// unsanitized one): frequency, then term order, then the cap.
+pub(crate) use query_terms::top_terms;
 
 /// [`discover`] plus the standard-folder prior (issue #18).
 /// The diagnostic `discover` command and the production pipeline both want the
@@ -204,7 +213,7 @@ pub struct DiscoveryOutcome {
 /// Main discovery function: NormalizedFileContext -> CandidateDestination[]
 ///
 /// Pipeline:
-/// 1. Extract search terms from NormalizedFileContext
+/// 1. Build the query terms (the target's body, else file name and metadata)
 /// 2. Search using Spotlight (mdfind)
 /// 3. Aggregate similar files by parent directory
 /// 4. Generate CandidateDestinations with scores
@@ -259,11 +268,19 @@ pub fn discover_with_outcome_and_shape<F>(
 where
     F: Fn(&str, usize) -> anyhow::Result<Vec<String>>,
 {
-    // Step 1: Extract search terms from normalized context
-    let raw_terms = extract_terms(&normalized);
-    let terms = normalize_terms(&raw_terms);
-
-    crate::debug!("raw terms: {:?} -> after normalize: {:?}", raw_terms, terms);
+    // Step 1: Build the query terms for this target. The document body is the
+    // product standard (owner decision on issue #51); the file name and
+    // metadata terms are the fallback for a body that cannot be read or yields
+    // no term. Only one of the two sources is ever used by a run.
+    let query = query_terms(&normalized);
+    // The source and the count, never the words: a term can be a word from the
+    // user's own document body.
+    crate::debug!(
+        "query terms: source={} count={}",
+        query.source.as_str(),
+        query.terms.len()
+    );
+    let terms = query.terms;
 
     // Step 2: Search using Spotlight (mdfind) or the provided search boundary
     let target_name = normalized.target.filename.clone();
@@ -282,14 +299,16 @@ where
 
     crate::debug!("SimilarFile count: {}", similar_files.len());
     for f in &similar_files {
+        // The matched terms are query terms that occur in the hit's file name,
+        // so they can be body words. The count is the diagnostic here.
         crate::debug!(
-            "  similar path={} score={:.2} filename={:.2} token={:.2} ext={:.2} matched={:?}",
+            "  similar path={} score={:.2} filename={:.2} token={:.2} ext={:.2} matched={}",
             f.path.display(),
             f.similarity_score,
             f.filename_similarity,
             f.token_similarity,
             f.extension_match,
-            f.matched_terms
+            f.matched_terms.len()
         );
     }
 

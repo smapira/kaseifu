@@ -86,7 +86,9 @@ where
 
     let search_query = build_search_query(terms, target_file_name);
 
-    crate::debug!("mdfind query: '{}'", search_query);
+    // The number of terms, never the words: on the product path they can be
+    // words from the target document's body.
+    crate::debug!("mdfind query: {} terms", terms.len());
 
     let found_paths = search(&search_query, MAX_SPOTLIGHT_HITS)?;
 

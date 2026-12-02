@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use unicode_normalization::UnicodeNormalization;
 
 use super::scatter::ScatterManifest;
 use super::{keyed_rng, normalize_path};
@@ -81,7 +80,7 @@ impl System {
     pub fn information_source(&self) -> &'static str {
         match self {
             Self::Kaseifu => {
-                "kaseifu Discovery: Spotlight query from file name and metadata terms, document score from file name and extension"
+                "kaseifu Discovery: Spotlight query from the target document's own body when the body yields terms (plain text or Markdown, UTF-8, at most 1 MiB), else from file name and metadata terms; document score from file name and extension"
             }
             Self::Bm25 => {
                 "document body text of every corpus document (inverted index, BM25); body text read as UTF-8 with invalid bytes replaced"
@@ -220,11 +219,11 @@ pub struct Prediction {
 
 /// kaseifu's D2D prediction, taken from the document level of Discovery.
 ///
-/// The steps mirror `discovery::discover_with` exactly
-/// (`src/discovery/mod.rs:68-85`): the same term extraction, the same search
-/// boundary signature, the same per-document scoring, and the same
-/// self-exclusion. Only the return point differs: this stops before the folder
-/// aggregation, because a folder ranking is not a document ranking.
+/// The steps mirror `discovery::discover_with_outcome_and_shape` exactly: the
+/// same query terms, the same search boundary signature, the same per-document
+/// scoring, and the same self-exclusion. Only the return point differs: this
+/// stops before the folder aggregation, because a folder ranking is not a
+/// document ranking.
 pub fn predict_kaseifu<F>(input: &Path, corpus: &Corpus, search: F) -> Result<Prediction>
 where
     F: Fn(&str, usize) -> Result<Vec<String>>,
@@ -232,27 +231,24 @@ where
     predict_kaseifu_with_limit(input, corpus, search, super::DEFAULT_CANDIDATE_K)
 }
 
-/// Which terms Kaseifu Discovery searches with in the benchmark.
+/// An explicit term source for a benchmark run of Kaseifu Discovery.
 ///
-/// [`DiscoveryTermSource::Metadata`] is the product behaviour: the same file
-/// name and metadata terms the app builds. [`DiscoveryTermSource::Body`]
-/// replaces only the term source with the document's `<TEXT>` body; the search,
-/// the containment test and the document ranking stay the product machinery, so
-/// a hit is still not a body-only ranking result.
+/// A run passes `None` to take the product path, which is body-first with the
+/// file name and metadata fallback (`crate::discovery::query_terms`). Each
+/// value below replaces that term rule with one fixed rule, so an experiment
+/// differs from the product in exactly the term source:
 ///
-/// This is a benchmark variant of an experiment (issue #47), not a product
-/// option: `crate::discovery::extract_terms` is untouched.
+/// - [`Self::Metadata`]: file name and metadata terms only. This was the product
+///   behaviour until the owner made the #51 body rule the standard on
+///   2026-12-02, and it stays selectable for comparison.
+/// - [`Self::Body`]: the unsanitized `<TEXT>` body terms (issue #47 V1).
+/// - [`Self::BodySanitized`]: the #51 body rule only, with no fallback.
+/// - [`Self::MetadataSorted`] (V2) and [`Self::MetadataWordFilter`] (V3): the
+///   metadata terms with one rule of the pipeline changed (query order, filter
+///   match).
 ///
-/// Issue #51 adds [`Self::BodySanitized`] beside [`Self::Body`] instead of
-/// changing it: the reviewed normalization rule is a separate variant, so the
-/// first body rule stays measurable and the product default is untouched.
-///
-/// Issue #47 adds the two metadata rules beside [`Self::Metadata`] for the same
-/// reason. They keep the product term source (file name and metadata) and change
-/// one rule of the pipeline: [`Self::MetadataSorted`] fixes the query term order
-/// (V2), [`Self::MetadataWordFilter`] matches the boilerplate filter on whole
-/// words (V3). Each is selected on its own, so a run differs from the default in
-/// exactly one rule.
+/// The search, the containment test and the document ranking stay the product
+/// machinery in every case, so a hit is never a body-only ranking result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryTermSource {
     Metadata,
@@ -293,41 +289,56 @@ impl DiscoveryTermSource {
     }
 }
 
-/// Information source recorded for the benchmark-only body-term variant. The
+/// Information source recorded for the unsanitized body-term variant. The
 /// search and the document ranking stay the product machinery; only the query
 /// terms change, so a hit is not a body-only ranking result.
-pub const KASEIFU_BODY_INFORMATION_SOURCE: &str = "kaseifu Discovery with document body terms: top body tokens from the existing Spotlight body query builder searched with the product Discovery search; document score from file name and extension";
+pub const KASEIFU_BODY_INFORMATION_SOURCE: &str = "kaseifu Discovery with unsanitized document body terms only (ASCII alphanumeric tokens, lowercased, no markup or stopword handling, top 20 by frequency with alphabetical ties; no fallback to file name or metadata terms): the terms are searched with the product Discovery search; body text read as UTF-8 with invalid bytes replaced; document score from file name and extension";
 
-/// Replacement for the last fixed constraint when the body variant runs: the
-/// generic line says kaseifu has no body-text query terms, which is false here.
-pub const KASEIFU_BODY_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the document body, while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+/// Replacement for the last fixed constraint when the unsanitized body variant
+/// runs: the generic line describes the product term path, which is false here.
+pub const KASEIFU_BODY_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the document body only, while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
 
 /// Information source recorded for the sanitized body variant (issue #51). Same
-/// search, same document score; only the term rule differs from
-/// [`KASEIFU_BODY_INFORMATION_SOURCE`].
-pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery with sanitized document body terms: markup removed, NFKC + lowercase, Unicode-aware tokens, English stopwords dropped, top body tokens searched with the product Discovery search; document score from file name and extension";
+/// search, same document score; the term rule is the product standard, but this
+/// variant runs it alone, without the product's file name and metadata fallback.
+pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery with the #51 sanitized document body terms only (markup and entities removed, NFKC + lowercase, Unicode-aware tokens, English stopwords dropped before the cap, top 20 by frequency with ties by term order; no fallback to file name or metadata terms) searched with the product Discovery search; body text read as UTF-8 with invalid bytes replaced; document score from file name and extension";
 
-/// Constraint line for the sanitized body variant: the generic line is false
-/// here for the same reason as [`KASEIFU_BODY_CONSTRAINT`].
-pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body (markup removed, English stopwords dropped), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+/// Constraint line for the sanitized body variant: the generic line describes
+/// the product term path, which is false here for the same reason as
+/// [`KASEIFU_BODY_CONSTRAINT`].
+pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body only (markup removed, English stopwords dropped), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+
+/// Information source recorded for the metadata-only variant.
+///
+/// This was the product behaviour until the owner made the #51 body rule the
+/// standard on 2026-12-02. The search and the document score are the product
+/// ones; the term source is the file name and metadata only, never the body the
+/// product reads first.
+pub const KASEIFU_METADATA_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms only (benchmark-only variant: no document body terms, which is the rule the product used before the #51 body rule became its standard), document score from file name and extension";
 
 /// Information source recorded for the sorted metadata variant (issue #47 V2).
-/// The term source, the search and the document score are the product ones; only
-/// the order of the query words is fixed.
-pub const KASEIFU_METADATA_SORTED_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms in sorted order (benchmark-only variant: the same terms as the product path, ordered so the query string is identical from one run to the next), document score from file name and extension";
+/// The term source is file name and metadata only - never the document body the
+/// product reads first - and the search and document score are the product ones;
+/// only the order of the query words is fixed.
+pub const KASEIFU_METADATA_SORTED_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms only, in sorted order (benchmark-only variant: no body terms; the same terms the metadata rule builds, ordered so the query string is identical from one run to the next), document score from file name and extension";
 
 /// Information source recorded for the whole-word filter variant (issue #47
-/// V3). The term source, the search and the document score are the product
-/// ones; only the boilerplate filter rule differs.
-pub const KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms filtered on whole words (benchmark-only variant: a term is dropped only when a boilerplate word occurs in it as a whole word), document score from file name and extension";
+/// V3). The term source is file name and metadata only - never the document
+/// body the product reads first - and the search and document score are the
+/// product ones; only the boilerplate filter rule differs.
+pub const KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms only, filtered on whole words (benchmark-only variant: no body terms; a term is dropped only when a boilerplate word occurs in it as a whole word), document score from file name and extension";
+
+/// Constraint line for the metadata-only variants: the product path reads the
+/// target document body first, which these runs do not.
+pub const KASEIFU_METADATA_ONLY_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the file name and metadata only, never from the document body the product path reads first; on a corpus whose file names carry no content words, coverage can be 0 by construction, so hit@1 = 0 then means no query terms rather than a missed retrieval";
 
 /// Clause appended to the information source when the document order variant
 /// runs (issue #47 V4). It describes the order only: the candidate set, the
 /// query and the score are unchanged.
 pub const KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE: &str = "candidates in the input's own directory are ordered first, then score, age and path (benchmark-only order variant; the candidate set is unchanged)";
 
-/// kaseifu prediction with an explicit candidate limit; the old entry point
-/// keeps the historical default.
+/// kaseifu prediction with an explicit candidate limit, on the product term
+/// path (body-first with the file name and metadata fallback).
 pub fn predict_kaseifu_with_limit<F>(
     input: &Path,
     corpus: &Corpus,
@@ -340,20 +351,24 @@ where
     predict_kaseifu_with_source(
         input,
         corpus,
-        DiscoveryTermSource::Metadata,
+        None,
         DiscoveryRankOrder::ScoreMtimePath,
         search,
         candidate_limit,
     )
 }
 
-/// kaseifu prediction with an explicit term source and document order. Every
-/// variant shares the search, containment, ranking and self-exclusion code
-/// below; only the rule named by the variant differs.
+/// kaseifu prediction with an explicit term source and document order.
+///
+/// `term_source` is `None` for the product path: the terms come from
+/// `crate::discovery::query_terms`, which reads the target document's body and
+/// falls back to the file name and metadata terms. `Some(_)` pins one rule
+/// instead. Every variant shares the search, containment, ranking and
+/// self-exclusion code below; only the rule named by the variant differs.
 pub fn predict_kaseifu_with_source<F>(
     input: &Path,
     corpus: &Corpus,
-    term_source: DiscoveryTermSource,
+    term_source: Option<DiscoveryTermSource>,
     rank_order: DiscoveryRankOrder,
     search: F,
     candidate_limit: usize,
@@ -369,23 +384,30 @@ where
     // Each arm states the whole term rule it applies, so a variant can only
     // differ from the default in the one rule it is named for.
     let terms = match term_source {
-        DiscoveryTermSource::Metadata => {
+        // The product path: the same function the product pipeline calls, so the
+        // benchmark default cannot drift from the shipped behaviour.
+        None => crate::discovery::query_terms(&normalized).terms,
+        Some(DiscoveryTermSource::Metadata) => {
             crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized))
         }
-        DiscoveryTermSource::MetadataSorted => {
+        Some(DiscoveryTermSource::MetadataSorted) => {
             crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized))
         }
-        DiscoveryTermSource::MetadataWordFilter => crate::discovery::normalize_terms_whole_words(
-            &crate::discovery::extract_terms(&normalized),
-        ),
-        DiscoveryTermSource::Body => discovery_body_terms(&normalized.target.path)?,
-        DiscoveryTermSource::BodySanitized => {
+        Some(DiscoveryTermSource::MetadataWordFilter) => {
+            crate::discovery::normalize_terms_whole_words(&crate::discovery::extract_terms(
+                &normalized,
+            ))
+        }
+        Some(DiscoveryTermSource::Body) => discovery_body_terms(&normalized.target.path)?,
+        Some(DiscoveryTermSource::BodySanitized) => {
             discovery_body_sanitized_terms(&normalized.target.path)?
         }
     };
-    // A body that yields no terms is an empty prediction, not a reason to fall
-    // back to the metadata terms: that would mix the two variants.
-    if term_source.uses_body() && terms.is_empty() {
+    // An explicitly pinned body rule that yields no terms is an empty
+    // prediction, not a reason to fall back to the metadata terms: that would
+    // mix two variants in one run. (The product path does fall back, and that
+    // fallback happens inside `query_terms`.)
+    if term_source.is_some_and(DiscoveryTermSource::uses_body) && terms.is_empty() {
         return Ok(Prediction::default());
     }
     // The hit window is enforced inside `find_similar_files_with` through the
@@ -433,275 +455,17 @@ pub fn discovery_body_terms(path: &Path) -> Result<Vec<String>> {
 }
 
 /// Search terms from a document's `<TEXT>` body under the reviewed
-/// normalization rule (issue #51). The body is read by the same extractor as
-/// [`discovery_body_terms`]; only the token and term rule differs.
+/// normalization rule (issue #51), which is now the product standard
+/// (`crate::discovery::sanitized_body_terms`). The body is read by the same
+/// extractor as [`discovery_body_terms`]; only the token and term rule differs.
+///
+/// The rule itself lives in the product and is imported here, so the measured
+/// rule and the shipped rule are one implementation.
 pub fn discovery_body_sanitized_terms(path: &Path) -> Result<Vec<String>> {
     let Some(body) = corpus_document_body(path)? else {
         return Ok(Vec::new());
     };
-    Ok(sanitized_body_terms(&body))
-}
-
-/// The decided body-query rule (issue #51): markup removed, NFKC + lowercase,
-/// Unicode-aware tokens, English stopwords dropped, then the top 20 distinct
-/// terms by frequency with alphabetical ties.
-///
-/// The reasons and the rejected alternatives are recorded in
-/// `documents/plans/dev/20261201b-discovery-body-term-normalization.md`. A body
-/// with fewer than 20 eligible terms yields a shorter query, and a body with
-/// none yields an empty one; nothing falls back to file name or metadata terms.
-pub fn sanitized_body_terms(text: &str) -> Vec<String> {
-    let stripped = strip_markup(text);
-    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-    for token in normalize_and_tokenize(&stripped) {
-        if is_english_stopword(&token) {
-            continue;
-        }
-        *counts.entry(token).or_insert(0) += 1;
-    }
-    top_terms(counts)
-}
-
-/// SGML markup removed from body text (issue #51).
-///
-/// A tag-shaped span is `<`, an optional `/`, `!` or `?`, an ASCII letter, any
-/// run without `<` or `>`, and the closing `>`. A comment is a span of its own
-/// (`<!--` … `-->`), because it does not have that shape. An entity-shaped span
-/// is `&`, two to ten ASCII alphanumerics or `#`, and `;`. Every removed span
-/// becomes one space, so a tag between two words can never join them.
-///
-/// Text that only looks like markup stays text: `< 5` and `a < b` have no
-/// closing shape, so the `<` survives and acts as a token separator later.
-fn strip_markup(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < chars.len() {
-        let span = match chars[index] {
-            '<' => tag_span_end(&chars, index),
-            '&' => entity_span_end(&chars, index),
-            _ => None,
-        };
-        match span {
-            Some(end) => {
-                out.push(' ');
-                index = end;
-            }
-            None => {
-                out.push(chars[index]);
-                index += 1;
-            }
-        }
-    }
-    out
-}
-
-/// End (exclusive) of the tag-shaped span that starts at `chars[start]`.
-fn tag_span_end(chars: &[char], start: usize) -> Option<usize> {
-    if chars[start + 1..].starts_with(&['!', '-', '-']) {
-        let mut cursor = start + 4;
-        while cursor + 2 < chars.len() {
-            if chars[cursor] == '-' && chars[cursor + 1] == '-' && chars[cursor + 2] == '>' {
-                return Some(cursor + 3);
-            }
-            cursor += 1;
-        }
-        return None;
-    }
-    let mut cursor = start + 1;
-    if matches!(chars.get(cursor), Some('/') | Some('!') | Some('?')) {
-        cursor += 1;
-    }
-    if !chars.get(cursor).is_some_and(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    while let Some(&c) = chars.get(cursor) {
-        match c {
-            '>' => return Some(cursor + 1),
-            '<' => return None,
-            _ => cursor += 1,
-        }
-    }
-    None
-}
-
-/// End (exclusive) of the entity-shaped span that starts at `chars[start]`.
-fn entity_span_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut cursor = start + 1;
-    let mut name = 0;
-    while let Some(&c) = chars.get(cursor) {
-        if !(c.is_ascii_alphanumeric() || c == '#') {
-            break;
-        }
-        name += 1;
-        cursor += 1;
-        if name > 10 {
-            return None;
-        }
-    }
-    if name < 2 || chars.get(cursor) != Some(&';') {
-        return None;
-    }
-    Some(cursor + 1)
-}
-
-/// NFKC (width, ligature and compatibility forms), then lowercase, then every
-/// character that is not alphanumeric is a separator.
-///
-/// `unicode-normalization` is the only Unicode dependency available, so there is
-/// no case folding table and no word segmentation: `to_lowercase` is the full
-/// lowercase mapping (final sigma and `ß`/`ss` stay distinct) and a script
-/// without spaces stays one token. Both costs are recorded in the plan.
-fn normalize_and_tokenize(text: &str) -> Vec<String> {
-    let normalized: String = text.nfkc().collect::<String>().to_lowercase();
-    normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// English function words dropped from a sanitized body query (issue #51).
-///
-/// Sorted and lowercase ASCII so [`is_english_stopword`] can binary-search it; a
-/// test pins both properties, because an unsorted list would silently stop
-/// matching after an edit.
-const ENGLISH_STOPWORDS: &[&str] = &[
-    "a",
-    "about",
-    "above",
-    "after",
-    "again",
-    "against",
-    "all",
-    "also",
-    "am",
-    "an",
-    "and",
-    "any",
-    "are",
-    "as",
-    "at",
-    "be",
-    "because",
-    "been",
-    "before",
-    "being",
-    "below",
-    "between",
-    "both",
-    "but",
-    "by",
-    "can",
-    "could",
-    "did",
-    "do",
-    "does",
-    "doing",
-    "done",
-    "down",
-    "during",
-    "each",
-    "few",
-    "for",
-    "from",
-    "further",
-    "had",
-    "has",
-    "have",
-    "having",
-    "he",
-    "her",
-    "here",
-    "hers",
-    "herself",
-    "him",
-    "himself",
-    "his",
-    "how",
-    "however",
-    "i",
-    "if",
-    "in",
-    "into",
-    "is",
-    "it",
-    "its",
-    "itself",
-    "just",
-    "me",
-    "more",
-    "most",
-    "my",
-    "myself",
-    "no",
-    "nor",
-    "not",
-    "now",
-    "of",
-    "off",
-    "on",
-    "once",
-    "only",
-    "or",
-    "other",
-    "our",
-    "ours",
-    "ourselves",
-    "out",
-    "over",
-    "own",
-    "same",
-    "she",
-    "should",
-    "so",
-    "some",
-    "such",
-    "than",
-    "that",
-    "the",
-    "their",
-    "theirs",
-    "them",
-    "themselves",
-    "then",
-    "there",
-    "these",
-    "they",
-    "this",
-    "those",
-    "through",
-    "to",
-    "too",
-    "under",
-    "until",
-    "up",
-    "very",
-    "was",
-    "we",
-    "were",
-    "what",
-    "when",
-    "where",
-    "which",
-    "while",
-    "who",
-    "whom",
-    "why",
-    "will",
-    "with",
-    "would",
-    "you",
-    "your",
-    "yours",
-    "yourself",
-    "yourselves",
-];
-
-/// Whether `term` is on the English stopword list. `term` is already lowercased
-/// by [`normalize_and_tokenize`].
-fn is_english_stopword(term: &str) -> bool {
-    ENGLISH_STOPWORDS.binary_search(&term).is_ok()
+    Ok(crate::discovery::sanitized_body_terms(&body))
 }
 
 /// Keep only documents of this corpus, without the input document itself.
@@ -1506,37 +1270,23 @@ where
     }
 }
 
-/// Number of body terms used as a standalone Spotlight query.
-pub const SPOTLIGHT_QUERY_TERMS: usize = 20;
 /// Bounded full hit window requested from the Spotlight search. The candidate
 /// list is truncated later; this window keeps `candidate_count` a
 /// pre-truncation count, like BM25, TF-IDF and kaseifu.
 pub const SPOTLIGHT_SEARCH_HITS: usize = 10_000;
 
 /// Deterministic body query: top token counts, ties alphabetical.
+///
+/// This is the unsanitized body rule (issue #47 V1), kept as its own benchmark
+/// variant. The term selection and the cap come from the product
+/// (`crate::discovery::top_terms`), which the #51 rule uses too, so the two
+/// body rules differ only in how they tokenize.
 pub fn spotlight_query(text: &str) -> String {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for token in tokenize(text) {
         *counts.entry(token).or_insert(0) += 1;
     }
-    top_terms(counts).join(" ")
-}
-
-/// Term selection shared by both body variants: count descending, then the term
-/// in `str` order (UTF-8 byte order, which is code point order for valid UTF-8),
-/// then the 20-term cap. One rule for both variants keeps their ordering
-/// comparable, which is what the #51 comparison needs.
-fn top_terms(counts: BTreeMap<String, u32>) -> Vec<String> {
-    let mut ranked: Vec<(u32, String)> = counts
-        .into_iter()
-        .map(|(term, count)| (count, term))
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked
-        .into_iter()
-        .take(SPOTLIGHT_QUERY_TERMS)
-        .map(|(_, term)| term)
-        .collect()
+    crate::discovery::top_terms(counts).join(" ")
 }
 
 /// Standalone Spotlight: search with deterministic body terms, map the
@@ -2356,164 +2106,10 @@ mod tests {
         );
     }
 
-    /// The stopword list is binary-searched, so it must stay sorted and
-    /// lowercase: an unsorted edit would silently stop filtering.
-    #[test]
-    fn english_stopword_list_is_sorted_and_lowercase() {
-        let mut previous = "";
-        for term in ENGLISH_STOPWORDS {
-            assert!(
-                term.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
-                "stopwords are lowercase ASCII: {term}"
-            );
-            assert!(previous < *term, "{previous:?} must sort before {term:?}");
-            previous = term;
-        }
-        assert!(is_english_stopword("the"));
-        assert!(!is_english_stopword("lantern"));
-        assert!(!is_english_stopword(""));
-    }
-
-    /// Issue #51, the pinned fixtures: punctuation, SGML tags inside `<TEXT>`
-    /// (nested and tag-like text), entities, comments and stopwords. Each row
-    /// states the exact terms and the order the rule must produce.
-    #[test]
-    fn sanitized_body_query_pins_markup_stopword_and_punctuation_fixtures() {
-        let cases: [(&str, &str, &[&str]); 8] = [
-            (
-                "punctuation separates only",
-                "Harbour, lantern; tide! Harbour (lantern) tide? harbour -- lantern.",
-                &["harbour", "lantern", "tide"],
-            ),
-            (
-                "nested SGML tags inside TEXT",
-                "<HEADLINE>Lantern tide</HEADLINE><P>harbour lantern</P>",
-                &["lantern", "harbour", "tide"],
-            ),
-            (
-                "tag-like text is not markup",
-                "if x < y then y > x",
-                &["x", "y"],
-            ),
-            (
-                "a removed tag never joins two words",
-                "lantern</TITLE><P>tide",
-                &["lantern", "tide"],
-            ),
-            (
-                "entities are markup, not words",
-                "harbour &amp; tide &amp; harbour",
-                &["harbour", "tide"],
-            ),
-            (
-                "a comment is markup",
-                "harbour <!-- lantern tide --> lantern",
-                &["harbour", "lantern"],
-            ),
-            (
-                "stopwords are dropped before selection",
-                "the lantern of the harbour and the tide",
-                &["harbour", "lantern", "tide"],
-            ),
-            (
-                "frequency first, then the term",
-                "tide tide harbour harbour lantern",
-                &["harbour", "tide", "lantern"],
-            ),
-        ];
-        for (name, body, expected) in cases {
-            let terms = sanitized_body_terms(body);
-            assert_eq!(terms, expected.to_vec(), "fixture: {name}");
-            assert_eq!(terms, sanitized_body_terms(body), "deterministic: {name}");
-        }
-    }
-
-    /// Issue #51, the Unicode fixtures: NFKC folds width and ligature forms,
-    /// lowercase folds case, non-ASCII tokens are kept, and the tie-break is
-    /// code point order across scripts.
-    #[test]
-    fn sanitized_body_query_pins_unicode_and_mixed_script_fixtures() {
-        let cases: [(&str, &str, &[&str]); 4] = [
-            (
-                "accents are kept, not stripped",
-                "café café naïve",
-                &["café", "naïve"],
-            ),
-            (
-                "full-width and ligature forms fold together",
-                "Ｆｕｌｌ ﬁle ﬁle Ｆｕｌｌ",
-                &["file", "full"],
-            ),
-            (
-                "non-ASCII scripts are tokens, tie-break by code point",
-                "東京 東京 Ōsaka ōsaka",
-                &["ōsaka", "東京"],
-            ),
-            (
-                "a script without spaces stays one token",
-                "東京都庁 東京都庁 東京",
-                &["東京都庁", "東京"],
-            ),
-        ];
-        for (name, body, expected) in cases {
-            assert_eq!(
-                sanitized_body_terms(body),
-                expected.to_vec(),
-                "fixture: {name}"
-            );
-        }
-    }
-
-    /// Issue #51: a body with no eligible term yields an empty query. Nothing
-    /// pads it with markup tokens, stopwords or file name terms.
-    #[test]
-    fn sanitized_body_query_is_empty_when_no_term_is_eligible() {
-        for body in [
-            "",
-            "   \n\t  ",
-            "<P> </P><!-- nothing -->",
-            "the and of to",
-            "&amp; &quot; &#160;",
-            "!?.,;:--()",
-        ] {
-            assert!(
-                sanitized_body_terms(body).is_empty(),
-                "no eligible term in {body:?}"
-            );
-        }
-    }
-
-    /// Issue #51: fewer than 20 eligible terms give a shorter query, and a body
-    /// with more than 20 gives exactly 20, in a stable order.
-    #[test]
-    fn sanitized_body_query_caps_at_twenty_terms_without_padding() {
-        let short = sanitized_body_terms("lantern lantern tide harbour");
-        assert_eq!(
-            short,
-            vec!["lantern", "harbour", "tide"],
-            "three eligible terms stay three: no padding to 20"
-        );
-        let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu \
-                    xi omicron pi rho sigma tau upsilon phi chi psi omega";
-        let terms = sanitized_body_terms(long);
-        assert_eq!(terms.len(), SPOTLIGHT_QUERY_TERMS);
-        assert_eq!(
-            terms,
-            vec![
-                "alpha", "beta", "chi", "delta", "epsilon", "eta", "gamma", "iota", "kappa",
-                "lambda", "mu", "nu", "omega", "omicron", "phi", "pi", "psi", "rho", "sigma",
-                "tau"
-            ],
-            "equal counts fall back to term order, then the cap applies"
-        );
-        assert_eq!(terms, sanitized_body_terms(long), "deterministic");
-        assert!(terms.len() <= SPOTLIGHT_QUERY_TERMS);
-    }
-
     /// Issue #51: the file-level path reads `<TEXT>`, drops the markup and the
     /// stopwords inside it, and never falls back to file name or metadata terms
-    /// when the body has nothing eligible.
+    /// when the body has nothing eligible. (The product path is the one that
+    /// falls back; this variant pins the rule alone.)
     #[test]
     fn sanitized_body_terms_read_text_and_never_fall_back() {
         let dir =
@@ -2563,7 +2159,7 @@ mod tests {
         let prediction = predict_kaseifu_with_source(
             &file,
             &corpus,
-            DiscoveryTermSource::BodySanitized,
+            Some(DiscoveryTermSource::BodySanitized),
             DiscoveryRankOrder::ScoreMtimePath,
             |_, _| panic!("no search: an empty body query must not fall back"),
             10,
@@ -2584,7 +2180,7 @@ mod tests {
             .split_whitespace()
             .map(str::to_string)
             .collect();
-        assert_eq!(body_terms, sanitized_body_terms(clean));
+        assert_eq!(body_terms, crate::discovery::sanitized_body_terms(clean));
 
         let dirty = "<HEADLINE>The harbour</HEADLINE> the the lantern";
         let body_terms: Vec<String> = spotlight_query(dirty)
@@ -2599,7 +2195,10 @@ mod tests {
             body_terms.iter().any(|term| term == "headline"),
             "the first body rule keeps tag names: {body_terms:?}"
         );
-        assert_eq!(sanitized_body_terms(dirty), vec!["harbour", "lantern"]);
+        assert_eq!(
+            crate::discovery::sanitized_body_terms(dirty),
+            vec!["harbour", "lantern"]
+        );
     }
 
     /// A synthetic fixture of three files: `input_name` is the document under
@@ -2631,11 +2230,12 @@ mod tests {
     }
 
     /// One kaseifu prediction over such a fixture, returning the queries the
-    /// search boundary received (empty when no search ran).
+    /// search boundary received (empty when no search ran). `source` is `None`
+    /// for the product path.
     fn captured_queries(
         input: &Path,
         corpus: &Corpus,
-        source: DiscoveryTermSource,
+        source: Option<DiscoveryTermSource>,
         rank: DiscoveryRankOrder,
         hits: &[PathBuf],
     ) -> Vec<String> {
@@ -2659,21 +2259,31 @@ mod tests {
         observed.lock().unwrap().clone()
     }
 
-    /// The terms the product rule extracts for one input, and the same terms in
-    /// the sorted order. Both are computed from the public functions the
-    /// benchmark calls.
-    fn product_terms(input: &Path) -> (Vec<String>, Vec<String>) {
-        let raw = crate::context::builder::build(input).unwrap();
-        let normalized = crate::normalize::normalize_with_options(
-            raw,
-            &crate::context::image_metadata::MetadataOptions::default(),
-        )
-        .unwrap();
+    /// The name-and-metadata terms for one input, and the same terms in the
+    /// sorted order. Both are computed from the public functions the benchmark
+    /// calls.
+    fn metadata_terms(input: &Path) -> (Vec<String>, Vec<String>) {
+        let normalized = normalized_of(input);
         let product =
             crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized));
         let sorted =
             crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized));
         (product, sorted)
+    }
+
+    /// The product query terms for one input: the same function the product
+    /// pipeline calls.
+    fn product_query(input: &Path) -> crate::discovery::QueryTerms {
+        crate::discovery::query_terms(&normalized_of(input))
+    }
+
+    fn normalized_of(input: &Path) -> NormalizedFileContext {
+        let raw = crate::context::builder::build(input).unwrap();
+        crate::normalize::normalize_with_options(
+            raw,
+            &crate::context::image_metadata::MetadataOptions::default(),
+        )
+        .unwrap()
     }
 
     fn word_set(query: &str) -> Vec<String> {
@@ -2682,57 +2292,78 @@ mod tests {
         words
     }
 
-    /// Issue #47 V2 and the default-path regression.
+    /// Issue #47 V2 and the product-path regression.
     ///
-    /// The default run is the product pipeline, byte for byte: the same terms
-    /// (compared as a set, because the product collects them in `HashSet` order,
-    /// which std reseeds per call) and the same ranked candidates in the same
-    /// order. The sorted variant sends the same terms in one fixed order.
+    /// The owner made the #51 body rule the product standard on 2026-12-02, so
+    /// the no-flag run is no longer the metadata rule: this test now checks that
+    /// the default is the product path (`crate::discovery::query_terms`). The
+    /// metadata comparison lives on the explicit `metadata` / `metadata-sorted`
+    /// variants, which send the same terms in a different order.
     #[test]
     fn the_sorted_metadata_variant_changes_only_the_query_order() {
         let (dir, corpus, input, hits) = synthetic_fixture("metasorted", "LanternTide.txt");
-        let (product, sorted) = product_terms(&input);
+        let (metadata, sorted) = metadata_terms(&input);
         assert!(
-            product.len() >= 2,
-            "the fixture must offer several terms: {product:?}"
+            metadata.len() >= 2,
+            "the fixture must offer several terms: {metadata:?}"
         );
 
+        // The no-flag run is the product path: body terms first. The fixture's
+        // body is `synthetic body`, which is not a file-name term.
         let default = captured_queries(
             &input,
             &corpus,
-            DiscoveryTermSource::Metadata,
+            None,
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
         assert_eq!(default.len(), 1, "one search per input: {default:?}");
-        let mut product_set = product.clone();
-        product_set.sort();
         assert_eq!(
-            word_set(&default[0]),
-            product_set,
-            "the default run searches exactly the product terms"
+            default[0],
+            product_query(&input).terms.join(" "),
+            "the default run searches the product query"
         );
 
-        // The default path is the pre-existing entry point, unchanged.
+        let explicit_metadata = captured_queries(
+            &input,
+            &corpus,
+            Some(DiscoveryTermSource::Metadata),
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(
+            explicit_metadata.len(),
+            1,
+            "one search per input: {explicit_metadata:?}"
+        );
+        let mut metadata_set = metadata.clone();
+        metadata_set.sort();
+        assert_eq!(
+            word_set(&explicit_metadata[0]),
+            metadata_set,
+            "the metadata variant searches exactly the file-name and metadata terms"
+        );
+
+        // The no-flag path is the default entry point.
         let hit_strings: Vec<String> = hits
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect();
-        let legacy =
+        let default_entry =
             predict_kaseifu_with_limit(&input, &corpus, |_, _| Ok(hit_strings.clone()), 10)
                 .unwrap();
         let with_variants = predict_kaseifu_with_source(
             &input,
             &corpus,
-            DiscoveryTermSource::Metadata,
+            None,
             DiscoveryRankOrder::ScoreMtimePath,
             |_, _| Ok(hit_strings.clone()),
             10,
         )
         .unwrap();
         assert_eq!(
-            with_variants, legacy,
-            "the default flags reproduce the previous entry point exactly: same candidates, same order"
+            with_variants, default_entry,
+            "the no-flag path is the default entry point: same candidates, same order"
         );
         assert_eq!(
             with_variants.candidates.len(),
@@ -2743,12 +2374,12 @@ mod tests {
         let mut sorted_check = sorted.clone();
         sorted_check.sort();
         assert_eq!(sorted_check, sorted, "the sorted variant is in order");
-        assert_eq!(product_set, sorted, "only the order changed");
+        assert_eq!(metadata_set, sorted, "only the order changed");
 
         let reordered = captured_queries(
             &input,
             &corpus,
-            DiscoveryTermSource::MetadataSorted,
+            Some(DiscoveryTermSource::MetadataSorted),
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
@@ -2764,12 +2395,12 @@ mod tests {
                 &captured_queries(
                     &input,
                     &corpus,
-                    DiscoveryTermSource::MetadataWordFilter,
+                    Some(DiscoveryTermSource::MetadataWordFilter),
                     DiscoveryRankOrder::ScoreMtimePath,
                     &hits,
                 )[0]
             ),
-            product_set,
+            metadata_set,
             "the whole-word filter changes nothing when no term contains a filter word"
         );
 
@@ -2779,22 +2410,25 @@ mod tests {
         let same_parent = predict_kaseifu_with_source(
             &input,
             &corpus,
-            DiscoveryTermSource::Metadata,
+            None,
             DiscoveryRankOrder::SameParentFirst,
             |_, _| Ok(hit_strings.clone()),
             10,
         )
         .unwrap();
         assert_eq!(
-            same_parent, legacy,
+            same_parent, default_entry,
             "in one directory the order variant is a no-op"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Issue #47 V3: a real word that merely contains a boilerplate word is kept
-    /// by the whole-word rule and dropped by the product rule, and the default
-    /// run keeps sending the product query.
+    /// by the whole-word rule and dropped by the metadata rule.
+    ///
+    /// The owner made the #51 body rule the product standard on 2026-12-02, so
+    /// the no-flag run no longer sends the metadata query; the comparison is
+    /// between the two explicit metadata rules.
     #[test]
     fn the_word_filter_variant_keeps_a_term_that_contains_a_filter_word() {
         let (dir, corpus, input, hits) = synthetic_fixture("metawords", "Relatedness.txt");
@@ -2805,35 +2439,36 @@ mod tests {
                 .collect()
         };
 
-        let (product, _) = product_terms(&input);
+        let (metadata, _) = metadata_terms(&input);
         assert!(
-            !product
+            !metadata
                 .iter()
                 .any(|term| term.eq_ignore_ascii_case("relatedness")),
-            "the product filter drops the term: {product:?}"
+            "the substring filter drops the term: {metadata:?}"
         );
-        let default = captured_queries(
+        let filtered_product = captured_queries(
             &input,
             &corpus,
-            DiscoveryTermSource::Metadata,
+            Some(DiscoveryTermSource::Metadata),
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
-        assert!(
-            default.len() <= 1,
-            "at most one search per input: {default:?}"
+        assert_eq!(
+            filtered_product.len(),
+            1,
+            "one search per input: {filtered_product:?}"
         );
         assert!(
-            default
+            !words(&filtered_product[0])
                 .iter()
-                .all(|query| !words(query).iter().any(|word| word == "relatedness")),
-            "the product query never searches the dropped term: {default:?}"
+                .any(|word| word == "relatedness"),
+            "the substring rule never searches the dropped term: {filtered_product:?}"
         );
 
         let filtered = captured_queries(
             &input,
             &corpus,
-            DiscoveryTermSource::MetadataWordFilter,
+            Some(DiscoveryTermSource::MetadataWordFilter),
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
@@ -2841,6 +2476,43 @@ mod tests {
         assert!(
             words(&filtered[0]).iter().any(|word| word == "relatedness"),
             "the whole-word rule keeps the term: {filtered:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The owner's decision (2026-12-02): with no `--discovery-terms` flag the
+    /// benchmark runs the product term path, so its query is exactly the one the
+    /// product pipeline builds for the same document - body terms here, and the
+    /// default entry point too.
+    #[test]
+    fn the_benchmark_default_is_the_product_query_path() {
+        let (dir, corpus, input, hits) = synthetic_fixture("productquery", "LanternTide.txt");
+        let product = product_query(&input);
+        assert_eq!(
+            product.source,
+            crate::discovery::QueryTermSource::Body,
+            "the fixture has a body, so the product path uses it"
+        );
+        assert_eq!(product.terms, vec!["body", "synthetic"]);
+
+        let default = captured_queries(
+            &input,
+            &corpus,
+            None,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(default, vec![product.terms.join(" ")]);
+
+        // The explicit metadata rule is still selectable and differs, which is
+        // what keeps the pre-2026-12-02 default measurable.
+        let (metadata, _) = metadata_terms(&input);
+        let mut expected = metadata;
+        expected.sort();
+        assert_ne!(
+            word_set(&default[0]),
+            expected,
+            "the metadata rule is a different query on this fixture"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -605,7 +605,13 @@ fallback to file-name terms — and implemented it as a separate term source,
 `--discovery-terms body-sanitized`, with synthetic-text fixtures
 (`src/benchmark/systems.rs`, `src/benchmark/cli.rs`; decided in
 [20261201b](20261201b-discovery-body-term-normalization.md) sections 3 and 6).
-`--discovery-terms body` (#47's V1) and the product default are unchanged.
+`--discovery-terms body` (#47's V1) and the product default were unchanged at the
+time. **2026-12-02, by owner instruction:** that body rule is now the product
+standard, with the file name and metadata terms as the fallback
+([20261201b](20261201b-discovery-body-term-normalization.md) section 0), so
+`--discovery-terms metadata` names the rule the product used before that date and
+`body-sanitized` runs the product rule without its fallback. The measurements
+below are the two flags measured separately, not the current default.
 
 **Measured 2026-12-02** on the fixed protocol below, in the `spotlight-test`
 guest, with the current build: `body` Hit@1 0.20 / coverage 0.74 / 13
@@ -1352,7 +1358,9 @@ The #47 acceptance rules are satisfied for the first controlled iteration:
   their denominators in section 12 of `20261128d` and section 14.4.
 - Metrics, per-input comparisons, zero/error/timeout counts and latency scopes
   are recorded; qrels were read only after the candidate list was frozen; the
-  product default is unchanged; `verify-scatter` shows the corpus unchanged.
+  product default was unchanged at the time (2026-12-02: the #51 body rule became
+  the product standard, [20261201b](20261201b-discovery-body-term-normalization.md)
+  section 0); `verify-scatter` shows the corpus unchanged.
 
 The remaining variants are assessed as follows:
 
@@ -1428,6 +1436,15 @@ comparison shows a precision/coverage trade-off (`body` covers 73/100 inputs,
 body coverage in every condition) at one corpus and one input set. A product
 default that adopts either rule needs its own measured and reviewed decision,
 and must cite these sections rather than restate a general claim.
+
+**Superseded on 2026-12-02.** The owner then directed that the product use the
+body rule as its standard. The product now queries with the #51 rule's terms when
+the target's body yields them and falls back to the file name and metadata when
+it does not (`src/discovery/query_terms.rs`; decision record in
+[20261201b](20261201b-discovery-body-term-normalization.md) section 0). The two
+measured arms in 14.12 pin one rule each and do not measure that fallback, so
+they are no longer rows of the product default. No new measurement was taken for
+the promotion.
 
 **Test commands for the record** (this worktree, 2026-12-02):
 

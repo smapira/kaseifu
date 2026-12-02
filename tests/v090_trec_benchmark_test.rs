@@ -801,12 +801,20 @@ fn v090_the_discovery_search_path_is_the_product_search_path() {
     );
 
     // The recorded query is the product query for this document, not a
-    // benchmark-specific one: it is built from the file's own terms.
-    let terms =
-        kaseifu::discovery::normalize_terms(&kaseifu::discovery::extract_terms(&normalized));
-    assert!(
-        queries[0].contains(&terms[0]) || terms.is_empty(),
-        "the query is built from the extracted terms: {queries:?} vs {terms:?}"
+    // benchmark-specific one: it is built from the file's own body. (The
+    // product default changed on the owner's instruction, 2026-12-02: the #51
+    // body rule is the standard, so the file name and metadata terms are the
+    // fallback rather than the query.)
+    let product_query = kaseifu::discovery::query_terms(&normalized);
+    assert_eq!(
+        product_query.source,
+        kaseifu::discovery::QueryTermSource::Body,
+        "a text document queries with its body"
+    );
+    assert_eq!(
+        word_set(&queries[0]),
+        word_set(&product_query.terms.join(" ")),
+        "the query is built from the product query terms"
     );
 }
 

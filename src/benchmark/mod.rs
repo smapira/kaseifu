@@ -66,7 +66,7 @@ pub const CONSTRAINTS: [&str; 5] = [
     "relatedness derived from shared queries is not direct document-to-document similarity: this measures the ability to pick another document that serves the same information need",
     "date, file name and other metadata can confound the signal; treat results as metadata-free only after a separate check",
     "kaseifu scores documents from file name and extension only (src/discovery/scoring.rs), so the BM25 comparison uses a different information source and is not a same-information algorithm comparison",
-    "on a corpus whose file names carry no content words, kaseifu has no body-text query terms (src/normalize/mod.rs:51-68) and coverage can be 0 by construction; hit@1 = 0 then means no query terms rather than a missed retrieval",
+    "kaseifu's query terms come from the target document's own body when the body yields terms (plain text or Markdown, UTF-8, at most 1 MiB) and from its file name and metadata otherwise (src/discovery/query_terms.rs), so on a corpus whose names carry no content words and whose bodies yield no term, coverage can be 0 by construction and hit@1 = 0 then means no query terms rather than a missed retrieval",
 ];
 
 /// Fixed modification time for scattered documents (2020-01-01T00:00:00Z).

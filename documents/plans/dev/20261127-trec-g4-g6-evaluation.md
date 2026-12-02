@@ -24,7 +24,7 @@
 | bm25 | every corpus document with a positive BM25 score, top K | input body text and corpus body text |
 | tfidf | every corpus document with a positive cosine score, top K | input body text and corpus body text |
 | spotlight | `mdfind -onlyin <condition root>` hits, corpus-scoped, in Spotlight order, top K | input body terms as the query; Spotlight full-text/metadata index |
-| kaseifu | corpus-scoped Spotlight hits ranked by the existing Discovery document score, top K | input file name + metadata terms; Spotlight candidate search |
+| kaseifu | corpus-scoped Spotlight hits ranked by the existing Discovery document score, top K | input file name + metadata terms (the product query rule when this plan was written; since 2026-12-02 the product searches the document body first and falls back to these terms); Spotlight candidate search |
 | jev | fixed candidate set supplied to the API (see section 3), top K by API probability | input file name/metadata + candidate file names; with `--jev-include-body` also the target document body only (no candidate body) |
 
 ### Acceptance scenarios
@@ -47,7 +47,7 @@
 
 ### Standalone Spotlight
 
-- Use the existing `ScopedSearch` with `-onlyin` and the timeout; query = body terms of the input document (deterministic top-N term selection), not kaseifu's filename/metadata terms, so the system is a content-retrieval baseline.
+- Use the existing `ScopedSearch` with `-onlyin` and the timeout; query = body terms of the input document (deterministic top-N term selection), not the file-name and metadata terms kaseifu built its query from then, so the system is a content-retrieval baseline.
 - Rank = `mdfind` order; document that Spotlight does not publish a numeric relevance score and that ordering is the system's output.
 - Corpus scoping and normalization checks are identical to the existing search boundary.
 

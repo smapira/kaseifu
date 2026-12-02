@@ -111,8 +111,11 @@ Undo                     (restore from journal)
 Today's supported target is image files: `.jpg`, `.jpeg`, `.png`, `.heic`,
 `.heif`, `.hif`, `.tif`, `.tiff` and `.webp`. Each of them is observed like
 any other file, and images additionally get capture time, camera and (when
-allowed) location handling. Everything else is matched by name and Spotlight
-metadata only.
+allowed) location handling. Everything else is classified by name and Spotlight
+metadata only. The one exception is the candidate search: a plain-text or
+Markdown target also searches the words of its own body (see
+[Spotlight indexing](#spotlight-indexing)), which is a query rule and changes no
+classification input.
 
 Video files (MP4, MOV, and other video containers) are not classified yet:
 their capture time and GPS are neither read nor sent to Jev, so a video may
@@ -138,6 +141,17 @@ background, so results depend on its current state:
   list). `mdls` can still print values for those files, so "`mdls` shows it"
   does not mean "search finds it".
 
+Discovery builds its search query from the file's own text when that text
+yields words. A `.txt` or `.md` file is read locally as UTF-8 up to 1 MiB; SGML
+markup and entity references are removed, the text is normalized (NFKC, lower
+case), English stopwords are dropped, and up to 20 of the most frequent
+remaining words are searched. Everything else falls back to the file name and
+Spotlight metadata: a PDF, an image or any other format (none of them is read),
+a file that is missing, unreadable, oversized or not UTF-8, and a body with no
+usable word. A file with no text therefore searches exactly what it searched
+before this rule existed. The body is read on your machine only - it is not sent
+to Jev and never written to a log.
+
 The search is scoped to your home directory: `mdfind` runs with
 `-onlyin <home>`, so a repository checkout or a system folder cannot win a
 match against a file that lives in your home. Pass `--roots DIR` (repeatable)
@@ -153,8 +167,10 @@ line, else `[discovery] roots` in the configuration, else your home directory
 `watch` states both in its start banner.
 
 If a run finds no candidates, the file is probably not indexed yet: run
-`KASEIFU_DEBUG=1 kaseifu classify <file>` to see the search terms and hit
-count, wait for the index, or force an import with `mdimport <file>`.
+`KASEIFU_DEBUG=1 kaseifu classify <file>` to see where the query terms came
+from, how many there are and the hit count, wait for the index, or force an
+import with `mdimport <file>`. The debug output names the term source and the
+count; it never prints a term that came from a document body.
 
 `organize` also states the same thing when it applies: if Spotlight has no
 entry for the file itself yet (typically seconds after it was created, copied
@@ -1165,9 +1181,10 @@ condition with zero missing, size, digest, mtime, filename or extra-file
 mismatches. BM25, TF-IDF and Random produced byte-identical candidate sets on
 all four conditions, Spotlight stayed within its ±0.02 ordering noise, and
 Kaseifu Discovery's coverage fell from 0.24 with `DOCNO` names to 0.00 with
-opaque names (Hit@1 was 0.00 in every condition). Jev answered `NONE` on every
-eligible input under opaque names, and BM25 stayed the stronger reranker of the
-frozen Spotlight list in all four conditions. One historical question is
+opaque names (Hit@1 was 0.00 in every condition); those runs used the file name
+and metadata terms, which is no longer the product default. Jev answered `NONE`
+on every eligible input under opaque names, and BM25 stayed the stronger reranker
+of the frozen Spotlight list in all four conditions. One historical question is
 recorded in that report and not resolved here: the guest volume expansion the
 B–D work relied on has no recorded authorization (section 3.1). It does not
 affect the values below, which were taken on the current scatter trees after
@@ -1179,19 +1196,22 @@ for the gates, the per-K comparison, the A–D matrix and the measured costs.
 
 Each bar is the share of the 100 inputs whose first result was a known
 qrels-derived positive. Kaseifu Discovery appears twice: with the standardized
-body-term rule it found a known positive first on 14 inputs, and with its
-product default of file name and metadata terms it found none (Candidate Hit@100
-was also 0, with candidates returned for 24 inputs and none for 76). This is a
-Discovery-stage result, not a test of Kaseifu's full destination decision.
+body-term rule it found a known positive first on 14 inputs, and with file name
+and metadata terms it found none (Candidate Hit@100 was also 0, with candidates
+returned for 24 inputs and none for 76). Both arms pin one rule each, chosen on
+the command line. The product default is now the body rule *with* the file name
+and metadata fallback (see [Discovery query terms](#discovery-query-terms)), so
+neither arm is a measurement of today's default. This is a Discovery-stage
+result, not a test of Kaseifu's full destination decision.
 
 | Method | Hit@1 | Percent | Information source |
 |---|---:|---:|---|
 | BM25 | 0.44 | 44% | Input and corpus body text |
 | TF-IDF | 0.40 | 40% | Input and corpus body text (cosine similarity) |
 | Spotlight | 0.16 | 16% | Body terms against the Spotlight index |
-| Kaseifu Discovery (body terms) | 0.14 | 14% | `<TEXT>` body terms under the #51 rule, over Spotlight candidates |
+| Kaseifu Discovery (body terms) | 0.14 | 14% | `<TEXT>` body terms under the #51 rule only (no fallback), over Spotlight candidates |
 | Random | 0.00 | 0% | One seeded draw; no text |
-| Kaseifu Discovery (default terms) | 0.00 | 0% | File name and metadata terms over Spotlight candidates |
+| Kaseifu Discovery (file name and metadata terms) | 0.00 | 0% | File name and metadata terms only, over Spotlight candidates |
 | Jev | 0.00 | 0% | Target `<TEXT>` body; reranks the Spotlight top-20 candidates |
 
 - **Sample:** 100 inputs from the frozen D2D manifest, seed 42, candidate depth
@@ -1220,11 +1240,11 @@ Discovery-stage result, not a test of Kaseifu's full destination decision.
   perfect reranker of that list could reach 0.40/0.39/0.40/0.39. The option is
   `kaseifu-bench run --system bm25 --shortlist <sidecar>`; it is rejected for
   other systems.
-- **Empty candidate sets:** Discovery's default term path produced no candidate
-  for 76 of 100 inputs under `DOCNO` names (coverage 0.24) and for all 100 under
-  opaque names (coverage 0.00); with body terms it produced none for 27 inputs
-  under the unsanitized rule and 73 under the #51 rule, in every condition.
-  Spotlight produced none for 29 inputs in every condition (coverage 0.71).
+- **Empty candidate sets:** the file-name path produced no candidate for 76 of
+  100 inputs under `DOCNO` names (coverage 0.24) and for all 100 under opaque
+  names (coverage 0.00); with body terms it produced none for 27 inputs under the
+  unsanitized rule and 73 under the #51 rule, in every condition. Spotlight
+  produced none for 29 inputs in every condition (coverage 0.71).
 
 Candidate Hit@K shows how deep the first judged-relevant document sits; BM25 and
 TF-IDF score every corpus document positive, so their top-K is a slice of the
@@ -1251,27 +1271,37 @@ on a 4-vCPU test VM, not a multi-size scaling comparison.
 ### Discovery query terms
 
 The chart and table show Discovery twice, because issue #51 decided the rule for
-building a Discovery query from the document's own `<TEXT>` body, and the
-benchmark exposes it as `--discovery-terms body-sanitized`. The rule removes
-SGML markup and entity references, replacing each with a space; applies NFKC and
-full lowercase; keeps non-ASCII words; drops English stopwords before the cap;
-and takes the 20 most frequent remaining terms with ties broken by term order.
-It returns a short or empty query rather than falling back to file-name terms.
-The unsanitized `--discovery-terms body` variant (V1 of #47) is unchanged, so the
-two rules can be compared on the same inputs. Neither changes the product
-default, which still queries with file name and metadata terms.
+building a Discovery query from the document's own `<TEXT>` body. Since
+2026-12-02 that rule is the product standard, on the owner's instruction: a run
+with no flag builds its query from the target document's own body when the body
+yields terms, and from the file name and metadata when it does not. The rule
+removes SGML markup and entity references, replacing each with a space; applies
+NFKC and full lowercase; keeps non-ASCII words; drops English stopwords before
+the cap; and takes the 20 most frequent remaining terms with ties broken by term
+order. The body is read only for plain text and Markdown in UTF-8 up to 1 MiB; a
+PDF, an image or any other format is not read, and a file that is missing,
+unreadable, oversized or not UTF-8, or whose body yields no eligible word, gets
+the file-name query instead.
+
+The benchmark can still pin each rule alone: `--discovery-terms body-sanitized`
+is the #51 rule with no fallback (the arm measured below), `--discovery-terms
+body` is the unsanitized V1 rule of #47, and `--discovery-terms metadata` is the
+file name and metadata rule the product used before 2026-12-02.
 
 Measured on the frozen 100-input manifest, seed 42, candidate depth `K = 100`,
-100 evaluated inputs in every cell:
+100 evaluated inputs in every cell. The two Discovery rows are the two flags, so
+neither is a measurement of the current default (which falls back to the file
+name when a body yields no term, and therefore covers at least the body arm's
+inputs):
 
 | Discovery query | Hit@1 A / B / C / D | Coverage A / B / C / D | Inputs with no candidate |
 |---|---|---|---|
-| File name and metadata (product default) | 0.00 / 0.00 / 0.00 / 0.00 | 0.24 / 0.24 / 0.00 / 0.00 | 76 / 76 / 100 / 100 |
+| File name and metadata (`metadata`) | 0.00 / 0.00 / 0.00 / 0.00 | 0.24 / 0.24 / 0.00 / 0.00 | 76 / 76 / 100 / 100 |
 | `<TEXT>` body, unsanitized (`body`) | 0.15 / 0.16 / 0.17 / 0.17 | 0.73 in every condition | 27 in every condition |
 | `<TEXT>` body, #51 rule (`body-sanitized`) | 0.14 / 0.12 / 0.13 / 0.14 | 0.27 in every condition | 73 in every condition |
 | TF-IDF over the full corpus | 0.40 in every condition | 1.00 in every condition | 0 |
 
-- **Body terms are what produce a first hit.** Against the default path the
+- **Body terms are what produce a first hit.** Against the file-name path the
   unsanitized body rule gained a top-1 hit on 15 inputs on A and lost none,
   lifting coverage from 24 to 73 inputs. That is the largest single move in the
   pilot.
@@ -1291,7 +1321,9 @@ Measured on the frozen 100-input manifest, seed 42, candidate depth `K = 100`,
 
 The full tables with per-K thresholds, latency and per-input contingencies are in
 the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md)
-(sections 14.3 and 14.12).
+(sections 14.3 and 14.12). In those tables and in the chart labels above (which
+were drawn before 2026-12-02), "default" means the file name and metadata rule,
+which is not the default any more.
 
 ## Safety
 
