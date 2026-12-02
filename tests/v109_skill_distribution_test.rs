@@ -166,6 +166,20 @@ fn v109_repository_copy_matches_the_embedded_skill() {
 }
 
 #[test]
+fn trec_validation_skill_is_mirrored_for_github_agents() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let agent_skill = std::fs::read(root.join(".agents/skills/trec-robust04-validation/SKILL.md"))
+        .expect("the Delta project skill");
+    let github_skill = std::fs::read(root.join(".github/skills/trec-robust04-validation/SKILL.md"))
+        .expect("the GitHub agent skill");
+
+    assert_eq!(
+        github_skill, agent_skill,
+        "the GitHub skill must mirror the Delta project skill byte-for-byte"
+    );
+}
+
+#[test]
 fn v109_preview_writes_nothing_and_reports_a_preview() {
     let sandbox = Sandbox::new("preview");
     let repo = sandbox.work().join("repo");
