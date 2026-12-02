@@ -9,7 +9,7 @@ use kaseifu::benchmark::run::{
     RunOutcome, RunRequest, candidate_payload, evaluate, write_candidates,
 };
 use kaseifu::benchmark::scatter::{STRATEGY_UNIFORM, ScatterManifest, scatter};
-use kaseifu::benchmark::systems::{Bm25Params, SPOTLIGHT_SEARCH_HITS, System};
+use kaseifu::benchmark::systems::{Bm25Params, DiscoveryRankOrder, SPOTLIGHT_SEARCH_HITS, System};
 use kaseifu::benchmark::{Workspace, is_inside};
 
 struct Scratch {
@@ -177,6 +177,7 @@ fn request_with_gate<'a>(
         bm25_max_docs: 0,
         candidate_k,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     }

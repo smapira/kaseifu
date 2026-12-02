@@ -16,10 +16,10 @@ use super::gate::IndexReport;
 use super::qrels::{D2dManifest, DatasetInfo, Qrels};
 use super::scatter::ScatterManifest;
 use super::systems::{
-    Bm25Index, Bm25Params, Corpus, DiscoveryTermSource, DocRef, JevRerank, KASEIFU_BODY_CONSTRAINT,
-    KASEIFU_BODY_SANITIZED_CONSTRAINT, Prediction, System, TfIdfIndex, canonical_candidates,
-    canonical_docs, predict_jev_rerank, predict_kaseifu_with_source, predict_random,
-    predict_spotlight,
+    Bm25Index, Bm25Params, Corpus, DiscoveryRankOrder, DiscoveryTermSource, DocRef, JevRerank,
+    KASEIFU_BODY_CONSTRAINT, KASEIFU_BODY_SANITIZED_CONSTRAINT, Prediction, System, TfIdfIndex,
+    canonical_candidates, canonical_docs, predict_jev_rerank, predict_kaseifu_with_source,
+    predict_random, predict_spotlight,
 };
 use super::{
     BENCHMARK_ID, CONSTRAINTS, DEFAULT_CANDIDATE_K, MacOsVersion, Toolchain, Workspace,
@@ -169,7 +169,8 @@ impl CandidateNormalization {
 /// terms Discovery actually searched with, per input (issue #47).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryTermStats {
-    /// Source recorded for this run: `metadata`, `body` or `body-sanitized`.
+    /// Source recorded for this run: `metadata`, `metadata-sorted`,
+    /// `metadata-word-filter`, `body` or `body-sanitized`.
     pub source: String,
     /// `terms` distribution over the evaluated inputs.
     pub terms: Distribution,
@@ -452,9 +453,13 @@ pub struct RunRequest<'a> {
     pub candidate_k: usize,
     pub timeout_ms: u64,
     /// Benchmark-only term source for Kaseifu Discovery (issue #47). `None` and
-    /// `Some(Metadata)` both take the product path; `Some(Body)` is the
-    /// experiment variant.
+    /// `Some(Metadata)` both take the product path; the other values are the
+    /// experiment variants.
     pub discovery_terms: Option<DiscoveryTermSource>,
+    /// Document order for the kaseifu document-level exit (issue #47 V4).
+    /// [`DiscoveryRankOrder::ScoreMtimePath`] is the order this harness has
+    /// always used; the other value is the experiment variant.
+    pub discovery_rank: DiscoveryRankOrder,
     /// Timeouts counted by the caller's search, read when the report is built.
     /// `None` when the search does not count them (injected test searches).
     pub timeout_counter: Option<&'a AtomicUsize>,
@@ -722,6 +727,7 @@ where
             request
                 .discovery_terms
                 .unwrap_or(DiscoveryTermSource::Metadata),
+            request.discovery_rank,
             search,
             request.candidate_k,
         )?;
@@ -1069,26 +1075,49 @@ pub fn distribution(values: &[f64]) -> Distribution {
     }
 }
 
-/// What this run actually looked at. A body-term variant is a different
-/// information source from the product path, so the report must say so.
+/// What this run actually looked at. A term-source variant or a document-order
+/// variant is a different information source from the product path, so the
+/// report must say so.
 fn information_source_of(request: &RunRequest<'_>) -> String {
-    information_source_for(request.system, request.discovery_terms)
+    information_source_for(
+        request.system,
+        request.discovery_terms,
+        request.discovery_rank,
+    )
 }
 
-/// The recorded information source for a system and an explicit term source,
-/// split out so the report text is testable without a whole request.
-fn information_source_for(system: System, discovery_terms: Option<DiscoveryTermSource>) -> String {
+/// The recorded information source for a system, an explicit term source and a
+/// document order, split out so the report text is testable without a whole
+/// request.
+fn information_source_for(
+    system: System,
+    discovery_terms: Option<DiscoveryTermSource>,
+    discovery_rank: DiscoveryRankOrder,
+) -> String {
     if system != System::Kaseifu {
         return system.information_source().to_string();
     }
-    match discovery_terms {
-        Some(DiscoveryTermSource::Body) => {
-            super::systems::KASEIFU_BODY_INFORMATION_SOURCE.to_string()
-        }
+    let base = match discovery_terms {
+        Some(DiscoveryTermSource::Body) => super::systems::KASEIFU_BODY_INFORMATION_SOURCE,
         Some(DiscoveryTermSource::BodySanitized) => {
-            super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE.to_string()
+            super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE
         }
-        _ => system.information_source().to_string(),
+        Some(DiscoveryTermSource::MetadataSorted) => {
+            super::systems::KASEIFU_METADATA_SORTED_INFORMATION_SOURCE
+        }
+        Some(DiscoveryTermSource::MetadataWordFilter) => {
+            super::systems::KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE
+        }
+        _ => system.information_source(),
+    };
+    match discovery_rank {
+        DiscoveryRankOrder::ScoreMtimePath => base.to_string(),
+        DiscoveryRankOrder::SameParentFirst => {
+            format!(
+                "{base}; {}",
+                super::systems::KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE
+            )
+        }
     }
 }
 
@@ -2886,26 +2915,142 @@ mod tests {
             "the explicit product default is byte-identical to the default path"
         );
 
-        let source =
-            information_source_for(System::Kaseifu, Some(DiscoveryTermSource::BodySanitized));
+        let source = information_source_for(
+            System::Kaseifu,
+            Some(DiscoveryTermSource::BodySanitized),
+            DiscoveryRankOrder::ScoreMtimePath,
+        );
         assert_eq!(
             source,
             super::super::systems::KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE
         );
         assert!(source.contains("sanitized"));
         assert_eq!(
-            information_source_for(System::Kaseifu, Some(DiscoveryTermSource::Body)),
+            information_source_for(
+                System::Kaseifu,
+                Some(DiscoveryTermSource::Body),
+                DiscoveryRankOrder::ScoreMtimePath,
+            ),
             super::super::systems::KASEIFU_BODY_INFORMATION_SOURCE
         );
         assert_eq!(
-            information_source_for(System::Kaseifu, None),
+            information_source_for(System::Kaseifu, None, DiscoveryRankOrder::ScoreMtimePath),
             System::Kaseifu.information_source(),
             "the product default path is untouched"
         );
         assert_eq!(
-            information_source_for(System::Bm25, Some(DiscoveryTermSource::BodySanitized)),
+            information_source_for(
+                System::Bm25,
+                Some(DiscoveryTermSource::BodySanitized),
+                DiscoveryRankOrder::SameParentFirst,
+            ),
             System::Bm25.information_source(),
             "a term source only ever describes the kaseifu system"
+        );
+    }
+
+    /// Issue #47 V2 and V3: the two metadata rules name themselves in the report
+    /// without changing the fixed constraint lines, and the product default text
+    /// stays byte-identical.
+    #[test]
+    fn the_metadata_variants_record_their_own_information_source() {
+        let fixed: Vec<String> = CONSTRAINT_LINES
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        for source in [
+            DiscoveryTermSource::MetadataSorted,
+            DiscoveryTermSource::MetadataWordFilter,
+        ] {
+            assert_eq!(
+                constraints_for(Some(source)),
+                fixed,
+                "{}: the five constraint lines are unchanged",
+                source.as_str()
+            );
+            let recorded = information_source_for(
+                System::Kaseifu,
+                Some(source),
+                DiscoveryRankOrder::ScoreMtimePath,
+            );
+            assert_ne!(
+                recorded,
+                System::Kaseifu.information_source(),
+                "{}: the report says which rule ran",
+                source.as_str()
+            );
+            assert!(
+                recorded.contains("file name and metadata terms"),
+                "{}: the term source is still the product one: {recorded}",
+                source.as_str()
+            );
+        }
+        assert_eq!(
+            information_source_for(
+                System::Kaseifu,
+                Some(DiscoveryTermSource::MetadataSorted),
+                DiscoveryRankOrder::ScoreMtimePath,
+            ),
+            super::super::systems::KASEIFU_METADATA_SORTED_INFORMATION_SOURCE
+        );
+        assert_eq!(
+            information_source_for(
+                System::Kaseifu,
+                Some(DiscoveryTermSource::MetadataWordFilter),
+                DiscoveryRankOrder::ScoreMtimePath,
+            ),
+            super::super::systems::KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE
+        );
+        assert_eq!(
+            information_source_for(
+                System::Kaseifu,
+                Some(DiscoveryTermSource::Metadata),
+                DiscoveryRankOrder::ScoreMtimePath,
+            ),
+            System::Kaseifu.information_source(),
+            "the explicit product default is byte-identical to the default path"
+        );
+    }
+
+    /// Issue #47 V4: the order variant is recorded next to the term source, so
+    /// the two can be read together, and it leaves the product text alone when
+    /// it is not selected.
+    #[test]
+    fn the_order_variant_is_recorded_next_to_the_term_source() {
+        let product = System::Kaseifu.information_source();
+        assert_eq!(
+            information_source_for(System::Kaseifu, None, DiscoveryRankOrder::ScoreMtimePath),
+            product,
+            "the default order adds nothing to the report"
+        );
+        let variant =
+            information_source_for(System::Kaseifu, None, DiscoveryRankOrder::SameParentFirst);
+        assert!(
+            variant.starts_with(product),
+            "the variant describes the order on top of the product source: {variant}"
+        );
+        assert_eq!(
+            variant,
+            format!(
+                "{product}; {}",
+                super::super::systems::KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE
+            )
+        );
+        // It composes with a term-source variant instead of replacing it.
+        let body = information_source_for(
+            System::Kaseifu,
+            Some(DiscoveryTermSource::Body),
+            DiscoveryRankOrder::SameParentFirst,
+        );
+        assert!(
+            body.starts_with(super::super::systems::KASEIFU_BODY_INFORMATION_SOURCE)
+                && body.contains(super::super::systems::KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE),
+            "{body}"
+        );
+        assert_eq!(
+            constraints_for(None).len(),
+            5,
+            "the order variant needs no extra constraint line"
         );
     }
 
@@ -2993,6 +3138,7 @@ mod tests {
             candidate_k: 100,
             timeout_ms: 10,
             discovery_terms: None,
+            discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
             timeout_counter: None,
         };
         let error = evaluate(&request, |_, _| Ok(Vec::new()))

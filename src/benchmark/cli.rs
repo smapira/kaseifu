@@ -26,7 +26,7 @@ use super::scatter::{
     scatter_with_filename, verify_scatter,
 };
 use super::search::ScopedSearch;
-use super::systems::{Bm25Params, DiscoveryTermSource, System};
+use super::systems::{Bm25Params, DiscoveryRankOrder, DiscoveryTermSource, System};
 use super::{
     BENCHMARK_ID, DEFAULT_CANDIDATE_K, DEFAULT_INDEX_SAMPLES, DEFAULT_MAX_INPUTS, DEFAULT_SEED,
     DEFAULT_TIMEOUT_MS, Workspace,
@@ -189,13 +189,24 @@ pub enum Command {
 
         /// Kaseifu Discovery term source for this benchmark run: `metadata`
         /// (the product default, explicit only to record query-term counts),
-        /// `body` (benchmark-only body terms, issue #47) or `body-sanitized`
-        /// (the reviewed body rule: markup removed, NFKC + lowercase,
-        /// Unicode-aware tokens, English stopwords dropped, issue #51). Omit to
-        /// keep the default path byte-identical; rejected for every other
-        /// system.
+        /// `metadata-sorted` (the same terms in a fixed order, issue #47 V2),
+        /// `metadata-word-filter` (the same terms with a whole-word boilerplate
+        /// filter, issue #47 V3), `body` (benchmark-only body terms, issue #47)
+        /// or `body-sanitized` (the reviewed body rule: markup removed, NFKC +
+        /// lowercase, Unicode-aware tokens, English stopwords dropped, issue
+        /// #51). Omit to keep the default path byte-identical; rejected for
+        /// every other system.
         #[arg(long, value_name = "SOURCE")]
         discovery_terms: Option<String>,
+
+        /// Document order for Kaseifu Discovery's candidates in this benchmark
+        /// run: `score-mtime-path` (the order this harness already uses: score,
+        /// then age, then path) or `same-parent-first` (benchmark-only variant
+        /// of issue #47 V4: candidates in the input's own directory first, then
+        /// that same order; the candidate set is unchanged). Omit to keep the
+        /// default path byte-identical; rejected for every other system.
+        #[arg(long, value_name = "ORDER")]
+        discovery_rank: Option<String>,
 
         /// Spotlight candidate sidecar for --system jev (a
         /// candidates-<system>-<tag>.json sidecar mapping source doc ids to
@@ -350,6 +361,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             qrels,
             shortlist,
             discovery_terms,
+            discovery_rank,
             jev_candidates,
             jev_dry_run,
             jev_live,
@@ -369,6 +381,10 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
                 discovery_terms: discovery_terms
                     .as_deref()
                     .map(DiscoveryTermSource::parse)
+                    .transpose()?,
+                discovery_rank: discovery_rank
+                    .as_deref()
+                    .map(DiscoveryRankOrder::parse)
                     .transpose()?,
                 jev_candidates: jev_candidates.clone(),
                 jev_dry_run: *jev_dry_run,
@@ -854,6 +870,7 @@ struct RunOptions {
     qrels: Option<PathBuf>,
     shortlist: Option<PathBuf>,
     discovery_terms: Option<DiscoveryTermSource>,
+    discovery_rank: Option<DiscoveryRankOrder>,
     jev_candidates: Option<PathBuf>,
     jev_dry_run: bool,
     jev_live: bool,
@@ -885,6 +902,18 @@ fn validate_discovery_terms(system: System, source: Option<DiscoveryTermSource>)
     if source.is_some() && system != System::Kaseifu {
         anyhow::bail!(
             "--discovery-terms is only valid with --system kaseifu, not {}",
+            system.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// `--discovery-rank` changes only Kaseifu Discovery's document order, so it is
+/// a usage error for every other system for the same reason.
+fn validate_discovery_rank(system: System, order: Option<DiscoveryRankOrder>) -> Result<()> {
+    if order.is_some() && system != System::Kaseifu {
+        anyhow::bail!(
+            "--discovery-rank is only valid with --system kaseifu, not {}",
             system.as_str()
         );
     }
@@ -960,6 +989,10 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
     let diag = Diag::for_format(cli.format);
     if let Err(error) = validate_discovery_terms(options.system, options.discovery_terms) {
         diag.say(format!("FAIL discovery-terms: {error}"));
+        return Ok(ExitCode::from(1));
+    }
+    if let Err(error) = validate_discovery_rank(options.system, options.discovery_rank) {
+        diag.say(format!("FAIL discovery-rank: {error}"));
         return Ok(ExitCode::from(1));
     }
     if let Err(error) = validate_shortlist(
@@ -1039,6 +1072,9 @@ fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<
         candidate_k: options.candidate_k,
         timeout_ms: options.timeout_ms,
         discovery_terms: options.discovery_terms,
+        discovery_rank: options
+            .discovery_rank
+            .unwrap_or(DiscoveryRankOrder::ScoreMtimePath),
         timeout_counter: Some(search.timeout_counter()),
     };
     if options.system == System::Jev {
@@ -1794,6 +1830,7 @@ mod tests {
                 qrels,
                 shortlist,
                 discovery_terms,
+                discovery_rank,
                 jev_candidates,
                 jev_dry_run,
                 jev_live,
@@ -1808,6 +1845,7 @@ mod tests {
                 assert_eq!(qrels, None);
                 assert_eq!(shortlist, None);
                 assert_eq!(discovery_terms, None);
+                assert_eq!(discovery_rank, None, "the document order is opt-in too");
                 assert_eq!(jev_candidates, None);
                 assert!(!jev_dry_run);
                 assert!(!jev_live);
@@ -1912,6 +1950,82 @@ mod tests {
             Command::Run {
                 discovery_terms, ..
             } => assert_eq!(discovery_terms.as_deref(), Some("body")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    /// Issue #47 V2 / V3: the two metadata rules are Kaseifu term sources like
+    /// the others, they leave the default flag value alone, and the order
+    /// variant is its own flag with its own value.
+    #[test]
+    fn the_metadata_variants_and_the_order_variant_are_kaseifu_options() {
+        for source in [
+            DiscoveryTermSource::MetadataSorted,
+            DiscoveryTermSource::MetadataWordFilter,
+        ] {
+            assert!(
+                validate_discovery_terms(System::Kaseifu, Some(source)).is_ok(),
+                "{}: a Kaseifu term source",
+                source.as_str()
+            );
+            let error = validate_discovery_terms(System::Bm25, Some(source))
+                .expect_err("bm25 has no Discovery terms");
+            assert!(error.to_string().contains("not bm25"), "{error}");
+        }
+
+        assert!(validate_discovery_rank(System::Kaseifu, None).is_ok());
+        assert!(
+            validate_discovery_rank(System::Kaseifu, Some(DiscoveryRankOrder::ScoreMtimePath))
+                .is_ok(),
+            "the explicit product order is a Kaseifu option too"
+        );
+        assert!(
+            validate_discovery_rank(System::Kaseifu, Some(DiscoveryRankOrder::SameParentFirst))
+                .is_ok()
+        );
+        let error =
+            validate_discovery_rank(System::Bm25, Some(DiscoveryRankOrder::SameParentFirst))
+                .expect_err("bm25 has no Discovery document order");
+        assert!(error.to_string().contains("not bm25"), "{error}");
+        assert!(
+            validate_discovery_rank(System::Spotlight, None).is_ok(),
+            "omitting the flag keeps every system valid"
+        );
+
+        // The flags parse as written, and neither is required.
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "kaseifu",
+            "--discovery-terms",
+            "metadata-sorted",
+            "--discovery-rank",
+            "same-parent-first",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                discovery_terms,
+                discovery_rank,
+                ..
+            } => {
+                assert_eq!(discovery_terms.as_deref(), Some("metadata-sorted"));
+                assert_eq!(discovery_rank.as_deref(), Some("same-parent-first"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["kaseifu-bench", "run", "--system", "kaseifu"]).unwrap();
+        match cli.command {
+            Command::Run {
+                discovery_terms,
+                discovery_rank,
+                ..
+            } => {
+                assert_eq!(discovery_terms, None, "the default path names no source");
+                assert_eq!(discovery_rank, None, "the default path names no order");
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
@@ -2263,6 +2377,7 @@ mod tests {
             candidate_k: DEFAULT_CANDIDATE_K,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             discovery_terms: None,
+            discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
             timeout_counter: None,
         }
     }
@@ -2340,6 +2455,7 @@ mod tests {
             qrels: None,
             shortlist: None,
             discovery_terms: None,
+            discovery_rank: None,
             jev_candidates: None,
             jev_dry_run: false,
             jev_live: false,
@@ -2383,6 +2499,7 @@ mod tests {
             qrels: None,
             shortlist: None,
             discovery_terms: None,
+            discovery_rank: None,
             jev_candidates: candidates,
             jev_dry_run: dry_run,
             jev_live: false,

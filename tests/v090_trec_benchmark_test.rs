@@ -16,7 +16,7 @@ use kaseifu::benchmark::qrels::{
 use kaseifu::benchmark::run::{RunRequest, evaluate, write_outputs};
 use kaseifu::benchmark::scatter::{cleanup, scatter, verify_scatter};
 use kaseifu::benchmark::systems::{
-    Bm25Params, Corpus, System, predict_kaseifu, predict_random, rank_documents,
+    Bm25Params, Corpus, DiscoveryRankOrder, System, predict_kaseifu, predict_random, rank_documents,
 };
 use kaseifu::benchmark::{Workspace, is_inside, normalize_path};
 
@@ -299,6 +299,7 @@ fn v090_hit_at_1_matches_the_worked_example() {
         bm25_max_docs: 0,
         candidate_k: 100,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -477,6 +478,7 @@ fn v090_a_missing_result_is_a_miss_and_is_not_removed_from_the_denominator() {
         bm25_max_docs: 0,
         candidate_k: 100,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -575,6 +577,7 @@ fn v090_an_evaluation_leaves_every_corpus_file_untouched() {
         bm25_max_docs: 0,
         candidate_k: 100,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -700,6 +703,7 @@ fn v090_an_evaluation_never_starts_on_an_unready_index() {
         bm25_max_docs: 0,
         candidate_k: 100,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     };
@@ -992,6 +996,7 @@ fn v090_the_report_records_metrics_reproducibility_and_constraints() {
         bm25_max_docs: 0,
         candidate_k: 100,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: Some(&timeouts),
     };

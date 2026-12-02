@@ -34,13 +34,16 @@ seed、K、source commit、バイナリの同一性（ビルド識別子）、gu
 |---|---|---|---|
 | V0 | 現行のまま | — | — |
 | **V1** | **opt-in の本文由来語**（実験時だけ有効） | 語の出所がファイル名・メタデータから本文へ | #47 の例。語の出所と抽出規則を記録する |
-| V2 | 検索語の決定的順序 | クエリの語順が固定される（信号は変えない） | `extract_terms` は `HashSet` を反復する（`src/discovery/search_terms.rs:14,55`）ため**プロセスごとに語順が変わり得る**。クエリは `terms.join(" ")`（`src/discovery/similarity.rs:198`） |
-| V3 | 語フィルタを語単位の一致に | 「downloads」等を**含む**語が丸ごと落ちなくなる | `normalize_terms` は `lower.contains(f)`（`src/discovery/search_terms.rs:100-103`） |
-| V4 | 同一親ディレクトリを先に並べる | 並び順だけ（候補集合は不変） | `rank_documents` はスコア→mtime→path（`src/benchmark/systems.rs:304-313`） |
+| V2 | 検索語の決定的順序 | クエリの語順が固定される（信号は変えない） | `extract_terms` は `HashSet` を反復する（`src/discovery/search_terms.rs:12`）ため**呼び出しごとに語順が変わり得る**。クエリは `terms.join(" ")`（`src/discovery/similarity.rs:198`） |
+| V3 | 語フィルタを語単位の一致に | 「html5」「pdfs」等を**含む**語が丸ごと落ちなくなる | `normalize_terms` は `lower.contains(f)`（`src/discovery/search_terms.rs:134,165`） |
+| V4 | 同一親ディレクトリを先に並べる | 並び順だけ（候補集合は不変） | `rank_documents` はスコア→mtime→path（`src/benchmark/systems.rs:728,785`） |
 
 **V2 の位置づけ**: 信号ではなく**再現性の修復**。#47 は「観測された非決定性は記録し、利得の主張を
 ブロックする」と定めているので、baseline が 2 回で一致しなかった場合に限り、V2 を次の前提として扱う。
 一致した場合は V2 を後回しにする。
+
+**実装の状態**: V0・V1・`body-sanitized`（#51）は測定済み（§12）。V2・V3・V4 は
+**実装済み・未測定**で、フラグと実行コマンドは §13 にある。
 
 **V1 を最初の信号変種にする理由（原因の主張ではない）**: 凍結マニフェストのファイル名戦略は
 `opaque`（不透明名）か `docno` のどちらかで、マニフェストに記録されている（`src/benchmark/scatter.rs:20-24`）。
@@ -201,5 +204,121 @@ timeout 0。
 主張しない。
 
 **未実施の変種**: V2（検索語の決定的順序）、V3（語単位フィルタ）、V4（同一親
-ディレクトリ優先）は実装も測定もしていない。V2 は baseline が 2 回で一致しなかった
-場合の前提であり、V0 の 2 回が一致したため後回しにした（§3 の規則どおり）。
+ディレクトリ優先）は **実装済み・未測定**。実装と実行コマンドは §13 にある。
+V2 は baseline が 2 回で一致しなかった場合の前提であり（§3）、V0 の 2 回が一致
+したため後回しにした。
+
+## 13. V2 / V3 / V4 の実装（未測定）
+
+3 変種を `kaseifu-bench` の opt-in として実装した。**測定はしていない**。
+製品既定（フラグなし）は語・クエリ・順位・JSON のすべてで従来のままで、
+それを固定する回帰テストを追加した（§13.4）。
+
+### 13.1 フラグと実行コマンド
+
+`$B` はゲストの `kaseifu-bench`、`$R` は新しい private run root（§7.2 と同じ
+マニフェスト・seed・K）。
+
+| 変種 | フラグ | 何を選ぶか |
+|---|---|---|
+| V2 | `--discovery-terms metadata-sorted` | ファイル名・メタデータ語を**決まった順序**で検索する |
+| V3 | `--discovery-terms metadata-word-filter` | 同じ語を**語単位の一致**でフィルタする |
+| V4 | `--discovery-rank same-parent-first` | 候補の**並び順だけ**を入力と同じディレクトリ優先にする |
+
+```bash
+# 比較の基準（従来の既定。フラグなしの経路は不変）
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
+
+# V2: 検索語の決定的順序
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms metadata-sorted --format json
+
+# V3: 語単位の語フィルタ
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms metadata-word-filter --format json
+
+# V4: 同一親ディレクトリを先に並べる
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-rank same-parent-first --format json
+```
+
+`--discovery-terms` と `--discovery-rank` はどちらも `--system kaseifu` 以外
+では使用エラーになる（`validate_discovery_terms` / `validate_discovery_rank`、
+`src/benchmark/cli.rs`）。値は大文字小文字を区別しない。
+
+### 13.2 各変種が変えるもの・変えないもの
+
+| 変種 | 変える | 変えない |
+|---|---|---|
+| V2 | クエリ文字列の語順（コードポイント順） | 語の集合、検索、スコア、並び、候補集合 |
+| V3 | 語フィルタの一致規則（部分一致 → 語単位の一致） | 語の抽出、語順、検索、スコア、並び、候補集合 |
+| V4 | 候補の並び順（同一親ディレクトリの群を先に、群の中は従来順） | 候補集合、クエリ、スコア、語の規則 |
+
+- **V2** は信号ではなく再現性の修復（§3）。`extract_terms` の `HashSet` 反復順を
+  置き換えるのではなく、`extract_terms_sorted`（`src/discovery/search_terms.rs`）
+  を別に用意し、benchmark 側だけがそれを選ぶ。
+- **V3** はフィルタの一致規則だけを変える。`downloads` 自身のような
+  **フィルタ語そのもの**は従来どおり落ち、2 語の `open with` も 1 つの語の連なり
+  として落ちる。落ちなくなるのは「フィルタ語を**含むだけ**の語」（`html5`、
+  `pdfs`、`relatedness` など）。
+- **V4** は `rank_documents_with_order`（`src/benchmark/systems.rs`）で
+  同一親ディレクトリの群を先に並べる。**候補集合は変えない**（フィルタしない）。
+
+**測定上の注意（実装中に分かったこと）**:
+
+- **V4 は条件 A（`--strategy flat`）では V0 と同じ結果になる。** 全候補が同じ
+  1 ディレクトリにあるため「同一親ディレクトリ優先」が並べ替える対象を持たない。
+  V4 の効果を見るには複数ディレクトリの条件（B〜D のレイアウト）が要る。
+  1 ディレクトリのフィクスチャで V0 と一致することをテストで固定してある。
+- **V2 が直すのは「プロセス間」だけではない。** `std` の `HashSet` は集合ごとに
+  種を変えるため、同じプロセス内の 2 回の `extract_terms` でも語順が変わり得る
+  （実装中にテストで観測した）。つまり V0 のクエリ文字列は呼び出しごとに変わり
+  得るが、`mdfind` は語の並びを連言として読むので候補集合は影響を受けない。
+  これは §12 の再現性（sidecar がバイト一致）と矛盾しない。
+- **組み合わせない**: §3 の規則どおり 1 回に 1 変種。`--discovery-terms` の値は
+  排他で、V2 と V3 を同時に選ぶ値は用意していない。`--discovery-rank` は語源と
+  独立だが、測定は V4 単独（既定の語源）で行う。
+
+### 13.3 レポートに残る項目
+
+既存の形を変えず、値だけを増やした。
+
+| 変種 | `diagnostics.discovery_terms.source` | `reproducibility.information_source` | 制約行 |
+|---|---|---|---|
+| V0 / `metadata` | `metadata`（フラグ明示時のみ） | 従来のまま | 従来の 5 行 |
+| V2 | `metadata-sorted` | `KASEIFU_METADATA_SORTED_INFORMATION_SOURCE` | 従来の 5 行（語源は同じなので制約文は偽にならない） |
+| V3 | `metadata-word-filter` | `KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE` | 従来の 5 行 |
+| V4 | 語の統計なので触らない | 従来の文面 + `KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE` | 従来の 5 行（行は増やさない） |
+
+- `DiscoveryTermStats` のフィールド（`source` / `terms` /
+  `inputs_with_empty_terms`）と JSON キーは変えていない。
+- V4 は語の統計ではないので `diagnostics.discovery_terms` を出さない。順序の
+  変種は `information_source` にだけ記録される。
+
+### 13.4 実装とテスト
+
+| 場所 | 内容 |
+|---|---|
+| `src/discovery/search_terms.rs` | `signal_terms`（共通の抽出）、`extract_terms_sorted`（V2）、`normalize_terms_whole_words` と `words` / `contains_word_run`（V3）。`extract_terms` と `normalize_terms` の挙動は不変 |
+| `src/discovery/mod.rs` | 2 つの新しい関数の re-export |
+| `src/benchmark/systems.rs` | `DiscoveryTermSource::{MetadataSorted, MetadataWordFilter}`、`DiscoveryRankOrder`（`score-mtime-path` / `same-parent-first`）、`rank_documents_with_order`、`predict_kaseifu_with_source` の引数追加、情報源の定数 |
+| `src/benchmark/run.rs` | `RunRequest.discovery_rank`、`information_source_for` の変種文面、`DiscoveryTermStats.source` の値を記録 |
+| `src/benchmark/cli.rs` | `--discovery-terms` のヘルプに 2 値、`--discovery-rank` の追加、`validate_discovery_rank` |
+
+テスト（すべて**合成テキスト**のフィクスチャ。TREC 本文・qrels・実ユーザー
+パスを使わない）:
+
+| 何を固定するか | テスト |
+|---|---|
+| V2 が同じ語集合を 1 つの順序で返す | `discovery::search_terms::tests::test_extract_terms_sorted_searches_the_same_terms_in_one_order` |
+| V3 がフィルタ語を含むだけの語を残す | `...::test_normalize_terms_whole_words_keeps_words_that_contain_a_filter` |
+| V3 がフィルタ語自体・大文字小文字・2 語の句を従来どおり落とす | `...::test_normalize_terms_whole_words_still_drops_the_filter_words` |
+| V4 が群の順だけを変え、集合を変えない | `benchmark::systems::tests::same_parent_first_orders_one_group_first_without_changing_the_set` |
+| **既定経路が不変**（同じ語・同じ候補・同じ順序で、従来の入口と同じ） | `...::the_sorted_metadata_variant_changes_only_the_query_order` |
+| V3 のクエリ差分と既定のクエリ | `...::the_word_filter_variant_keeps_a_term_that_contains_a_filter_word` |
+| 値の解析と Kaseifu 限定の検証 | `...::discovery_term_sources_parse_and_name_themselves`、`...::discovery_rank_orders_parse_and_name_themselves`、`benchmark::cli::tests::the_metadata_variants_and_the_order_variant_are_kaseifu_options` |
+| レポート文面（情報源と制約行） | `benchmark::run::tests::the_metadata_variants_record_their_own_information_source`、`...::the_order_variant_is_recorded_next_to_the_term_source` |
+
+**この節で主張できること**: 3 変種が実装され、フラグで選べ、既定経路が変わって
+いないこと。**主張できないこと**: どの変種も指標を改善すること（未測定）、
+100 入力全体・条件 B〜D の値、統計的有意性。

@@ -246,9 +246,18 @@ where
 /// Issue #51 adds [`Self::BodySanitized`] beside [`Self::Body`] instead of
 /// changing it: the reviewed normalization rule is a separate variant, so the
 /// first body rule stays measurable and the product default is untouched.
+///
+/// Issue #47 adds the two metadata rules beside [`Self::Metadata`] for the same
+/// reason. They keep the product term source (file name and metadata) and change
+/// one rule of the pipeline: [`Self::MetadataSorted`] fixes the query term order
+/// (V2), [`Self::MetadataWordFilter`] matches the boilerplate filter on whole
+/// words (V3). Each is selected on its own, so a run differs from the default in
+/// exactly one rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryTermSource {
     Metadata,
+    MetadataSorted,
+    MetadataWordFilter,
     Body,
     BodySanitized,
 }
@@ -257,10 +266,12 @@ impl DiscoveryTermSource {
     pub fn parse(text: &str) -> Result<Self> {
         match text.to_ascii_lowercase().as_str() {
             "metadata" => Ok(Self::Metadata),
+            "metadata-sorted" => Ok(Self::MetadataSorted),
+            "metadata-word-filter" => Ok(Self::MetadataWordFilter),
             "body" => Ok(Self::Body),
             "body-sanitized" => Ok(Self::BodySanitized),
             other => anyhow::bail!(
-                "unknown discovery term source: {other} (expected metadata, body or body-sanitized)"
+                "unknown discovery term source: {other} (expected metadata, metadata-sorted, metadata-word-filter, body or body-sanitized)"
             ),
         }
     }
@@ -268,6 +279,8 @@ impl DiscoveryTermSource {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Metadata => "metadata",
+            Self::MetadataSorted => "metadata-sorted",
+            Self::MetadataWordFilter => "metadata-word-filter",
             Self::Body => "body",
             Self::BodySanitized => "body-sanitized",
         }
@@ -298,6 +311,21 @@ pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery w
 /// here for the same reason as [`KASEIFU_BODY_CONSTRAINT`].
 pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body (markup removed, English stopwords dropped), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
 
+/// Information source recorded for the sorted metadata variant (issue #47 V2).
+/// The term source, the search and the document score are the product ones; only
+/// the order of the query words is fixed.
+pub const KASEIFU_METADATA_SORTED_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms in sorted order (benchmark-only variant: the same terms as the product path, ordered so the query string is identical from one run to the next), document score from file name and extension";
+
+/// Information source recorded for the whole-word filter variant (issue #47
+/// V3). The term source, the search and the document score are the product
+/// ones; only the boilerplate filter rule differs.
+pub const KASEIFU_METADATA_WORD_FILTER_INFORMATION_SOURCE: &str = "kaseifu Discovery with file name and metadata terms filtered on whole words (benchmark-only variant: a term is dropped only when a boilerplate word occurs in it as a whole word), document score from file name and extension";
+
+/// Clause appended to the information source when the document order variant
+/// runs (issue #47 V4). It describes the order only: the candidate set, the
+/// query and the score are unchanged.
+pub const KASEIFU_SAME_PARENT_FIRST_ORDER_NOTE: &str = "candidates in the input's own directory are ordered first, then score, age and path (benchmark-only order variant; the candidate set is unchanged)";
+
 /// kaseifu prediction with an explicit candidate limit; the old entry point
 /// keeps the historical default.
 pub fn predict_kaseifu_with_limit<F>(
@@ -313,17 +341,20 @@ where
         input,
         corpus,
         DiscoveryTermSource::Metadata,
+        DiscoveryRankOrder::ScoreMtimePath,
         search,
         candidate_limit,
     )
 }
 
-/// kaseifu prediction with an explicit term source. Both variants share the
-/// search, containment, ranking and self-exclusion code below.
+/// kaseifu prediction with an explicit term source and document order. Every
+/// variant shares the search, containment, ranking and self-exclusion code
+/// below; only the rule named by the variant differs.
 pub fn predict_kaseifu_with_source<F>(
     input: &Path,
     corpus: &Corpus,
     term_source: DiscoveryTermSource,
+    rank_order: DiscoveryRankOrder,
     search: F,
     candidate_limit: usize,
 ) -> Result<Prediction>
@@ -335,11 +366,18 @@ where
         observed,
         &crate::context::image_metadata::MetadataOptions::default(),
     )?;
+    // Each arm states the whole term rule it applies, so a variant can only
+    // differ from the default in the one rule it is named for.
     let terms = match term_source {
         DiscoveryTermSource::Metadata => {
-            let raw_terms = crate::discovery::extract_terms(&normalized);
-            crate::discovery::normalize_terms(&raw_terms)
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized))
         }
+        DiscoveryTermSource::MetadataSorted => {
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized))
+        }
+        DiscoveryTermSource::MetadataWordFilter => crate::discovery::normalize_terms_whole_words(
+            &crate::discovery::extract_terms(&normalized),
+        ),
         DiscoveryTermSource::Body => discovery_body_terms(&normalized.target.path)?,
         DiscoveryTermSource::BodySanitized => {
             discovery_body_sanitized_terms(&normalized.target.path)?
@@ -361,7 +399,7 @@ where
         search,
     )?;
     let candidates: Vec<SimilarFile> = corpus_candidates(files, corpus);
-    let ranked = rank_documents(candidates);
+    let ranked = rank_documents_with_order(candidates, rank_order, &normalized.parent_directory);
     let source_doc_id = corpus.doc_id_of_path(input).map(str::to_string);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut ranked_ids: Vec<String> = ranked
@@ -680,21 +718,82 @@ fn corpus_candidates(files: Vec<SimilarFile>, corpus: &Corpus) -> Vec<SimilarFil
         .collect()
 }
 
-/// Document order: score descending, then older evidence, then path.
+/// Document order for the benchmark's document-level exit, in the order the
+/// harness has always used.
 ///
 /// This is the ordering rule the product already uses for directories
 /// (`src/discovery/candidates.rs:89-101`) applied to documents. No score is
 /// recomputed and nothing is reweighted; the sort is the only thing this
 /// harness defines, because Discovery returns documents in `mdfind` order.
-pub fn rank_documents(mut files: Vec<SimilarFile>) -> Vec<SimilarFile> {
+pub fn rank_documents(files: Vec<SimilarFile>) -> Vec<SimilarFile> {
+    rank_documents_with_order(files, DiscoveryRankOrder::ScoreMtimePath, "")
+}
+
+/// Which document order a benchmark run uses.
+///
+/// [`Self::ScoreMtimePath`] is the product order described on
+/// [`rank_documents`]. [`Self::SameParentFirst`] is the benchmark-only variant
+/// of issue #47 (V4): candidates in the input's own directory come first, then
+/// that same order inside each group. The candidate set, the query and every
+/// score are unchanged, so only the order differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryRankOrder {
+    ScoreMtimePath,
+    SameParentFirst,
+}
+
+impl DiscoveryRankOrder {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "score-mtime-path" => Ok(Self::ScoreMtimePath),
+            "same-parent-first" => Ok(Self::SameParentFirst),
+            other => anyhow::bail!(
+                "unknown discovery rank order: {other} (expected score-mtime-path or same-parent-first)"
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ScoreMtimePath => "score-mtime-path",
+            Self::SameParentFirst => "same-parent-first",
+        }
+    }
+}
+
+/// [`rank_documents`] with an explicit order. `input_parent` is read only by
+/// [`DiscoveryRankOrder::SameParentFirst`].
+pub fn rank_documents_with_order(
+    mut files: Vec<SimilarFile>,
+    order: DiscoveryRankOrder,
+    input_parent: &str,
+) -> Vec<SimilarFile> {
     files.sort_by(|a, b| {
-        b.similarity_score
-            .partial_cmp(&a.similarity_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| mtime_key(a).cmp(&mtime_key(b)))
-            .then_with(|| a.path.cmp(&b.path))
+        let product = rank_key(a, b);
+        match order {
+            DiscoveryRankOrder::ScoreMtimePath => product,
+            DiscoveryRankOrder::SameParentFirst => same_parent(b, input_parent)
+                .cmp(&same_parent(a, input_parent))
+                .then(product),
+        }
     });
     files
+}
+
+/// The product order as a comparator: score descending, then older evidence,
+/// then path.
+fn rank_key(a: &SimilarFile, b: &SimilarFile) -> std::cmp::Ordering {
+    b.similarity_score
+        .partial_cmp(&a.similarity_score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| mtime_key(a).cmp(&mtime_key(b)))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// Whether a candidate sits in the input's own directory. Paths compare by
+/// component, so a trailing separator or a `.` segment does not matter.
+fn same_parent(file: &SimilarFile, input_parent: &str) -> bool {
+    !input_parent.is_empty() && Path::new(&file.parent_directory) == Path::new(input_parent)
 }
 
 fn mtime_key(file: &SimilarFile) -> i64 {
@@ -1656,6 +1755,88 @@ mod tests {
         );
     }
 
+    /// Issue #47 V4: the variant orders one group first and leaves the candidate
+    /// set and the order inside each group exactly as they were.
+    #[test]
+    fn same_parent_first_orders_one_group_first_without_changing_the_set() {
+        let file = |path: &str, score: f64, parent: &str| {
+            let mut file = similar(path, score, Some("2020-01-01T00:00:00Z"));
+            file.parent_directory = parent.to_string();
+            file
+        };
+        let candidates = vec![
+            file("/corpus/dir_b/one.txt", 0.90, "/corpus/dir_b"),
+            file("/corpus/dir_a/two.txt", 0.50, "/corpus/dir_a"),
+            file("/corpus/dir_b/three.txt", 0.70, "/corpus/dir_b"),
+            file("/corpus/dir_a/four.txt", 0.40, "/corpus/dir_a"),
+        ];
+        let order = |files: &[SimilarFile]| -> Vec<String> {
+            files
+                .iter()
+                .map(|file| file.path.to_string_lossy().to_string())
+                .collect()
+        };
+        let same_parent_first = |parent: &str| {
+            rank_documents_with_order(
+                candidates.clone(),
+                DiscoveryRankOrder::SameParentFirst,
+                parent,
+            )
+        };
+
+        let product = rank_documents(candidates.clone());
+        assert_eq!(
+            order(&product),
+            vec![
+                "/corpus/dir_b/one.txt",
+                "/corpus/dir_b/three.txt",
+                "/corpus/dir_a/two.txt",
+                "/corpus/dir_a/four.txt"
+            ],
+            "the product order is score first, whatever the directory"
+        );
+
+        let variant = same_parent_first("/corpus/dir_a");
+        assert_eq!(
+            order(&variant),
+            vec![
+                "/corpus/dir_a/two.txt",
+                "/corpus/dir_a/four.txt",
+                "/corpus/dir_b/one.txt",
+                "/corpus/dir_b/three.txt"
+            ],
+            "the input's directory first, the product order inside each group"
+        );
+        let mut variant_paths = order(&variant);
+        variant_paths.sort();
+        let mut product_paths = order(&product);
+        product_paths.sort();
+        assert_eq!(
+            variant_paths, product_paths,
+            "the candidate set is unchanged: only the order differs"
+        );
+
+        assert_eq!(
+            order(&same_parent_first("/corpus/dir_a/")),
+            order(&variant),
+            "a trailing separator names the same directory"
+        );
+        assert_eq!(
+            order(&same_parent_first("/corpus/elsewhere")),
+            order(&product),
+            "a directory no candidate is in leaves the product order"
+        );
+        assert_eq!(
+            order(&rank_documents_with_order(
+                candidates,
+                DiscoveryRankOrder::ScoreMtimePath,
+                "/corpus/dir_a"
+            )),
+            order(&product),
+            "the explicit product order ignores the input directory"
+        );
+    }
+
     #[test]
     fn tokenizer_is_ascii_alphanumeric_lowercase() {
         assert_eq!(tokenize("Hello, World! 42\n"), vec!["hello", "world", "42"]);
@@ -2071,6 +2252,57 @@ mod tests {
             error.to_string().contains("body-sanitized"),
             "the error names the accepted values: {error}"
         );
+
+        // Issue #47 V2 / V3: the metadata rules are separate values beside the
+        // product one, so the default and both variants stay measurable.
+        assert_eq!(
+            DiscoveryTermSource::parse("metadata-sorted").unwrap(),
+            DiscoveryTermSource::MetadataSorted
+        );
+        assert_eq!(
+            DiscoveryTermSource::parse("Metadata-Word-Filter").unwrap(),
+            DiscoveryTermSource::MetadataWordFilter
+        );
+        assert_eq!(
+            DiscoveryTermSource::MetadataSorted.as_str(),
+            "metadata-sorted"
+        );
+        assert_eq!(
+            DiscoveryTermSource::MetadataWordFilter.as_str(),
+            "metadata-word-filter"
+        );
+        assert!(
+            !DiscoveryTermSource::MetadataSorted.uses_body()
+                && !DiscoveryTermSource::MetadataWordFilter.uses_body(),
+            "both keep the product term source: file name and metadata"
+        );
+    }
+
+    /// Issue #47 V4: the order variant names itself and is selectable on its
+    /// own, so it can be combined with any term source.
+    #[test]
+    fn discovery_rank_orders_parse_and_name_themselves() {
+        assert_eq!(
+            DiscoveryRankOrder::parse("score-mtime-path").unwrap(),
+            DiscoveryRankOrder::ScoreMtimePath
+        );
+        assert_eq!(
+            DiscoveryRankOrder::parse("SAME-PARENT-FIRST").unwrap(),
+            DiscoveryRankOrder::SameParentFirst
+        );
+        assert_eq!(
+            DiscoveryRankOrder::ScoreMtimePath.as_str(),
+            "score-mtime-path"
+        );
+        assert_eq!(
+            DiscoveryRankOrder::SameParentFirst.as_str(),
+            "same-parent-first"
+        );
+        let error = DiscoveryRankOrder::parse("mtime").unwrap_err();
+        assert!(
+            error.to_string().contains("same-parent-first"),
+            "the error names the accepted values: {error}"
+        );
     }
 
     /// The stopword list is binary-searched, so it must stay sorted and
@@ -2281,6 +2513,7 @@ mod tests {
             &file,
             &corpus,
             DiscoveryTermSource::BodySanitized,
+            DiscoveryRankOrder::ScoreMtimePath,
             |_, _| panic!("no search: an empty body query must not fall back"),
             10,
         )
@@ -2316,6 +2549,249 @@ mod tests {
             "the first body rule keeps tag names: {body_terms:?}"
         );
         assert_eq!(sanitized_body_terms(dirty), vec!["harbour", "lantern"]);
+    }
+
+    /// A synthetic fixture of three files: `input_name` is the document under
+    /// test, and `Harbour.txt` and `Zebra.txt` are the only hits the search
+    /// boundary returns. The bodies are synthetic; no real document is read.
+    ///
+    /// The fixture lives under the build directory, not `std::env::temp_dir()`:
+    /// on macOS that is `/var/folders/...`, whose first component kaseifu's
+    /// destination rules exclude (`src/discovery/destinations.rs`), so a corpus
+    /// there would be dropped by the product's own hit filter.
+    fn synthetic_fixture(tag: &str, input_name: &str) -> (PathBuf, Corpus, PathBuf, Vec<PathBuf>) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("kaseifu-bench-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [input_name, "Harbour.txt", "Zebra.txt"] {
+            std::fs::write(dir.join(name), "synthetic body\n").unwrap();
+        }
+        let mut manifest = test_manifest(&dir.to_string_lossy());
+        manifest.files[0].relative_path = input_name.to_string();
+        manifest.files[1].relative_path = "Harbour.txt".to_string();
+        manifest.files[2].relative_path = "Zebra.txt".to_string();
+        let corpus = Corpus::from_manifest(&manifest);
+        let input = dir.join(input_name);
+        let hits = vec![dir.join("Harbour.txt"), dir.join("Zebra.txt")];
+        (dir, corpus, input, hits)
+    }
+
+    /// One kaseifu prediction over such a fixture, returning the queries the
+    /// search boundary received (empty when no search ran).
+    fn captured_queries(
+        input: &Path,
+        corpus: &Corpus,
+        source: DiscoveryTermSource,
+        rank: DiscoveryRankOrder,
+        hits: &[PathBuf],
+    ) -> Vec<String> {
+        let observed: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let hits: Vec<String> = hits
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        predict_kaseifu_with_source(
+            input,
+            corpus,
+            source,
+            rank,
+            |query, _limit| {
+                observed.lock().unwrap().push(query.to_string());
+                Ok(hits.clone())
+            },
+            10,
+        )
+        .unwrap();
+        observed.lock().unwrap().clone()
+    }
+
+    /// The terms the product rule extracts for one input, and the same terms in
+    /// the sorted order. Both are computed from the public functions the
+    /// benchmark calls.
+    fn product_terms(input: &Path) -> (Vec<String>, Vec<String>) {
+        let raw = crate::context::builder::build(input).unwrap();
+        let normalized = crate::normalize::normalize_with_options(
+            raw,
+            &crate::context::image_metadata::MetadataOptions::default(),
+        )
+        .unwrap();
+        let product =
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms(&normalized));
+        let sorted =
+            crate::discovery::normalize_terms(&crate::discovery::extract_terms_sorted(&normalized));
+        (product, sorted)
+    }
+
+    fn word_set(query: &str) -> Vec<String> {
+        let mut words: Vec<String> = query.split(' ').map(str::to_string).collect();
+        words.sort();
+        words
+    }
+
+    /// Issue #47 V2 and the default-path regression.
+    ///
+    /// The default run is the product pipeline, byte for byte: the same terms
+    /// (compared as a set, because the product collects them in `HashSet` order,
+    /// which std reseeds per call) and the same ranked candidates in the same
+    /// order. The sorted variant sends the same terms in one fixed order.
+    #[test]
+    fn the_sorted_metadata_variant_changes_only_the_query_order() {
+        let (dir, corpus, input, hits) = synthetic_fixture("metasorted", "LanternTide.txt");
+        let (product, sorted) = product_terms(&input);
+        assert!(
+            product.len() >= 2,
+            "the fixture must offer several terms: {product:?}"
+        );
+
+        let default = captured_queries(
+            &input,
+            &corpus,
+            DiscoveryTermSource::Metadata,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(default.len(), 1, "one search per input: {default:?}");
+        let mut product_set = product.clone();
+        product_set.sort();
+        assert_eq!(
+            word_set(&default[0]),
+            product_set,
+            "the default run searches exactly the product terms"
+        );
+
+        // The default path is the pre-existing entry point, unchanged.
+        let hit_strings: Vec<String> = hits
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        let legacy =
+            predict_kaseifu_with_limit(&input, &corpus, |_, _| Ok(hit_strings.clone()), 10)
+                .unwrap();
+        let with_variants = predict_kaseifu_with_source(
+            &input,
+            &corpus,
+            DiscoveryTermSource::Metadata,
+            DiscoveryRankOrder::ScoreMtimePath,
+            |_, _| Ok(hit_strings.clone()),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            with_variants, legacy,
+            "the default flags reproduce the previous entry point exactly: same candidates, same order"
+        );
+        assert_eq!(
+            with_variants.candidates.len(),
+            2,
+            "both hits are candidates"
+        );
+
+        let mut sorted_check = sorted.clone();
+        sorted_check.sort();
+        assert_eq!(sorted_check, sorted, "the sorted variant is in order");
+        assert_eq!(product_set, sorted, "only the order changed");
+
+        let reordered = captured_queries(
+            &input,
+            &corpus,
+            DiscoveryTermSource::MetadataSorted,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(reordered.len(), 1, "one search per input: {reordered:?}");
+        assert_eq!(
+            reordered[0],
+            sorted.join(" "),
+            "the sorted variant sends the same terms in the fixed order"
+        );
+
+        assert_eq!(
+            word_set(
+                &captured_queries(
+                    &input,
+                    &corpus,
+                    DiscoveryTermSource::MetadataWordFilter,
+                    DiscoveryRankOrder::ScoreMtimePath,
+                    &hits,
+                )[0]
+            ),
+            product_set,
+            "the whole-word filter changes nothing when no term contains a filter word"
+        );
+
+        // Issue #47 V4 on a single-directory fixture: the input's directory is
+        // every candidate's directory, so the order and the candidates are the
+        // ones the default run produced.
+        let same_parent = predict_kaseifu_with_source(
+            &input,
+            &corpus,
+            DiscoveryTermSource::Metadata,
+            DiscoveryRankOrder::SameParentFirst,
+            |_, _| Ok(hit_strings.clone()),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            same_parent, legacy,
+            "in one directory the order variant is a no-op"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Issue #47 V3: a real word that merely contains a boilerplate word is kept
+    /// by the whole-word rule and dropped by the product rule, and the default
+    /// run keeps sending the product query.
+    #[test]
+    fn the_word_filter_variant_keeps_a_term_that_contains_a_filter_word() {
+        let (dir, corpus, input, hits) = synthetic_fixture("metawords", "Relatedness.txt");
+        let words = |query: &str| -> Vec<String> {
+            query
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect()
+        };
+
+        let (product, _) = product_terms(&input);
+        assert!(
+            !product
+                .iter()
+                .any(|term| term.eq_ignore_ascii_case("relatedness")),
+            "the product filter drops the term: {product:?}"
+        );
+        let default = captured_queries(
+            &input,
+            &corpus,
+            DiscoveryTermSource::Metadata,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert!(
+            default.len() <= 1,
+            "at most one search per input: {default:?}"
+        );
+        assert!(
+            default
+                .iter()
+                .all(|query| !words(query).iter().any(|word| word == "relatedness")),
+            "the product query never searches the dropped term: {default:?}"
+        );
+
+        let filtered = captured_queries(
+            &input,
+            &corpus,
+            DiscoveryTermSource::MetadataWordFilter,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(filtered.len(), 1, "one search per input: {filtered:?}");
+        assert!(
+            words(&filtered[0]).iter().any(|word| word == "relatedness"),
+            "the whole-word rule keeps the term: {filtered:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

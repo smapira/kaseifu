@@ -22,7 +22,9 @@ pub use scoring::{
     DirectoryShape, adjust_for_shape, aggregate_directory_score, depth_below_home, extension_match,
     filename_similarity, normalize_name, score_file, token_jaccard,
 };
-pub use search_terms::{extract_terms, normalize_terms};
+pub use search_terms::{
+    extract_terms, extract_terms_sorted, normalize_terms, normalize_terms_whole_words,
+};
 pub use similarity::{
     SimilarFiles, find_similar_files, find_similar_files_with, scan_similar_files_with,
 };

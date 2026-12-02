@@ -16,8 +16,8 @@ use kaseifu::benchmark::run::{
 };
 use kaseifu::benchmark::scatter::{STRATEGY_UNIFORM, ScatterManifest, scatter};
 use kaseifu::benchmark::systems::{
-    Bm25Params, Corpus, JevRerank, System, canonical_shortlist, jev_information_source,
-    predict_jev_rerank,
+    Bm25Params, Corpus, DiscoveryRankOrder, JevRerank, System, canonical_shortlist,
+    jev_information_source, predict_jev_rerank,
 };
 use kaseifu::benchmark::{Workspace, sha256_bytes};
 use kaseifu::classifier::jev::{FileChoiceAnswer, JevError};
@@ -155,6 +155,7 @@ fn request<'a>(fx: &'a Fixture, manifest: &'a D2dManifest, candidate_k: usize) -
         bm25_max_docs: 0,
         candidate_k,
         discovery_terms: None,
+        discovery_rank: DiscoveryRankOrder::ScoreMtimePath,
         timeout_ms: 1000,
         timeout_counter: None,
     }
