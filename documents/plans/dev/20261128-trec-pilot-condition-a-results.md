@@ -1412,8 +1412,497 @@ reattached for the second set and detached cleanly afterwards (`hdiutil detach`
 exited 0); before detach the guest root had 10 GiB available and the Discovery
 image had 9.4 GiB available, above the 3 GiB headroom. The separate
 `TartTrecIndex` image was not attached or modified.
+## 15. 2026-12-02 second guest round (100-input #51, separate-corpus #44, #47 V2–V4, #23 fixture)
 
-## 15. Issue #51: acceptance record (2026-12-02)
+This section records the measurements made later on 2026-12-02 in the same
+`spotlight-test` guest. Section 14 is left as written; the statements it marks
+unmeasured that this round now answers are listed in 15.1, and its numbers are
+not restated or reinterpreted. Every value below is an aggregate from a
+completed run; no document identifier, body, candidate list, payload or
+credential is reproduced here.
+
+### 15.1 Identity, scope, and what this section supersedes
+
+| Item | Value |
+|---|---|
+| Worktree commit | `414f79b92dcbae513c2a5348f0ecfd60e5de4902` (`agent/issue-batch-2026-12-02`); only documentation changed since the section-14 build |
+| Binary, #51 / #44 runs | `kaseifu-bench` 0.16.0, SHA-256 `b472369fbd0401d40ddd041acd6765bf85d3f878afe498a5e3b159d376397b3e` |
+| Binary, #47 V2–V4 | `kaseifu-bench` 0.16.0, SHA-256 `613f5db57290355c36afce0279fca6f5658e1b553bdbe7cf1fecb0d00e6750ba`, commit `ebaac4e` |
+| Binary, #23 fixture | `kaseifu-bench` 0.16.0, SHA-256 `baa0efe6c27a3fdde69008dae175b34a7dd246ae68d73d712eb7029e56b4f268`, commit `b481af9` |
+| Guest | macOS 26.6.2 (25G83), arm64, 4 vCPU, 8 GiB |
+| D2D manifest | 100 entries, internal hash `802e5031ca05591c14e3b58a895b1890f997e6a3308f017db46742264f3f6d6a`, seed 42, `splitmix64-ranked-selection-v1` |
+| Candidate depth | `K = 100` in every row |
+
+The #51/#44 binary is byte-identical to the section-14 build even though the
+commit moved: `git diff --stat a674f2e..414f79b` touches `AGENTS.md`,
+`README.md`, `documents/` and `.github/` only, so no source changed and the
+release build reproduced the same bytes. It was installed under a new name
+(`kaseifu-bench.20261202c-414f79b`) and identified by that SHA-256. The guest
+has no source checkout, so `reproducibility.kaseifu_commit` is empty in every
+guest report; the binary hash plus the commit above is the identity record.
+`run --help` on the installed file was checked for every flag used here
+(`--discovery-terms` with `body`/`body-sanitized`/`metadata-sorted`/
+`metadata-word-filter`, `--discovery-rank same-parent-first`, `--candidate-k`,
+`--format`), and `--help` on the two later builds for `calibrate` and
+`--shape-coefficients`.
+
+Statements in section 14 that this round answers:
+
+- 14.10 "a separate-corpus size series … is still unmeasured" is superseded by
+  15.4–15.5, which measure a separately scattered 66,019-document corpus with
+  its own Spotlight indexing. The 14.8 `--bm25-max-docs` series stays valid as
+  what it says it is: a **same-corpus index-size proxy**, not a second corpus.
+- 14.10 "Spotlight index-build time for a newly created root was not measured"
+  is answered in 15.4 with the caveats recorded there.
+- 14.10 "Issue #47's later signal variants V2, V3 and V4 are not implemented or
+  measured" is superseded by 15.6.
+- 14.9 / the #23 blocker ("a real user index and owner-labeled destinations")
+  is **not** lifted; 15.7 measures the synthetic labelled fixture instead and
+  says so.
+- 14.2's gate values are unchanged for B, C and D. Condition A's index lost path
+  entries during this round for the reason recorded in 15.9; that section is
+  part of the result, not an appendix.
+
+### 15.2 Gates with the current build
+
+Capacity, processes and `mdutil` were checked before anything else. No
+benchmark or `mdimport` process was running, `/System/Volumes/Data` had 10 GiB
+available and the Discovery volume 10 GiB, so the 3 GiB headroom held. Direct
+`mdutil -s` reported `/` enabled, `/System/Volumes/Data` disabled and
+`TartTrecDiscovery` enabled. The image was attached at exactly
+`/Volumes/TartTrecDiscovery`.
+
+| Gate | A | B | C | D |
+|---|---:|---:|---:|---:|
+| `check-index --samples 100 --timeout-ms 30000` ready | true | true | true | true |
+| Documents reported | 528,155 | 528,155 | 528,155 | 528,155 |
+| Name probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Content probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Reasons | 0 | 0 | 0 | 0 |
+| Checked at (UTC) | 14:58:57 | 15:03:42 | 15:09:14 | 15:14:56 |
+
+Each gate reports the scope it probed, and each matched its condition's
+scattered root. These four gates reproduce the section-14 values on the same
+state. Two later re-checks were run because the index changed during the round
+(15.9): condition A `ready=true`, 528,155 documents, 100/100 name, 100/100
+content at 16:59:38Z, and the new subset corpus `ready=true`, 66,019 documents,
+100/100 name, 100/100 content at 16:54:43Z.
+
+### 15.3 Issue #51 at 100 inputs: `body` versus `body-sanitized` on A–D
+
+All eight arms used the full 100-input frozen manifest, seed 42, `K = 100`, the
+condition's own corpus and index, and a new private run root per arm. Only the
+term source changed. Every run recorded `skipped_missing_input=0`, 0 errors, 0
+timeouts, and `search_scope` equal to that condition's scattered root (A
+`workspace/scattered`, B/C/D `cond-<X>/workspace/scattered`).
+
+First pass, 15:16–15:36 UTC. Candidate metrics are ranking-deterministic; the
+timing columns of this pass are marked contaminated in 15.3.1.
+
+| Condition | Arm | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero cand | Terms mean / median / p95 | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| A | `body` | 0.15 | 0.27 | 0.38 | 0.42 | 0.47 | 0.50 | 0.73 | 27 | 19.98 / 20 / 20 | 958.11 / 427 / 2,554 | 173.70 | 359,464,960 B |
+| A | `body-sanitized` | 0.14 | 0.17 | 0.17 | 0.19 | 0.19 | 0.19 | 0.27 | 73 | 19.93 / 20 / 20 | 362.88 / 285 / 694 | 153.70 | 333,021,184 B |
+| B | `body` | 0.16 | 0.30 | 0.39 | 0.41 | 0.47 | 0.49 | 0.73 | 27 | 19.98 / 20 / 20 | 962.03 / 486 / 2,243 | 208.93 | 368,721,920 B |
+| B | `body-sanitized` | 0.12 | 0.17 | 0.17 | 0.18 | 0.19 | 0.19 | 0.27 | 73 | 19.93 / 20 / 20 | 232.53 / 231 / 302 | 117.63 | 359,383,040 B |
+| C | `body` | 0.17 | 0.28 | 0.34 | 0.34 | 0.43 | 0.45 | 0.73 | 27 | 19.98 / 20 / 20 | 725.80 / 328 / 1,814 | 188.56 | 352,911,360 B |
+| C | `body-sanitized` | 0.13 | 0.17 | 0.17 | 0.18 | 0.19 | 0.19 | 0.27 | 73 | 19.93 / 20 / 20 | 207.73 / 203 / 273 | 86.02 | 342,671,360 B |
+| D | `body` | 0.17 | 0.27 | 0.34 | 0.38 | 0.42 | 0.44 | 0.73 | 27 | 19.98 / 20 / 20 | 702.52 / 320 / 1,436 | 155.20 | 479,444,992 B |
+| D | `body-sanitized` | 0.14 | 0.17 | 0.18 | 0.18 | 0.18 | 0.19 | 0.27 | 73 | 19.93 / 20 / 20 | 220.08 / 216 / 258 | 96.32 | 471,711,744 B |
+
+Denominator: 100 evaluated inputs per row, 0 skipped, 0 errors, 0 timeouts.
+`body` reports `inputs_with_empty_terms=0`; `body-sanitized` reports 0 empty
+queries and the same 19.93 terms per input in all four conditions. The A
+`body` row reproduces the section-14.4 V1 values (Hit@1 0.15, coverage 0.73, 27
+zero-candidate inputs), which is a same-build check on that cell.
+
+#### 15.3.1 Serial re-runs and contamination
+
+A second agent was running its own measurements on this guest in the same
+window: its report quotes the same gate timestamps as the table above, and its
+TF-IDF run was observed at 15:53–16:00 in its own run root. Two runs sharing
+4 vCPU do not measure one run's cost, so the timing and memory columns of the
+first pass are **contaminated**. The four `body` arms and the four
+`body-sanitized` arms were re-run serially afterwards, each preceded by
+`pgrep -f kaseifu-bench` returning no process (recorded for every run).
+Candidate metrics were compared before and after; no re-run changed Hit@1,
+coverage or the zero-candidate count in any condition. Condition A's candidate
+means moved slightly (620.58 → 618.07 for `body`, 2.38 → 2.36 for
+`body-sanitized`); that is the index change recorded in 15.9, not the re-run.
+
+| Condition | Arm | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero cand | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | `body` | 0.15 | 0.28 | 0.38 | 0.42 | 0.47 | 0.50 | 0.73 | 27 | 563.37 / 303 / 1,404 | 124.62 | 448,217,088 B |
+| A | `body-sanitized` | 0.14 | 0.17 | 0.17 | 0.19 | 0.19 | 0.19 | 0.27 | 73 | 255.56 / 238 / 367 | 109.03 | 448,249,856 B |
+| B | `body` | 0.16 | 0.30 | 0.39 | 0.41 | 0.47 | 0.49 | 0.73 | 27 | 571.10 / 314 / 1,598 | 124.52 | 479,756,288 B |
+| B | `body-sanitized` | 0.12 | 0.17 | 0.17 | 0.18 | 0.19 | 0.19 | 0.27 | 73 | 361.41 / 280 / 790 | 124.80 | 479,920,128 B |
+| C | `body` | 0.17 | 0.28 | 0.34 | 0.34 | 0.43 | 0.45 | 0.73 | 27 | 550.13 / 299 / 1,349 | 122.07 | 456,245,248 B |
+| C | `body-sanitized` | 0.13 | 0.17 | 0.17 | 0.18 | 0.19 | 0.19 | 0.27 | 73 | 247.85 / 224 / 365 | 91.72 | 456,278,016 B |
+| D | `body` | 0.17 | 0.27 | 0.34 | 0.38 | 0.42 | 0.44 | 0.73 | 27 | 577.23 / 308 / 1,445 | 120.93 | 469,499,904 B |
+| D | `body-sanitized` | 0.14 | 0.17 | 0.18 | 0.18 | 0.18 | 0.19 | 0.27 | 73 | 225.18 / 217 / 281 | 90.03 | 469,696,512 B |
+
+Denominator: 100 evaluated inputs per row, 0 skipped, 0 errors, 0 timeouts, same
+manifest and scopes as the first pass. **Use these rows for latency, wall time
+and peak memory.** The `body` mean latency fell from 702–962 ms to 550–577 ms
+and the p95 from 1,436–2,554 ms to 1,349–1,598 ms when the guest was idle; the
+`body-sanitized` arm moved in both directions (207→248 ms on C, 233→361 ms on
+B), so that arm's first pass was not uniformly inflated. Reading: `body` is the
+wider candidate source (coverage 0.73 versus 0.27, 27 versus 73 zero-candidate
+inputs in every condition) and also the slower one. `body-sanitized` covers far
+fewer inputs but has the higher top-1 rate among the inputs it does cover, in
+every condition: A 14/27 versus 15/73, B 12/27 versus 16/73, C 13/27 versus
+17/73, D 14/27 versus 17/73. That is a precision/coverage trade, not a better
+system. At the input level the sanitized coverage is a subset of the body
+coverage in every condition: no input has sanitized candidates without body
+candidates (0 exceptions in A, B, C and D). Candidate ids cannot be compared
+this way, because the stored lists are truncated at `K = 100` while `body`
+returns hundreds of candidates per input. This is one corpus, one set of 100
+inputs and one seed.
+
+### 15.4 Issue #44: the separate 66,019-document scattered corpus
+
+**Definition.** The subset is the first `N = 66,019` documents in sorted
+`doc_id` order, taken from condition A's scatter manifest, which the tool
+writes sorted by `doc_id` (`[.files[].doc_id] == ([.files[].doc_id]|sort)` was
+checked true). `N` is the same count the section-14.8 `--bm25-max-docs` proxy
+used. No random choice is involved; the same manifest yields the same subset.
+At collection level the subset covers FBIS3 and the beginning of FBIS4.
+
+**Scatter.** The existing `scatter` flow needs a source directory holding
+exactly the selected documents, so a staging directory of hard links to the
+selected condition-A files was used as `--source`; `scatter --strategy flat
+--filename docno --seed 42` then copied them into a new private root. The copy
+is what the benchmark reads; the staging links were temporary (see 15.9 for the
+index side effect that this step caused).
+
+| Item | Value |
+|---|---|
+| Files | 66,019 |
+| `total_bytes` | 249,085,574 B (237.5 MiB) |
+| `tree_sha256` | `caf2cb56cc07155d8d119f585a2ef245d8643d1029dc029e9b855237aad3ce4e` |
+| `manifest_sha256` | `97ca08cc335c57fa3e20289069ed65c5d4bcb0f8bf47d797f2e06122d9ec416a` |
+| `missing_doc_ids` | 13,553 (qrels positives outside the subset, recorded, not deleted) |
+| Layout | `flat`, `docno` file names, fixed mtime, seed 42 |
+| `prepare --max-inputs 100 --seed 42` | reproduced internal hash `802e5031…` exactly, so the same 100 inputs |
+| Inputs present in the subset | 18 of 100 (82 are missing inputs and are skipped, not scored) |
+
+The 18/100 denominator is a property of the mandated subset rule, not a failure:
+sorted-`doc_id` order concentrates the subset in the first two collections,
+while the 100 inputs are spread over all of them. Every subset row below
+therefore reports 18 evaluated and 82 skipped inputs. Latency percentiles from
+18 inputs are coarse; the candidate metrics are reported for completeness and
+are **not** a fair retrieval sample of the corpus.
+
+**Index build, measured separately.** Scatter finished at 15:41:57Z. The
+scoped name count reached 66,019 at 16:26:00Z (2,643 s), and the first
+`check-index --samples 100` that returned `ready=true` was at 16:54:43Z, i.e.
+**4,366 s (72 min 46 s) after the scatter finished**. Content entries reached
+65,942 of 66,019 (77 documents carry no body entry; the full corpus has 147 of
+528,155). The window is an **upper bound under contention**, for three measured
+reasons: another agent's TF-IDF run occupied the guest from 15:53 to 16:00, a
+whole-volume Spotlight re-import (`mdbulkimport`) was running, and the image was
+detached by another participant at 16:30 and re-attached, which put the volume
+index in `kMDConfigSearchLevelTransitioning` for a period. A clean
+single-purpose build of this size was not obtained and is still unmeasured.
+
+| Resource | Value |
+|---|---|
+| Scatter on disk (`du -sk`) | 379,168 KiB (370.3 MiB) for 66,019 files |
+| Spotlight store after | 6,909,756 KiB (6.59 GiB); 6.3 GiB before the subset existed |
+| Store delta | about +0.29 GiB, approximate: the store is shared with A–D and was re-imported in the same window, so the delta is not attributable to the subset alone |
+| `/System/Volumes/Data` free | 11 GiB before and after |
+| Discovery volume free | 10 GiB before, 11 GiB after |
+
+### 15.5 Issue #44: latency and candidate metrics on the subset corpus
+
+Four systems, the same 100-input manifest, seed 42, `K = 100`, each in a new
+private run root, run serially with no other benchmark process present
+(`pgrep -f kaseifu-bench` empty before and after each). BM25 and TF-IDF indexed
+66,019 documents; Spotlight and Kaseifu searched the subset root only
+(`search_scope` = the subset scattered root in all four rows).
+
+| System | Evaluated | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero cand | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BM25 | 18 | 0.444 | 0.778 | 0.833 | 0.833 | 0.889 | 0.944 | 1.00 | 0 | 202.72 / 188 / 310 | 34.00 | 354,058,240 B |
+| TF-IDF | 18 | 0.500 | 0.611 | 0.778 | 0.778 | 0.778 | 0.833 | 1.00 | 0 | 10.33 / 10 / 13 | 15.23 | 351,813,632 B |
+| Spotlight | 18 | 0.167 | 0.389 | 0.444 | 0.556 | 0.556 | 0.556 | 0.67 | 6 | 328.50 / 299 / 847 | 18.15 | 89,014,272 B |
+| Kaseifu Discovery (default terms) | 18 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.17 | 15 | 425.11 / 428 / 485 | 19.58 | 88,621,056 B |
+
+Denominator: 18 evaluated inputs per row, 82 skipped as missing inputs, 0
+errors, 0 timeouts, 0 empty queries. Candidate counts are 66,018 for BM25 and
+TF-IDF (the whole subset minus the input), 53.3 mean for Spotlight and 1.2 mean
+for Discovery.
+
+Comparison rows, all measured earlier on the full 528,155-document corpus with
+100 evaluated inputs. They are **not** re-measured here and the denominators
+differ:
+
+| System | Corpus | Evaluated | Hit@1 | CandHit@20 | CandHit@100 | Latency mean / p50 / p95 ms | Wall s | Max RSS | Source |
+|---|---|---:|---:|---:|---:|---|---:|---:|---|
+| BM25 | 528,155 | 100 | 0.44 | 0.81 | 0.93 | 1,462.70 / 1,335 / 2,400 | 503.4 | 2,595,094,528 B | 14.8 |
+| TF-IDF | 528,155 | 100 | 0.40 | 0.71 | 0.84 | 84.64 / 82 / 105 | 338.7 | 3,171,631,104 B | 14.8 |
+| BM25 | 66,019, same corpus, index truncated | 100 | 0.20 | 0.52 | 0.62 | 170.53 / 164 / 300 | 121.5 | 728,121,344 B | 14.8 proxy |
+| TF-IDF | 66,019, same corpus, index truncated | 100 | 0.20 | 0.44 | 0.59 | 10.51 / 10 / 14 | 93.8 | 726,630,400 B | 14.8 proxy |
+| Spotlight | 528,155 | 100 | 0.16 | 0.40 | 0.46 | not recorded per input | 152.5 | 451 MB | sections 4 and 7 |
+| Kaseifu Discovery | 528,155 | 100 | 0.00 | 0.00 | 0.00 | not recorded per input | 108.2 | 451 MB | sections 4 and 7 |
+
+The 14.8 rows are a **same-corpus index-size proxy**: they truncate the BM25 or
+TF-IDF index to 66,019 documents while the corpus still holds all 528,155, so
+all 100 inputs are evaluated. The 15.5 rows are a **separately scattered
+corpus** of 66,019 documents with its own Spotlight index and only 18 evaluable
+inputs. The two 66,019 series are therefore different experiments with different
+denominators and must not be merged. What the subset adds that the proxy could
+not: a real Spotlight index for a smaller tree (its own name and body entries),
+and an end-to-end Spotlight and Discovery measurement on a second scattered
+root. What it does not add: a 100-input denominator.
+
+### 15.6 Issue #47: V2 (deterministic term order), V3 (word-level filter), V4 (parent-directory order)
+
+These are **benchmark-only variants, not product behaviour**: `metadata-sorted`,
+`metadata-word-filter` and `same-parent-first` exist only behind
+`kaseifu-bench run` flags; the product CLI and its constants are unchanged. All
+runs used condition A or B, the full 100-input manifest, seed 42, `K = 100`, a
+new private run root, and a 5-sample internal gate that was ready. Denominators
+are 100 evaluated, 0 skipped, 0 errors, 0 timeouts in every row.
+
+| Arm | Condition | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero cand | Terms mean / median / p95 / max | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| V0 default, first run | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | not recorded by the default path | 321.58 / 267 / 503 | 138.29 | 449,347,584 B |
+| V0 default, repeat | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | not recorded by the default path | 267.09 / 214 / 462 | 109.97 | 449,265,664 B |
+| V2 `metadata-sorted` | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | 4.04 / 4 / 4 / 5 | 253.02 / 198 / 427 | 97.96 | 449,331,200 B |
+| V2 `metadata-sorted`, repeat | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | 4.04 / 4 / 4 / 5 | 268.24 / 201 / 493 | 123.90 | 449,232,896 B |
+| V3 `metadata-word-filter` | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | 4.04 / 4 / 4 / 5 | 249.31 / 188 / 434 | 98.31 | 449,363,968 B |
+| V4 `same-parent-first` | A | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | not applicable | 284.26 / 218 / 541 | 98.72 | 449,232,896 B |
+| V0 default | B | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | not recorded by the default path | 261.71 / 210 / 438 | 95.46 | 480,821,248 B |
+| V4 `same-parent-first` | B | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | not applicable | 260.41 / 206 / 421 | 97.22 | 480,772,096 B |
+| V4 `same-parent-first` | D | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 100 | not applicable | 171.42 / 171 / 202 | 102.81 | 470,810,624 B |
+
+Reading:
+
+- **V2 and V3 change nothing measurable on A.** Both report the same 4.04 terms
+  per input (median 4, p95 4, maximum 5) and produce the same candidate counts
+  (mean 47.19, maximum 4,336) and the same coverage as V0. The default path
+  records no term counts, so V2/V3 cannot be compared to it on that column; they
+  can be compared on candidates, coverage and hits, and those match. On this
+  corpus the metadata terms are already few and already in a stable order, so
+  neither variant can move the ranking.
+- **Determinism was checked directly.** Two V0 runs and two V2 runs were made on
+  A; comparing the per-input rows (source id, predicted id, hit, candidate
+  count, latency excluded) gave **0 of 100 differing rows** in both pairs, and
+  the V2 term statistics were identical. So the emitted queries behaved
+  identically across repeats. This does not prove the query strings are
+  byte-identical: the run report records term counts, not term text, and query
+  text is deliberately not logged. V2's stated purpose (remove order
+  nondeterminism) is therefore satisfied in effect and not directly observable
+  in bytes with the current reporting.
+- **V4 is a structural no-op on A, as predicted**, because every condition-A
+  candidate sits in one flat directory; the A row is reported as the expected
+  no-op, not as a failed variant. On B, which has 100 directories, V4 changed
+  the predicted document for **2 of 100 inputs** while Hit@1 stayed 0.00 and
+  coverage stayed 0.24, so the ordering path is exercised but has no effect on
+  hits at this corpus and these inputs. On D (opaque names) Discovery has no
+  query terms at all, so V4 returns no candidates for 100/100 inputs — the same
+  result as the recorded D default row, not a V4 regression.
+
+### 15.7 Issue #23: synthetic path-shape fixture round
+
+This is a **controlled synthetic fixture**, not a real home folder: the tool
+generates a home-shaped tree (standard folders, a repository checkout holding
+copies, a deep nesting, and one inbox per labelled input), ranks four labelled
+inputs against it, and prints aggregates. It measures the direction and strength
+of each coefficient on a labelled layout; it does **not** measure the
+distribution of a real user's folders, and the #23 blocker (a real index with
+owner-assigned labels) remains. The shipped constants were not changed.
+
+Readiness evidence: the fixture holds 16 files; after indexing,
+`mdfind -onlyin <fixture> 'kMDItemFSName == "*.txt"'` returned 16 and a fresh
+name query for one generated file returned 3 hits; no `mdimport` was running.
+The fixture lives inside the corpus volume but outside the A–D scatter roots,
+and the scoped counts did not move: A 521,729 (unchanged from the state
+recorded in 15.9), B/C/D 528,155 each and the subset 66,019 before and after the
+round. The fixture's own directory name and the generated file names are not
+reproduced here.
+
+| Arm | depth-per-level | worktree | known-dir | nDCG@5 | Top-1 | In top-5 | No-candidate rate | Truncated | Exit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| baseline (shipped) | 0.015 | 0.18 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| depth ladder | 0.000 | 0.18 | 0.10 | 0.631 | 0.00 | 1.00 | 0.00 | 0 | 0 |
+| depth ladder | 0.005 | 0.18 | 0.10 | 0.631 | 0.00 | 1.00 | 0.00 | 0 | 0 |
+| depth ladder | 0.015 | 0.18 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| depth ladder | 0.030 | 0.18 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| worktree ladder | 0.015 | 0.00 | 0.10 | 0.631 | 0.00 | 1.00 | 0.00 | 0 | 0 |
+| worktree ladder | 0.015 | 0.09 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| worktree ladder | 0.015 | 0.18 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| worktree ladder | 0.015 | 0.30 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| known-dir ladder | 0.015 | 0.18 | 0.00 | 0.500 | 0.00 | 1.00 | 0.00 | 0 | 0 |
+| known-dir ladder | 0.015 | 0.18 | 0.05 | 0.631 | 0.00 | 1.00 | 0.00 | 0 | 0 |
+| known-dir ladder | 0.015 | 0.18 | 0.10 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+| known-dir ladder | 0.015 | 0.18 | 0.20 | 1.000 | 1.00 | 1.00 | 0.00 | 0 | 0 |
+
+Denominator: 4 labelled inputs and 16 fixture files per arm, one coefficient
+moved at a time, all three coefficients always given explicitly. No arm had
+`no_candidate_rate` 1.0 or `truncated_inputs` above 0. The shipped values are at
+a ceiling: the correct folder is already top-1, so the ladders can only stay
+level or fall, and each falls only below a threshold (depth < 0.015,
+worktree < 0.09, known-dir < 0.10 gives nDCG@5 0.5). With four inputs this
+fixture cannot rank the shipped values against neighbouring ones; it shows the
+sign and the knee of each coefficient, which is what it is for.
+
+One `calibrate` invocation exited 1: the first call, which generated the fixture
+and measured it before Spotlight had indexed the new files
+(`no_candidate_rate = 1.0`). That is a fixture-generation step, not an arm; every
+arm above exited 0.
+
+### 15.8 Issue #46 residuals: volume index states
+
+| Volume | `mdutil -s` at the end of this round |
+|---|---|
+| `/` | Indexing enabled |
+| `/System/Volumes/Data` | Indexing disabled |
+| `TartTrecDiscovery` | Indexing enabled |
+| `TartTrecIndex` (read-only attach) | `Error: unexpected indexing state. kMDConfigSearchLevelTransitioning` |
+
+The Data-volume and Index-volume decisions are the owner's; nothing was enabled
+on them. The `TartTrecIndex` image has a `Store-V2` directory and a
+`VolumeConfiguration.plist`, no `.metadata_never_index` marker, and was attached
+read-only and detached again (`hdiutil detach` exit 0). The `Transitioning`
+string is what `mdutil` printed for a read-only mount; it is not evidence that
+indexing works there, and it is not evidence of a cause.
+
+Still unresolved, unchanged by this round: the 2026-11-30 volume-expansion
+authorization. This round measured free space (11 GiB on Data and on the
+Discovery volume) and passed the gates, but it did not establish who authorized
+the expansion, what it covered, or whether it is still in force. No resize, no
+cleanup, no `mdutil -E` and no data move was performed, so the question is
+neither answered nor worsened here.
+
+### 15.9 Index-state incident on condition A (measured, unresolved)
+
+The 15.4 scatter needed a source directory holding exactly the 66,019 selected
+documents, and used **hard links** to condition-A files for that staging step.
+Spotlight keys its store by file id, so the entries of the hard-linked files were
+re-pointed at the staging paths; deleting the staging links then left those
+entries orphaned. Measured consequences:
+
+- `mdfind -onlyin <condition A root> 'kMDItemFSName == "*.txt"'` returned
+  **521,729** instead of 528,155: 6,426 path entries are not returned. Every one
+  of them is inside the first 66,019 sorted `doc_id`s (the hard-linked set), and
+  `mdls` still resolves those files, i.e. the entries exist but their stored
+  path is the deleted staging path.
+- The 100-sample gate still passed afterwards (A: `ready=true`, 528,155
+  documents, 100/100 name, 100/100 content at 16:59:38Z), because the samples
+  are probed by name and did not land on the orphaned entries.
+- Candidate metrics moved slightly and only for A: `body` candidate mean 618.07
+  versus 620.58 (maximum unchanged at 10,000) and `body-sanitized` 2.36 versus
+  2.38 (maximum 56 versus 58). Hit@1, coverage and zero-candidate counts were
+  unchanged in both arms. B, C and D stayed at 528,155 throughout.
+- Repair attempts: `mdimport` on 300 of the orphaned paths recovered 11 entries
+  (import is a no-op when the file id already has an entry). No reliable
+  no-rebuild repair exists, and `mdutil -E` is not authorized, so the state was
+  left as measured rather than improvised.
+
+This is a state change this round caused, and it is recorded as such. The one
+command that would restore the previous state is
+`mdutil -E /Volumes/TartTrecDiscovery` (a full re-index of that volume, expected
+to take roughly the same time as the original import); it needs explicit
+authorization and was not run. Until then, treat condition A's scoped count as
+521,729 and its candidate counts as the values above, and keep using B, C or D
+when a complete-index condition is required.
+
+The same window had a second external event: the data image was detached by
+another participant at about 16:30, mid-index-build, and re-attached; the volume
+then reported `kMDConfigSearchLevelTransitioning` and re-imported. That is why
+the 15.4 build window contains a gap, and why the 15.4 number is an upper bound.
+
+### 15.10 Commands and exit codes
+
+Placeholders: `$B` is an installed guest binary (three different builds, each
+identified by SHA-256 in 15.1), `$V` the mounted data volume root, `$W` a
+condition workspace, `$R` a new private run root, `$S` the subset workspace,
+`$F` the fixture directory. Every command below exited 0 unless stated.
+
+```bash
+# gates, serially, A–D
+$B --workspace $W check-index --samples 100 --timeout-ms 30000 --format json
+
+# issue #51, 100 inputs, two arms, four conditions, eight private run roots
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms body --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms body-sanitized --format json
+
+# issue #44, the separate 66,019-document corpus
+$B --workspace $S scatter --source $S/staging --strategy flat --filename docno \
+  --seed 42 --format json
+$B --workspace $S prepare --max-inputs 100 --seed 42 --format json
+$B --workspace $S check-index --samples 100 --timeout-ms 30000 --format json
+$B --workspace $R run --system bm25 --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system spotlight --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
+
+# issue #47 V2–V4 (benchmark-only variants)
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms metadata-sorted --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms metadata-word-filter --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-rank same-parent-first --format json
+
+# issue #23 fixture (first call generates the fixture; it exited 1 before indexing)
+$B --workspace $V calibrate --fixture $F --format json
+$B --workspace $V calibrate --fixture $F \
+  --shape-coefficients depth-per-level=0.015,worktree=0.18,known-dir=0.10 --format json
+```
+
+Timing and memory columns come from `/usr/bin/time -l` around each command
+(`real` and `maximum resident set size`); the run report itself records no wall
+time or RSS. The `--format json` output was written to a private file and only
+aggregate fields were read back.
+
+### 15.11 Private artefacts, capacity and privacy
+
+All new output is under one new private root on the guest volume
+(`measure-20261202c/`): `gates/`, `issue51/<condition>-<arm>/` (eight roots, each
+with `reports/` and `runs/`), `subset-66019/` (the subset workspace),
+`lat-subset/{bm25,tfidf,spotlight,kaseifu}/`, `issue47v234/<arm>/`, `fixture23/`
+and `calib23/`. Directories are `0700` and the run JSON, CSV, sidecars and logs
+are `0600`. The subset list, the fixture and the per-input CSVs were never
+copied into this repository; the per-input CSVs (which contain document ids)
+stay on the guest.
+
+Capacity: `/System/Volumes/Data` 11 GiB free before and after; the Discovery
+volume went from 10 GiB to 11 GiB free across the round while gaining a
+66,019-file corpus, its index entries and the run outputs. The 3 GiB headroom
+was never approached. The only temporary artefact this round created and then
+removed was its own hard-link staging directory (66,019 links, deleted after the
+scatter); no existing corpus, scatter, index or run was deleted or moved. Both
+images were detached at the end (`hdiutil detach` exit 0, no `TartTrec` volume
+mounted afterwards) and the guest was left running with no benchmark or
+`mdimport` process.
+
+### 15.12 What remains unmeasured
+
+- A clean, uncontended Spotlight index-build time for a newly scattered root.
+  The 15.4 value (72 min 46 s) is an upper bound measured with a competing run,
+  a whole-volume re-import and an external detach in the window.
+- A subset-corpus series with a 100-input denominator. The mandated
+  sorted-`doc_id` subset keeps 18 of 100 inputs; a second subset size or a
+  subset chosen to cover the inputs is a different definition and was not run.
+- Full-corpus per-input latency for Spotlight and Kaseifu Discovery (only wall
+  time and max RSS are recorded for those two in sections 4 and 7), so the
+  subset-to-full comparison for those systems is a wall-time comparison.
+- Condition A's complete index: 6,426 path entries are orphaned (15.9) and need
+  an authorized `mdutil -E` rebuild to come back.
+- The #23 real-index calibration with owner-assigned labels; the fixture round
+  in 15.7 is synthetic.
+- Issue #47 variants on the conditions not covered here: V2 and V3 were run on
+  A only, and V4 on A, B and D (not C). A corpus where Discovery produces more
+  than about four metadata terms would be the place where V2/V3 could matter at
+  all, and none was measured.
+
+## 16. Issue #51: acceptance record (2026-12-02)
 
 This section ties each of #51's acceptance criteria to the evidence that
 satisfies it. It is an index, not a new measurement: every figure it cites is
@@ -1459,4 +1948,3 @@ cargo test --lib benchmark            # 132 passed
 cargo fmt --all -- --check            # clean
 cargo clippy --all-targets -- -D warnings   # clean
 ```
-

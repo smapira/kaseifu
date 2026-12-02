@@ -96,6 +96,22 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   On 2026-12-02 a current build from commit `a674f2e` (SHA-256 `b472369f…`) was
   installed beside it under a distinct name and used for the gates and the new
   measurements; the old binary was left in place.
+- **Never stage a scatter source with hard links to an already indexed tree.**
+  On 2026-12-02 a staging directory of hard links to condition-A files was used
+  to select a subset for `scatter --source`. Spotlight keys its store by file
+  id, so those entries were re-pointed at the staging paths, and deleting the
+  staging links left them orphaned: `mdfind -onlyin <condition A root>` then
+  returned 521,729 instead of 528,155, while `mdls` still resolved the files.
+  The 100-sample gate still passed because its probes are by name, so the gate
+  alone does not detect this. Copy the selected files, or select by manifest
+  path into a directory the index does not already know, instead of hard-linking
+  indexed files.
+- The data image was detached by another participant at about 16:30 on
+  2026-12-02 while an index build was running, and re-attached; the volume then
+  reported `kMDConfigSearchLevelTransitioning` and re-imported. Two agents
+  measuring the same guest also contaminates timing and memory figures. Check
+  `pgrep -fl kaseifu-bench` before and after every timing-sensitive run and
+  record the check.
 
 ## 2026-12-02 measurement record
 
@@ -140,6 +156,59 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   build time, and the #23 labeled calibration. Do not claim #23 or #44's
   stricter latency series complete.
 
+### Second round, same day (report section 15)
+
+- Binary identity: worktree commit `414f79b9` built to SHA-256 `b472369f…`, the
+  same bytes as the section-14 build because only documentation changed between
+  `a674f2e` and `414f79b`. The #47 V2–V4 round used commit `ebaac4e`
+  (`613f5db5…`) and the #23 fixture round commit `b481af9` (`baa0efe6…`), each
+  built in a separate worktree and installed under its own name.
+- Gates re-ran on the current build before any run: `check-index --samples 100`
+  ready for A–D, 528,155 documents, 100/100 name, 100/100 content, 0 reasons.
+- Issue #51 at the full 100 inputs: `body` Hit@1 0.15/0.16/0.17/0.17 and coverage
+  0.73 with 27 zero-candidate inputs on A–D; `body-sanitized` 0.14/0.12/0.13/0.14
+  and coverage 0.27 with 73 zero-candidate inputs. Every arm evaluated 100
+  inputs, 0 skipped. First-pass timing was contaminated by a parallel agent on
+  the guest; the serial re-runs are the timing rows (e.g. A `body` mean latency
+  958 → 563 ms, wall 173.7 → 124.6 s).
+- Issue #44 separate corpus: the first 66,019 documents in sorted `doc_id`
+  order, scattered flat with `docno` names into a new private root (249,085,574
+  bytes, `tree_sha256 caf2cb56…`), `prepare` reproducing the same 100-input
+  manifest. Only 18 of the 100 inputs exist in that subset, so every subset row
+  reports 18 evaluated / 82 skipped — the denominator difference from the
+  same-corpus proxy is the point, not a defect.
+- Index build for that root: scatter finished 15:41:57Z, name count complete
+  16:26:00Z, first ready `check-index` 16:54:43Z (4,366 s). Upper bound only:
+  a competing run, a whole-volume re-import and an external detach all fell in
+  that window. Spotlight store grew about 0.29 GiB (shared store, approximate).
+- Subset query rows (18 inputs): BM25 Hit@1 0.444, p50/p95 188/310 ms, 34 s
+  wall; TF-IDF 0.500, 10/13 ms, 15 s; Spotlight 0.167, 299/847 ms, coverage
+  0.67; Kaseifu Discovery 0.00, 428/485 ms, coverage 0.17. The 14.8
+  `--bm25-max-docs` series remains a same-corpus proxy and is not merged with
+  these rows.
+- Issue #47 V2–V4 (benchmark-only variants, not product behaviour): on A, V2 and
+  V3 reproduce V0 exactly (Hit@1 0.00, coverage 0.24, 76 zero-candidate inputs,
+  candidates mean 47.19, 4.04 terms per input); two V0 runs and two V2 runs gave
+  0/100 differing per-input rows. V4 is a structural no-op on flat A, changes
+  2 of 100 predicted documents on B with no hit change, and returns nothing on
+  opaque D.
+- Issue #23 synthetic fixture: 16 files, 4 labelled inputs, 12 arms. The shipped
+  coefficients are at a ceiling (nDCG@5 1.000, top-1 1.00); each ladder drops
+  only below a threshold (depth < 0.015, worktree < 0.09, known-dir < 0.10).
+  No arm had `no_candidate_rate` 1 or `truncated_inputs` > 0. The real-index
+  calibration is still blocked; the constants were not changed.
+- **Condition A's index lost 6,426 path entries in this round** (see the guest
+  findings bullet on hard-link staging). The 100-sample gate still passes and
+  Hit@1/coverage/zero-candidate counts are unchanged, but A's `mdfind`-scoped
+  candidate sets are slightly smaller and its scoped count is 521,729, not
+  528,155. Restoring it needs an authorized `mdutil -E` rebuild.
+- Both images were detached at the end (`hdiutil detach` exit 0, no `TartTrec`
+  volume mounted) and the guest was left running with no benchmark or
+  `mdimport` process. `/System/Volumes/Data` stayed at 11 GiB free.
+- Still unmeasured after this round: a clean uncontended index-build time, a
+  subset series with a 100-input denominator, full-corpus per-input latency for
+  Spotlight and Discovery, and the real-index #23 calibration.
+
 ## Current-session authorization (2026-12-02)
 
 - The owner authorized enabling Spotlight indexing on `TartTrecDiscovery` and
@@ -161,6 +230,16 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
 - The project runbook says the agent does not run `sudo`; if a future command
   requires root, give the owner the one command to run in the guest instead of
   retrieving or requesting a password.
+- What the second round actually did with that authorization: created exactly
+  one new subset scattered corpus with its own Spotlight indexing (66,019
+  documents in a new private root), ran the 100-input `body` and
+  `body-sanitized` arms on A–D, ran the #47 V2–V4 variants and the #23 synthetic
+  fixture, and wrote only to new private roots. It did **not** run `mdutil -E`,
+  resize or reconfigure the VM, delete or replace an existing scatter, index or
+  run, or move data. It did delete its own temporary hard-link staging
+  directory, and that step damaged condition A's index (see the guest findings);
+  the damage is recorded rather than repaired because the repair needs
+  `mdutil -E`, which stays unauthorized.
 - Keep at least the established 3 GiB Data-volume headroom. Stop any indexing or
   run that would approach that limit, and do not resize or clean up without
   separate, specific authorization.
