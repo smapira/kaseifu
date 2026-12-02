@@ -67,33 +67,89 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
 - With explicit owner authorization, `mdutil -i on /Volumes/TartTrecDiscovery`
   succeeded as the guest admin user without `sudo` or `mdutil -E`. Direct
   `mdutil -s` reported Discovery indexing enabled; Data and the separate
-  `TartTrecIndex` volume remain disabled. Five-sample `check-index` passed for
-  A, B, C and D: each report had `ready=true`, 528,155 documents, 5/5 name hits,
-  5/5 content hits and zero reasons. This is sampled evidence only, not full
-  index coverage or the #44 required 100-sample gate. Data-volume free space
-  remained about 11 GiB at `df`'s display precision before and after enabling;
-  no resize, cleanup, data move, or index reset/rebuild was performed.
+  `TartTrecIndex` volume remain disabled. A five-sample `check-index` passed for
+  A, B, C and D on the first follow-up. The 2026-12-02 current-build follow-up
+  then passed the full gate: `check-index --samples 100` on A–D (`ready=true`,
+  528,155 documents, 100/100 name, 100/100 content, 0 reasons), scoped coverage
+  528,155/528,155 names and 528,008/528,155 bodies, and full `verify-scatter`
+  528,155 files with zero mismatches. The five-sample result is superseded; the
+  full gate is recorded in report section 14.2. Data-volume free space remained
+  about 11 GiB at `df`'s display precision before and after enabling; no resize,
+  cleanup, data move, or index reset/rebuild was performed.
 - `src/benchmark/gate.rs::check_index` reads `mdutil` status for `/` and
   `/System/Volumes/Data`, preferring `/`, not the scatter root. `/` is enabled
   while Data is disabled, so `IndexReport.indexing_enabled=true` alone is not
   evidence of the image volume's state. Use direct `mdutil -s` on Discovery and
   the actual scoped `mdfind` probes together.
-- The earlier #46 capacity calculation and 2026-11-30 volume-expansion
-  authorization remain unresolved; the presence of the sparse images and
-  sampled index checks do not settle full capacity or provenance. Do not resize
-  or clean up without separate, specific authorization.
+- The earlier #46 capacity calculation and the 2026-11-30 volume-expansion
+  authorization remain unresolved. The 2026-12-02 checks measured 11 GiB free
+  and passed the full gates, but they do not settle that historical
+  authorization or the expansion's provenance. Do not resize or clean up
+  without separate, specific authorization.
 - The Tart Guest Agent was unavailable, but SSH to the guest worked. No agent
-  installation/configuration was needed or performed. The guest binary is
-  version 0.16.0, but its source commit/hash has not been matched to the current
-  worktree; verify identity before new benchmark runs.
+  installation/configuration was needed or performed. The pre-existing guest
+  binary is version 0.16.0 (SHA-256 `8876efd3…`), but its source commit/hash has
+  not been matched to the current worktree: its `--discovery-terms` values
+  include `tfidf-body`, which no ref in this checkout contains, and its run
+  reports have empty commit fields. Do not use it for new official measurements.
+  On 2026-12-02 a current build from commit `a674f2e` (SHA-256 `b472369f…`) was
+  installed beside it under a distinct name and used for the gates and the new
+  measurements; the old binary was left in place.
+
+## 2026-12-02 measurement record
+
+- Source commit `a674f2e8b7fad0ce4377f3eb58874dbc351953b8`; guest binary
+  `kaseifu-bench` 0.16.0 SHA-256
+  `b472369fbd0401d40ddd041acd6765bf85d3f878afe498a5e3b159d376397b3e`.
+  The guest has no source checkout, so `reproducibility.kaseifu_commit` is empty
+  in guest reports; use the binary hash plus this commit as the identity.
+- Gates re-run serially with that build: `check-index --samples 100` passed
+  A–D (100/100 name, 100/100 content, 0 reasons, 528,155 documents); scoped
+  coverage was 528,155 names and 528,008 bodies per condition; full
+  `verify-scatter` checked 528,155 files per condition with zero mismatches.
+  Data/Discovery free space was 11 GiB and the 3 GiB headroom was intact.
+- Issue #51: 50-input condition-A subset, `body` / `body-sanitized` / TF-IDF.
+  Hit@1 0.20 / 0.22 / 0.52; coverage 0.74 / 0.34 / 1.00; zero-candidate inputs
+  13 / 33 / 0. `body-sanitized` coverage was a strict subset of `body` coverage.
+  Full table and per-input contingency: report section 14.3.
+- Issue #47: 100-input condition-A ablation. Default V0 Hit@1 0.00, coverage
+  0.24, 76 zero; body V1 Hit@1 0.15, coverage 0.73, 27 zero; V1 gained 15 hits
+  and lost none. Report section 14.4.
+- Issue #44: C/D shortlist measured (BM25 Hit@1 0.23/0.24; TF-IDF 0.18/0.19),
+  and Jev measured on all four conditions with the current build (71 evaluated
+  per condition; C/D 71/71 `NONE`). A/B Jev values in the older report used a
+  100-input denominator and are not directly comparable. Report sections
+  14.5–14.7.
+- Issue #44 index-size series: BM25/TF-IDF at 66,019 and 528,155 indexed
+  documents on the same corpus; query latency and derived index-build time are
+  in report section 14.8. A second scattered corpus with its own Spotlight index
+  was **not** created, so the stricter corpus-size series remains unmeasured.
+- Jev: 284 requests, 752,383 reported input tokens, $0.031600086 reported spend
+  against a $0.105249522 upper-bound projection, 0 failures, 0 requests without
+  a body, env-only credentials over SSH stdin. C/D were new spend; every C/D
+  answer was `NONE`.
+- Issue #23 calibration remains **blocked**: the guest home index has 769,518
+  entries but 769,498 are under the benchmark workspace and only 20 are real
+  home entries; the benchmark corpus has no owner-labeled correct folders, so
+  the coefficients were not re-measured or changed. Report section 14.9.
+- The Discovery image was detached cleanly after the runs (`hdiutil detach`
+  exit 0); the guest root remained at 11 GiB available. `TartTrecIndex` was not
+  attached or modified.
+- Still unmeasured: a separate-scatter corpus-size series, a new Spotlight index
+  build time, and the #23 labeled calibration. Do not claim #23 or #44's
+  stricter latency series complete.
 
 ## Current-session authorization (2026-12-02)
 
 - The owner authorized enabling Spotlight indexing on `TartTrecDiscovery` and
-  requested full scatter checks plus 5-sample index checks without repeated
-  confirmation for ordinary steps. `mdutil -i on` succeeded on that volume; no
-  erase/reset command was used. This does not authorize `mdutil -E`, deleting or
-  replacing data/indexes, moving data, or resizing/reconfiguring the VM.
+  requested full scatter checks, the 100-sample gates and the remaining
+  measurements without repeated confirmation for ordinary steps. The owner also
+  confirmed in-thread that the Jev/API terms are settled and directed the Jev
+  comparison to proceed. `mdutil -i on` succeeded on that volume; no erase/reset
+  command was used. This does not authorize `mdutil -E`, deleting or replacing
+  data/indexes, moving data, creating a second scattered corpus, or
+  resizing/reconfiguring the VM. The index-size series was used instead of a new
+  scatter for that reason.
 - The project runbook says the agent does not run `sudo`; if a future command
   requires root, give the owner the one command to run in the guest instead of
   retrieving or requesting a password.

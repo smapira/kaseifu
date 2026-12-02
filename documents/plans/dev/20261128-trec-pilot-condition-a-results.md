@@ -4,15 +4,20 @@
   second Jev live run were added 2026-11-30.
 - Status: all four conditions are measured for random, BM25, TF-IDF, Spotlight
   and Kaseifu Discovery. Conditions A and B are also measured for Jev and for
-  the same-candidate comparison. The host index loss described in section 3
-  was worked around by re-scattering and indexing on the guest; nothing was
-  reset or deleted.
+  the same-candidate comparison. The 2026-12-02 guest measurements in section
+  14 add the 100-sample and full-coverage gates for A–D, the #51 50-input
+  comparison, the #47 100-input ablation, the C/D same-candidate rows, a
+  current-build Jev A–D matrix and an index-size latency series. Section 14 is
+  the current measurement record; sections 4–8 keep their earlier values.
 - Corrected 2026-12-02: the artefact-mode statement is corrected (the `0644`
   mode and open issue #36 it cited are fixed and measured, section 11 item 12),
   every cell and required comparison without a measurement is listed as blocked
   with its failed gate and missing prerequisite (section 9), and the 2026-11-30
   guest volume expansion carries an unresolved provenance question
-  (section 3.1). No measured value was changed or reinterpreted.
+  (section 3.1). No measured value was changed or reinterpreted. The later
+  2026-12-02 measurements in section 14 fill several of the section 9 cells;
+  the blocked table is retained as the earlier state and its rows are marked
+  where section 14 supersedes them.
 - Scope: aggregate results only. This document contains no document
   identifiers, corpus text, qrels rows, candidate lists, request payloads or
   credentials; the only identifiers used are counts, scores, timings, byte
@@ -67,6 +72,7 @@ end-to-end pipeline results, not retrieval quality under equal information.
 | Binary (A and B five-system runs) | `target/release/kaseifu-bench` 0.16.0, SHA-256 `96b9fd7dadc8d5ec…` (byte-identical on host and guest) |
 | Binary (default-path regression) | SHA-256 `2808bd031e9f234e00de6a25c8ff99abbeb334dddb662104c357278b5e40d638` |
 | Binary (A/B shortlist, Jev re-runs, C/D runs) | SHA-256 `250b566e6de07851a512e33a8f75b01779d7523bc2d632909ebfc809faf3222a` |
+| Binary (2026-12-02 gates and runs) | SHA-256 `b472369fbd0401d40ddd041acd6765bf85d3f878afe498a5e3b159d376397b3e`, source commit `a674f2e` |
 | Toolchain | rustc 1.99.1, cargo 1.99.1 |
 | Host | macOS 26.4.1 (25E253), arm64, 8 CPU, 16 GiB |
 | Guest | macOS 26.6.2 (25G83) under Tart 2.42.0, arm64, 4 vCPU, 8 GiB |
@@ -105,6 +111,12 @@ retrieved). `Hit@1` equals `Candidate Hit@1` for every deterministic system.
   **528,155/528,155 name hits and 528,008/528,155 non-empty body attributes**;
   the 147 documents without a body attribute appear in every index, so they are
   a document property (no extractable text), not an indexing failure.
+- **2026-12-02 re-gate with the current build:** `check-index --samples 100`
+  passed on A, B, C and D (`ready=true`, 528,155 documents, 100/100 name and
+  100/100 content probes, 0 reasons), and the scoped counts again returned
+  528,155/528,155 names and 528,008/528,155 bodies for each condition. Full
+  `verify-scatter` re-checked 528,155 files per condition with every mismatch
+  list empty. Section 14.2 records the values and the direct `mdutil` status.
 
 ### Index timeline (2026-11-28, UTC)
 
@@ -194,10 +206,13 @@ this correction does not settle it. Neither side is edited to match the other.
 
   After the owner authorized indexing, `mdutil -i on /Volumes/TartTrecDiscovery`
   succeeded as the guest admin user without `sudo` or `-E`; direct `mdutil -s`
-  reported the Discovery volume enabled. The 5-sample `check-index` passed for
-  A, B, C and D: each report had `ready: true`, 5/5 filename hits, 5/5 content
-  hits, zero reasons and 528,155 documents. This is sampled evidence only, not
-  the #44 100-sample/full-coverage gate. `IndexReport.indexing_enabled` reads
+  reported the Discovery volume enabled. The first 5-sample `check-index` passed
+  for A, B, C and D: each report had `ready: true`, 5/5 filename hits, 5/5
+  content hits, zero reasons and 528,155 documents. That was a sampled probe;
+  the 2026-12-02 current-build follow-up then passed `check-index --samples 100`
+  on all four conditions (100/100 name, 100/100 content, 0 reasons) and the
+  scoped 528,155/528,008 counts (section 14.2). `IndexReport.indexing_enabled`
+  reads
   `/` and `/System/Volumes/Data`, preferring `/`; `/` is enabled while Data and
   `TartTrecIndex` remain disabled. Use direct `mdutil -s` for Discovery and the
   scoped `mdfind` probes when interpreting readiness. Data volume free space
@@ -267,11 +282,12 @@ Hit@1 / Candidate Hit@20 / coverage:
 | Spotlight | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 |
 | Kaseifu Discovery | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 |
 
-Jev and the `--shortlist` comparison have no C/D data anywhere in this document.
-Those four cells are **blocked**, not left out for space: each needs a guest run
-that has not happened, and Jev additionally needs a reviewed preflight and an
-env-only credential. Section 9 names the failed gate and the missing
-prerequisite for each.
+Jev and the `--shortlist` comparison originally had no C/D data. They were
+measured on 2026-12-02 with the current build and are recorded in sections 14.5
+and 14.6: C/D shortlist Hit@1 is BM25 0.23/0.24 and TF-IDF 0.18/0.19; Jev
+evaluated 71 inputs per condition (29 had no candidate set) and chose `NONE` on
+all 71 for both C and D. The compact table above keeps the earlier five-system
+values; the current Jev row is in section 14.7.
 
 The body systems are exactly invariant: the fresh random, BM25 and TF-IDF
 candidate sidecars are byte-identical across A–D (BM25
@@ -299,9 +315,10 @@ found no judged-relevant document.
 
 Latency is per-input wall time for the system's own work on the 4-vCPU guest.
 The host cross-check of the body-only systems gave the same retrieval metrics
-with BM25 at 1,557 ms mean, TF-IDF at 87.7 ms and random at 2.8 ms. **Latency
-was measured at one corpus size only (528,155 documents); multi-corpus-size
-latency was not measured.**
+with BM25 at 1,557 ms mean, TF-IDF at 87.7 ms and random at 2.8 ms. **This table
+is one corpus size (528,155 documents).** The 2026-12-02 index-size series in
+section 14.8 adds a 66,019-document arm for BM25 and TF-IDF on the same corpus;
+a separate scattered corpus with its own Spotlight index was not measured.
 
 ### Kaseifu Discovery, reported separately
 
@@ -347,8 +364,8 @@ A .16/.40, B .15/.39, C .16/.40, D .15/.39.
 |---|---|---|---|
 | A | flat | `DOCNO.txt` | measured: five retrieval systems, Jev, `--shortlist` |
 | B | 100 seeded directories | `DOCNO.txt` | measured: five retrieval systems, Jev, `--shortlist` |
-| C | flat | deterministic opaque `.txt` | measured: five retrieval systems |
-| D | 100 seeded directories | deterministic opaque `.txt` | measured: five retrieval systems |
+| C | flat | deterministic opaque `.txt` | measured: five retrieval systems; Jev and `--shortlist` added 2026-12-02 |
+| D | 100 seeded directories | deterministic opaque `.txt` | measured: five retrieval systems; Jev and `--shortlist` added 2026-12-02 |
 
 All four conditions scatter the same 528,155 documents (1,996,177,038 bytes) with
 seed 42, the same `.txt` extension and a pinned modification time; only the name
@@ -372,13 +389,13 @@ every condition. The effect is on whether any candidate is returned, not on
 relevance ranking; the earlier A/B candidate sets already contained no
 judged-relevant document at any K.
 
-**Not measured — blocked cells, not omissions:** Jev and the `--shortlist`
-comparison on C/D. Jev was run on A and B only; the shortlist comparison was
-run on A and B only. The C/D Spotlight sidecars exist, but no Jev run is
-recorded for either and neither C/D comparison has been run (section 6: C/D were
-never sent to Jev). Section 9 records the failed gate and the missing
-prerequisite for each of these four cells. No claim is made about how Jev or
-the same-candidate rerank behaves on opaque names.
+**Measured 2026-12-02 (section 14.5/14.6):** Jev and the `--shortlist`
+comparison now have C and D rows. BM25 shortlist Hit@1 is 0.23 (C) and 0.24
+(D); TF-IDF shortlist is 0.18 and 0.19. Jev evaluated 71 inputs per condition
+(29 had no candidate set) and chose `NONE` for all 71 on both C and D, so its
+reranked coverage is 0.00. The A/B rows above are unchanged and remain the
+prior measurements. No claim is made that opaque names cause the Jev result;
+this is one candidate set and one subset of the corpus.
 
 One design tradeoff is independent of the scores: `DOCNO` names expose the TREC
 document id in the path (acceptable only inside the private corpus), while
@@ -410,10 +427,21 @@ Across both runs: **142 requests, 378,615 reported input tokens, $0.015901830
 reported against a $0.052773462 upper-bound projection**, 0 failures, 0
 requests without a body. The live run refuses unless the model, payload mode,
 D2D manifest, candidate sidecar and every payload hash match the preflight; it
-did match in both conditions. C/D were not sent to Jev.
+did match in both conditions.
 
-Credentials were resolved from the environment only (`KASEIFU_KEY_SOURCE=env`),
-passed over SSH stdin, never printed, stored on the guest, or written to a file.
+**2026-12-02 addendum.** C and D were sent to Jev for the first time, and the
+A/B live runs were repeated with the current build so all four conditions share
+the current denominator convention. The current live path evaluates only the
+71 inputs that have a Spotlight candidate set; the other 29 are reported as
+inputs without candidates and are not evaluated rows. C/D chose `NONE` on all
+71 inputs; A/B chose `NONE` on 65/63. Across the four current runs: **284
+requests, 752,383 reported input tokens, $0.031600086 reported against a
+$0.105249522 upper-bound projection, 0 failures, 0 requests without a body**.
+The C/D values and the current A/B values are in section 14.6; they are not
+mixed with the 100-denominator values in the table above. Credentials were
+resolved from the environment only (`KASEIFU_KEY_SOURCE=env`) and travelled
+through SSH stdin; they were never printed, stored on the guest, or written to
+a file.
 
 ## 7. Measured costs
 
@@ -459,7 +487,10 @@ not a 20-document index cost. Their per-input scoring also traverses the
 existing postings with a 20-entry keep map: mean per-input latency was 512–527
 ms for BM25 and 713–749 ms for TF-IDF, versus 113.9 ms for the default TF-IDF
 run on B. The quality comparison is valid; the shortlist latency is a property
-of this implementation, not a lower bound.
+of this implementation, not a lower bound. The 2026-12-02 runs add wall time and
+max RSS for the #51 arms, the #47 100-input arms, the C/D shortlist rows and the
+index-size series in sections 14.3–14.8; those values are separate measurements,
+not additions to the table above.
 
 ## 8. Same-candidate scoring (`--shortlist`)
 
@@ -532,40 +563,36 @@ regression on B produced BM25 sidecar `a5153ab2…` and TF-IDF `86bc869b…`,
 byte-identical to the pre-change runs, and the JSON has no `results.shortlist`
 key when the flag is absent. No commit, push or issue edit was made.
 
-## 9. Blocked cells and required comparisons with no measurement
+## 9. Blocked and formerly blocked cells: current status
 
-Everything in this section has no measurement. None of it is a reporting
-omission: each item needs a guest operation that has not been performed, and the
-failed gate or blocking condition is named. A blocked cell stays unmeasured —
-the #44 completion rule does not accept a limitation statement in its place — so
-these rows are recorded here rather than folded into section 11. The environment
-values quoted below are #46's, not new measurements. "C's/D's Spotlight sidecar
-exists" means the artefact those measured runs wrote — `write_candidates` in
-`src/benchmark/run.rs` writes a `candidates-<system>-<tag>.json` for every run —
-not a new claim.
+This section records the blocked state at the time of the 2026-11-28/30 report.
+Several rows were filled by the 2026-12-02 guest measurements in section 14;
+each row states its current status so the older "no measurement" text is not
+read as the present state. A blocked cell stays unmeasured unless a completed
+run is recorded; a limitation statement is not accepted in its place.
 
 | Missing item | Where it belongs | Failed gate / exact blocking condition | Missing prerequisite |
 |---|---|---|---|
-| Jev, condition C | sections 4, 6, 8 | No Jev run of either kind is recorded for C: section 6 records that C/D were not sent to Jev and its preflight table has an A and a B column only. Whether a C dry run was ever made is not recorded here | A reviewed `--jev-dry-run --jev-include-body` preflight over C's own sidecar, an env-only credential (`KASEIFU_KEY_SOURCE=env`, no Keychain fallback), then the live run — a guest run that has not happened |
-| Jev, condition D | sections 4, 6, 8 | Same, on D's own sidecar | Same, on D — a guest run that has not happened |
-| `--shortlist` BM25 and TF-IDF, condition C | section 8 | C's Spotlight sidecar exists; the two shortlist runs do not | A guest run that has not happened; no API call and no gate beyond the per-condition index gate already recorded in section 3 |
-| `--shortlist` BM25 and TF-IDF, condition D | section 8 | Same, on D | Same, on D — a guest run that has not happened |
-| Corpus-size latency series | sections 4 (latency), 7 | Only one corpus size (528,155 documents) is measured; no second scatter or index exists for a size series | Guest capacity headroom with a non-destructive workspace: a subset scatter **plus its own Spotlight index** and a `check-index --samples 100` gate on that root. #46 records the guest at 10.73 GiB free against a derived B–D need of 13.79 GiB / 14.81 GB, so the capacity gate is not satisfied. The subset size and the subset's source directory are not defined anywhere in the repository |
-| `--discovery-terms body-sanitized` against `body` and TF-IDF | section 9.1 | The variant is decided, implemented and fixture-tested (`src/benchmark/systems.rs`); no run exists | Guest Spotlight readiness for condition A plus the three runs; every other setting is already fixed in section 9.1 — a guest run that has not happened |
+| Jev, condition C | sections 4, 6, 8 | **Measured 2026-12-02.** Reviewed body-inclusive preflight (71 requests), live run 71/71 `NONE`, 71 evaluated, 29 inputs without candidates, 0 failures; coverage 0.00 | — (section 14.6) |
+| Jev, condition D | sections 4, 6, 8 | **Measured 2026-12-02.** Same preflight/live protocol, 71/71 `NONE`, 71 evaluated, 29 inputs without candidates, 0 failures; coverage 0.00 | — (section 14.6) |
+| `--shortlist` BM25 and TF-IDF, condition C | section 8 | **Measured 2026-12-02.** BM25 Hit@1 0.23, TF-IDF 0.18, 71 inputs with a list, ceiling 0.40 | — (section 14.5) |
+| `--shortlist` BM25 and TF-IDF, condition D | section 8 | **Measured 2026-12-02.** BM25 Hit@1 0.24, TF-IDF 0.19, 71 inputs with a list, ceiling 0.39 | — (section 14.5) |
+| Corpus-size latency series | sections 4 (latency), 7 | **Partially measured 2026-12-02.** An index-size series (66,019 versus 528,155 indexed documents) measures query latency and derived index-build time on the same corpus; a second scattered corpus with its own Spotlight index is still not measured | For the separate-scatter series: a defined subset size/source directory, a new scatter plus its own Spotlight index, and capacity/authorization for that data operation (section 14.10) |
+| `--discovery-terms body-sanitized` against `body` and TF-IDF | section 9.1 | **Measured 2026-12-02.** 50 inputs, condition A: Hit@1 0.22, coverage 0.34, 33 zero-candidate inputs; `body` 0.20/0.74/13 and TF-IDF 0.52/1.00/0 | — (section 14.3) |
 | Kaseifu Discovery query-term counts for A–D | section 4, "reported separately" | Not in this report | The private run JSONs of the A–D Discovery runs (`DiscoveryTermStats`, `src/benchmark/run.rs`). Whether those runs recorded the field cannot be determined from the repository, so this may instead need a guest run |
-| Self-exclusion evidence for A–D (a #44 validity check: an input must not appear in its own candidate list) | section 2 | No aggregate statement in this report | An aggregate check over the private candidate sidecars, or a guest run. The code excludes the source document (`src/benchmark/systems.rs`) but no recorded result states it |
+| Self-exclusion evidence for A–D (a #44 validity check: an input must not appear in its own candidate list) | section 2 | **Measured 2026-12-02.** All 53 stored candidate sidecars checked (A, B, C, D and the new C/D shortlist runs) had zero inputs whose source id appeared in its own candidate list | — (aggregate check; no run needed) |
 
-The guest-wide gates behind the first five rows include #46's historical values,
-not re-measured here: condition A previously passed 100/100 by name and 100/100
-by content (section 3), while B–D readiness was not established in the
-2026-11-28 preflight and its capacity gate failed. The 2026-12-02 read-only check
-found the currently attached VM reports Spotlight indexing disabled on both the
-Data volume and the `TartTrecDiscovery` image; the full `verify-scatter` at the
-manifest's recorded mount path did not finish, so neither the historical
-readiness nor current scatter integrity is accepted as verified for this
-session. Read these facts with section 3.1, which leaves the 2026-11-30 volume
-expansion unresolved: if reading (b) there is the true one, the B–D values still
-need re-measurement before any new C/D row is added to them.
+The guest-wide readiness question in the earlier version of this paragraph was
+resolved by the 2026-12-02 follow-up: direct `mdutil -s` reported the Discovery
+volume enabled; `check-index --samples 100` passed on A–D (100/100 by name and
+content, 0 reasons); the scoped counts returned 528,155/528,155 names and
+528,008/528,155 bodies; and full `verify-scatter` passed on all four conditions
+with zero mismatches. The measured rows above ran on that gated state. The
+separate-corpus size series and the #23 calibration remain blocked (section
+14.10). The 2026-11-30 provenance question in section 3.1 is still unresolved;
+the 2026-12-02 values were taken on the current scatter trees after
+`verify-scatter`, so they do not depend on the historical volume-expansion
+provenance.
 
 ### 9.1 `--discovery-terms body-sanitized` (issue #51)
 
@@ -579,10 +606,12 @@ fallback to file-name terms — and implemented it as a separate term source,
 [20261201b](20261201b-discovery-body-term-normalization.md) sections 3 and 6).
 `--discovery-terms body` (#47's V1) and the product default are unchanged.
 
-It has **no** measurement: no Hit@1, no Candidate Hit@K, no coverage figure
-exists for it in this repository, and the same guest prerequisite that blocks the
-other rows above blocks its comparison. The comparison settings are already
-fixed and must not be changed when the run happens
+**Measured 2026-12-02** on the fixed protocol below, in the `spotlight-test`
+guest, with the current build: `body` Hit@1 0.20 / coverage 0.74 / 13
+zero-candidate inputs; `body-sanitized` 0.22 / 0.34 / 33; TF-IDF 0.52 / 1.00 /
+0. Candidate Hit@100 was 0.56, 0.28 and 0.88 respectively. The full table,
+latency and per-input contingency are in section 14.3. The comparison settings
+below are the ones that were executed and are unchanged
 ([20261201b](20261201b-discovery-body-term-normalization.md) section 7.2):
 
 | Setting | Value |
@@ -596,16 +625,21 @@ fixed and must not be changed when the run happens
 | Output | a new private run root; existing results are not overwritten; aggregates only |
 | Product default | unchanged (file name and metadata terms) |
 
-The only body-term measurements in the repository are #47's V1 numbers on the
-50-input subset — Hit@1 .20, Candidate Hit@100 .56, coverage .74, 13
-zero-candidate inputs (`20261128d` section 12). They are a `body` result, not a
-`body-sanitized` result, and are not reused as one.
+The earlier body-term measurement in this repository was #47's V1 result on the
+same 50-input subset — Hit@1 .20, Candidate Hit@100 .56, coverage .74, 13
+zero-candidate inputs (`20261128d` section 12). The current build reproduces
+those body values exactly, which anchors the `body` arm; the `body-sanitized`
+values are new and are not substituted for the body result. This is one subset
+and one condition, not a general claim about either rule.
 
-## 10. Next step: the guest commands for the blocked items (not yet run)
+## 10. Guest commands and the 2026-12-02 follow-up
 
-**No command in this section has been run.** They are the sequence for the
-`spotlight-test` guest, in order, with the placeholders of section 12 (`$B`,
-`$W`, `<tag>`). Three rules govern every step:
+**Historical note (2026-12-02):** this section was written before the follow-up
+measurements. The gates, C/D shortlist, #51 and index-size commands were run on
+2026-12-02 and are recorded with their results in section 14; the commands and
+placeholders here remain the protocol, not a claim that nothing has run. The
+separate-corpus latency series and a new Spotlight index build are still
+unmeasured. Three rules govern every step:
 
 - **The gate comes first.** `check-index --samples 100` plus both scoped `mdfind`
   counts on that condition must pass before any index-dependent run; a 5-sample
@@ -736,15 +770,17 @@ refuses on any mismatch (`run --help`, `src/benchmark/cli.rs`). One condition at
 a time, serially, one attempt per input, no retries; stop on the first fatal
 API, configuration or invalid-response error, or after three consecutive
 transport failures; record payload bytes, reported tokens and reported cost, and
-never log body text (section 6). C/D are new spend: unlike the A/B runs, no
-upper-bound projection for them exists in this repository.
+never log body text (section 6). C/D were new spend; the 2026-12-02 dry runs
+projected $0.026238 each and the live runs reported $0.007848708 (C) and
+$0.007849548 (D); section 14.6 records the payload counts and aggregate usage.
 
 ## 11. Limitations
 
-1. **Jev and the shortlist comparison on C/D are missing.** Both were measured
-   on A and B only; no claim is made about opaque names for either. These are
-   blocked cells with a named missing prerequisite, not accepted omissions:
-   section 9.
+1. **Jev and the shortlist comparison on C/D were missing in the earlier
+   report.** They were measured on 2026-12-02 with the current build (section
+   14.5/14.6); the C/D Jev result is 71/71 `NONE` and the shortlist Hit@1 is
+   BM25 0.23/0.24 and TF-IDF 0.18/0.19. No claim is made that this is a general
+   opaque-name effect.
 2. **B–D were scattered from A's scatter, not the corpus image.** The scatter
    copies document bytes, and each resulting tree SHA-256 matches the stored
    host manifest (B `871a66a2…`, C `fe9cb2f7…`, D `05863b36…`), so this is a
@@ -767,8 +803,11 @@ upper-bound projection for them exists in this repository.
     full BM25/TF-IDF index and traverses the existing postings with a 20-entry
     keep map. Quality metrics are unaffected; the 512–749 ms per-input latency
     is an implementation property, not a lower bound.
-11. **Latency is environment-specific** (4-vCPU guest) and was measured at one
-    corpus size only.
+11. **Latency is environment-specific** (4-vCPU guest). A same-corpus
+    index-size series (66,019 versus 528,155 indexed documents) was measured on
+    2026-12-02 (section 14.8); a second scattered corpus with its own Spotlight
+    index was not, so corpus-size latency in that stricter sense remains
+    unmeasured.
 12. **Run artefacts are owner-only, independent of the umask.** `runs/` is
     `0700` and every file that names documents — run JSON, per-input CSV,
     candidate sidecar, Jev payload and payload manifest — is `0600`:
@@ -862,7 +901,339 @@ KASEIFU_KEY_SOURCE=env $B --workspace $W/cond-A run --system jev \
   the guest. The new Jev payload directories are 0700 with 0600 files.
 - This document contains only aggregates, counts, timings, byte sizes and
   hashes that identify the public datasets and the build.
+- The 2026-12-02 artefacts are under the private guest measurement root
+  `measure-20261202/` (`gates/`, `issue47/`, `issue51/`, `shortlist-C/`,
+  `shortlist-D/`, `jev-A/`, `jev-B/`, `lat-index-66k/`, `lat-index-full/`).
+  Run directories are `0700` and the files that name documents are `0600`;
+  Jev payloads and payload manifests stay there and are not in Git. The new
+  Jev live calls used the environment-only credential path and no key was
+  written to the guest or the repository.
 - The previous chart (`assets/trec-pilot-hit1.svg`) is unchanged; the two charts
   added here are `assets/trec-pilot-candidate-hitk.svg` and
   `assets/trec-pilot-latency.svg`. They cover condition A only; the B–D
   compact table is textual and does not imply a second chart.
+
+## 14. 2026-12-02 guest measurements (current build)
+
+This section records the measurements made on 2026-12-02 in the existing
+`spotlight-test` guest. It does not replace the earlier values in sections 4–8;
+it fills the cells those sections left blocked and adds the current-build
+repeats. Every number below is an aggregate from a completed run; no document
+identifier, body, candidate list, payload or credential is reproduced here.
+
+### 14.1 Build identity and denominators
+
+| Item | Value |
+|---|---|
+| Source | commit `a674f2e8b7fad0ce4377f3eb58874dbc351953b8` (`agent/issue-batch-2026-12-02`), clean at build time; documentation edited afterwards only |
+| Binary | `kaseifu-bench` 0.16.0, SHA-256 `b472369fbd0401d40ddd041acd6765bf85d3f878afe498a5e3b159d376397b3e`, built with rustc/cargo 1.99.1 |
+| Guest | macOS 26.6.2 (25G83), arm64, 4 vCPU, 8 GiB |
+| D2D manifest, 100 inputs | file SHA-256 `395c0966…`, internal hash `802e5031…`, 100 entries, seed 42 |
+| D2D manifest, first-50 subset | internal hash `4a2144c9…`, exactly the first 50 entries of the 100-input manifest in manifest order, no random selection |
+| Candidate depth | `K = 100`; Jev offers at most 20 candidates per input |
+
+The guest already held a different `kaseifu-bench` 0.16.0 binary (`8876efd3…`).
+Its `run --help` exposes `--discovery-terms tfidf-body`, a value no ref in this
+checkout contains (`git log --all -S'tfidf-body' -- src/` is empty), and its run
+reports have empty `kaseifu_commit` fields. Its source state therefore cannot be
+matched to this checkout. It was left untouched and was **not** used for any
+measurement below. The current build was installed beside it as a distinct file
+and identified by its SHA-256. The guest has no source checkout, so the run
+reports' `kaseifu_commit` field is empty for every guest run; the binary hash and
+the source commit above are the identity record.
+
+### 14.2 Capacity and readiness gates
+
+Capacity was checked before the runs and again afterwards. The guest's Data
+volume and the Discovery image each reported **11 GiB available**. The
+established 3 GiB headroom was therefore satisfied. No VM resize,
+reconfiguration, data move/deletion, index reset/erase or cleanup was performed.
+No benchmark process was running when the gates started.
+
+| Gate | A | B | C | D |
+|---|---:|---:|---:|---:|
+| `check-index --samples 100` ready | true | true | true | true |
+| Documents reported | 528,155 | 528,155 | 528,155 | 528,155 |
+| Name probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Content probes found | 100/100 | 100/100 | 100/100 | 100/100 |
+| Reasons | 0 | 0 | 0 | 0 |
+| Scoped name coverage | 528,155/528,155 | 528,155/528,155 | 528,155/528,155 | 528,155/528,155 |
+| Scoped body coverage | 528,008/528,155 | 528,008/528,155 | 528,008/528,155 | 528,008/528,155 |
+| `verify-scatter` checked | 528,155 | 528,155 | 528,155 | 528,155 |
+| Missing / size / digest / mtime / filename / extra | 0 each | 0 each | 0 each | 0 each |
+
+Direct `mdutil -s` reported the Discovery volume **enabled** and
+`/System/Volumes/Data` **disabled**. `/` is enabled, so the gate report's
+`indexing_enabled=true` is not by itself evidence about the corpus volume; the
+direct status and the scoped counts above are. The separate `TartTrecIndex`
+volume was not attached in this session. `validate` passed: qrels 6,543,541 B,
+SHA-256 `f8f2c972…`, 249 topics (672 absent), 17,412 positive judgments, 15,940
+positive documents.
+
+The 100-sample gate is a sampled readiness check; the 528,155/528,008 scoped
+counts are the completeness evidence. This is the full gate the earlier
+five-sample check did not satisfy. Each `run` also records its own 5-sample gate
+in `reproducibility.spotlight`; that is a latency/stability probe, not a second
+completeness proof, so the 100-sample gate and scoped counts above are the
+readiness evidence for every run in this section.
+
+### 14.3 Issue #51: `body` versus `body-sanitized` versus TF-IDF
+
+The comparison used condition A (flat, `DOCNO.txt` names), the full 528,155-file
+corpus and Spotlight index, the first-50 manifest subset, seed 42 and `K = 100`.
+All three arms ran serially with the same manifest, index and ranking; only the
+system/term source changed. `run` recorded `skipped_missing_input=0` and the same
+corpus tree hash `37d8175d…`; both Discovery arms also recorded the same
+`search_scope` (condition A's scattered root) and a ready internal 5-sample
+gate. TF-IDF does not require the Spotlight gate.
+
+| Arm | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero candidates | Terms mean / median / p95 | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `--discovery-terms body` | 0.20 | 0.32 | 0.40 | 0.46 | 0.54 | 0.56 | 0.74 | 13 | 19.98 / 20 / 20 | 679.36 / 337 / 1,664 | 99.23 | 453,935,104 B |
+| `--discovery-terms body-sanitized` | 0.22 | 0.28 | 0.28 | 0.28 | 0.28 | 0.28 | 0.34 | 33 | 19.86 / 20 / 20 | 209.70 / 204 / 254 | 73.11 | 450,052,096 B |
+| `--system tfidf` | 0.52 | 0.68 | 0.74 | 0.76 | 0.88 | 0.88 | 1.00 | 0 | not applicable | 88.60 / 86 / 112 | 323.78 | 2,653,650,944 B |
+
+Denominator: 50 evaluated inputs, 0 skipped, 0 errors and 0 timeouts in every
+arm. `body` reports `inputs_with_empty_terms=0`; `body-sanitized` also reports
+0 empty queries. The TF-IDF run indexed 528,155 documents.
+
+Per-input comparison (same 50 input ids):
+
+| Pair | Both hit | First only | Second only | Neither |
+|---|---:|---:|---:|---:|
+| `body` / `body-sanitized` | 5 | 5 | 6 | 34 |
+| `body` / TF-IDF | 8 | 2 | 18 | 22 |
+| `body-sanitized` / TF-IDF | 9 | 2 | 17 | 22 |
+
+Coverage was not independent: `body` returned a candidate on 37 inputs,
+`body-sanitized` on 17, and every one of the 17 was also covered by `body`
+(17 both, 20 `body` only, 0 `body-sanitized` only, 13 neither). TF-IDF covered
+all 50; all 37 `body`-covered inputs were in that set (37 both, 13 TF-IDF only).
+
+Reading: on this 50-input condition-A subset the sanitized rule produced more
+top-1 hits (11 versus 10) but much lower candidate coverage (17 versus 37
+inputs); its candidate set is a strict subset of the `body` coverage. TF-IDF
+was strongest on every reported threshold. This is a precision/coverage
+tradeoff at one subset and one corpus, not evidence that either body rule is
+better in general. The body arm reproduces the previously recorded #47 V1
+50-input result (Hit@1 0.20, coverage 0.74, 13 zero-candidate inputs), which
+confirms the same term path was exercised.
+
+### 14.4 Issue #47: 100-input offline ablation
+
+The current build repeated the default path (V0) and the body-term variant (V1)
+on the full 100-input manifest, condition A, seed 42, `K = 100`. The two runs
+used the same corpus, index and manifest; `skipped_missing_input=0`.
+
+| Arm | Hit@1 | CandHit@5 | @10 | @20 | @50 | @100 | Coverage | Zero candidates | Latency mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| V0 default | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.24 | 76 | 250.78 / 207 / 378 | 89.21 | 451,674,112 B |
+| V1 `--discovery-terms body` | 0.15 | 0.27 | 0.38 | 0.42 | 0.47 | 0.50 | 0.73 | 27 | 576.13 / 305 / 1,514 | 127.49 | 454,705,152 B |
+
+Denominator: 100 evaluated inputs, 0 skipped, 0 errors, 0 timeouts. V1 reported
+19.98 terms per input (median 20, p95 20, maximum 20) and 0 empty queries; the
+default path records no `diagnostics.discovery_terms` block.
+
+Per-input comparison: V1 gained a hit on 15 inputs, V0 gained none, and 85
+inputs had no hit in either arm. Coverage moved from 24 to 73 inputs: 19 covered
+by both, 5 by V0 only, 54 by V1 only and 22 by neither. These are the same
+aggregate values as the 2026-12-01 100-input confirmation record (V1 0.15/0.73,
+27 zero-candidate inputs; V0 0.00/0.24, 76), but that earlier guest binary could
+not be matched to a source commit. The table above is the current-build record.
+
+### 14.5 Issue #44: same-candidate scoring on C and D
+
+The stored C and D Spotlight sidecars were used unchanged; their SHA-256 values
+are `357662ca…` (C) and `096ab18a…` (D), both declare `system: spotlight`, 100
+sidecar inputs and `candidate_k=100`. Each body scorer built its own full index
+(528,155 documents) and scored only the frozen list through the shared canonical
+builder. A/B rows are the earlier measured rows; C/D rows are new.
+
+| Condition | System | Hit@1 | CandHit@5 | @10 | @20 | Coverage | Inputs with list | Hit@1 given list | Ceiling | Wall s | Max RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | BM25 shortlist | 0.23 | 0.35 | 0.38 | 0.40 | 0.71 | 71 | 0.324 | 0.40 | 378.8 | 1.89 GB |
+| A | TF-IDF shortlist | 0.17 | 0.28 | 0.36 | 0.40 | 0.71 | 71 | 0.239 | 0.40 | 371.2 | 1.89 GB |
+| B | BM25 shortlist | 0.21 | 0.33 | 0.36 | 0.39 | 0.71 | 71 | 0.296 | 0.39 | 351.4 | 1.91 GB |
+| B | TF-IDF shortlist | 0.17 | 0.27 | 0.34 | 0.39 | 0.71 | 71 | 0.239 | 0.39 | 368.1 | 1.91 GB |
+| C | BM25 shortlist | 0.23 | 0.37 | 0.38 | 0.40 | 0.71 | 71 | 0.324 | 0.40 | 418.24 | 2.756 GB |
+| C | TF-IDF shortlist | 0.18 | 0.30 | 0.39 | 0.40 | 0.71 | 71 | 0.254 | 0.40 | 346.32 | 2.711 GB |
+| D | BM25 shortlist | 0.24 | 0.34 | 0.37 | 0.39 | 0.71 | 71 | 0.338 | 0.39 | 488.96 | 2.765 GB |
+| D | TF-IDF shortlist | 0.19 | 0.29 | 0.36 | 0.39 | 0.71 | 71 | 0.268 | 0.39 | 341.40 | 2.719 GB |
+
+Denominator: 100 evaluated inputs in each row; 29 inputs had no Spotlight
+candidate list and are counted in the 0.71 coverage, not silently dropped. The
+ceiling is the share of all 100 inputs whose frozen list contains a judged
+positive; the conditional Hit@1 uses the 71 inputs with a non-empty list. The
+A/B values are the previously recorded rows, not re-measured in this run; C/D
+are new. C/D reproduce the same pattern: BM25 is the stronger reranker of the
+frozen list, and the full-list ceiling (0.40/0.39) is not reached by either
+reranker. Shortlist latency is not a 20-document cost: the run still builds the
+full index and traverses the existing postings with a 20-entry keep map.
+
+### 14.6 Issue #44: Jev A–D with the current build
+
+The A/B live runs were repeated with the current build so that all four Jev
+conditions use the same denominator convention; C/D are new. Every run used the
+stored condition's Spotlight sidecar and a reviewed
+`--jev-dry-run --jev-include-body` preflight (model `jev-latest`, 71 requests, 0
+inputs without a body), then the live run with the same candidate sidecar and
+payload hashes. The live run refused nothing; 0 transport failures and 0 invalid
+responses.
+
+| Condition | Evaluated | Inputs without candidates | Hit@1 | CandHit@5 | @10 | @20 | @100 | Coverage | Answers `NONE` | Wall s | Tokens reported | Reported spend |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | 71 | 29 | 0.00 | 0.0423 | 0.0563 | 0.0563 | 0.0563 | 0.0845 | 65 | 76 | 189,286 | $0.007950012 |
+| B | 71 | 29 | 0.00 | 0.0563 | 0.0563 | 0.0704 | 0.0704 | 0.1127 | 63 | 75 | 189,329 | $0.007951818 |
+| C | 71 | 29 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 71 | 61 | 186,874 | $0.007848708 |
+| D | 71 | 29 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 71 | 61 | 186,894 | $0.007849548 |
+
+Denominator: 71 evaluated inputs per condition; the 29 inputs with no
+Spotlight candidate set are not evaluated rows and are reported separately.
+This is why the A/B numbers here differ from the 100-denominator values in
+section 6: the earlier runs counted all 100 inputs, while the current live path
+evaluates only inputs that have a candidate set. The two conventions are not
+mixed in one table. In particular, the earlier A/B 0.04/0.05 Candidate Hit
+figures are not directly comparable to the 0.0423/0.0563 figures above.
+
+Across the four current live runs: **284 requests, 752,383 reported input
+tokens, $0.031600086 reported spend against a $0.105249522 upper-bound
+projection, 0 failures, 0 requests without a body**. All payloads were private,
+body-inclusive and contained no full paths; the preflight manifests recorded
+71 payloads each with 64-character SHA-256 digests. C/D were previously unsent;
+they are now measured and every answer was `NONE`, so their reranked coverage
+is 0.00. This is a measured result for this candidate set, not a claim that Jev
+cannot rerank opaque-name candidates.
+
+### 14.7 A–D matrix: what is current and what is prior
+
+Compact view: Hit@1 / Candidate Hit@20 / coverage. The five-system rows are
+the earlier measured rows (sections 4–5); the Jev row is the current-build
+matrix from 14.6; the shortlist row is Hit@1 for BM25/TF-IDF over the frozen
+Spotlight list (A/B prior, C/D new).
+
+| System | A | B | C | D | Source |
+|---|---:|---:|---:|---:|---|
+| Random | 0.00 / 0.00 / 1.00 | 0.00 / 0.00 / 1.00 | 0.00 / 0.00 / 1.00 | 0.00 / 0.00 / 1.00 | prior |
+| BM25, full corpus | 0.44 / 0.81 / 1.00 | 0.44 / 0.81 / 1.00 | 0.44 / 0.81 / 1.00 | 0.44 / 0.81 / 1.00 | prior; A reproduced 2026-12-02 |
+| TF-IDF, full corpus | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 | 0.40 / 0.71 / 1.00 | prior; A reproduced 2026-12-02 |
+| Spotlight | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 | 0.16 / 0.40 / 0.71 | 0.15 / 0.39 / 0.71 | prior |
+| Kaseifu Discovery | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.24 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | prior |
+| Jev, current build | 0.00 / 0.0563 / 0.0845 | 0.00 / 0.0704 / 0.1127 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | 2026-12-02, 71 evaluated |
+| BM25 shortlist | 0.23 | 0.21 | 0.23 | 0.24 | A/B prior, C/D new |
+| TF-IDF shortlist | 0.17 | 0.17 | 0.18 | 0.19 | A/B prior, C/D new |
+
+The prior rows are not re-measured except where the source column says so. The
+2026-12-02 full-corpus A BM25 and TF-IDF runs reproduce the prior Hit@1 values
+(0.44 and 0.40), which is a same-build regression check on those two cells.
+
+### 14.8 Issue #44: index-size latency and index-build time
+
+A second corpus directory and its own Spotlight index were not created. Instead
+the existing tool's `--bm25-max-docs` index-size guard was used on the same
+condition-A corpus: 66,019 documents (one eighth, the first N in scatter
+manifest order) and the full 528,155. The series measures index-build and query
+latency scaling; it is an **index-size** series, not a second corpus scatter,
+and it does not vary the Spotlight/Discovery index.
+
+| System | Indexed docs | Hit@1 | CandHit@20 | CandHit@100 | Mean / p50 / p95 ms | Wall s | Query total s | Derived index build s | Max RSS |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| BM25 | 66,019 | 0.20 | 0.52 | 0.62 | 170.53 / 164 / 300 | 121.52 | 17.05 | ≈104.5 | 728,121,344 B |
+| BM25 | 528,155 | 0.44 | 0.81 | 0.93 | 1,462.70 / 1,335 / 2,400 | 503.38 | 146.27 | ≈357.1 | 2,595,094,528 B |
+| TF-IDF | 66,019 | 0.20 | 0.44 | 0.59 | 10.51 / 10 / 14 | 93.84 | 1.05 | ≈92.8 | 726,630,400 B |
+| TF-IDF | 528,155 | 0.40 | 0.71 | 0.84 | 84.64 / 82 / 105 | 338.69 | 8.46 | ≈330.2 | 3,171,631,104 B |
+
+Denominator: 100 evaluated inputs, 0 skipped, in each row. Index-build time is
+derived as wall time minus the summed per-input latency and includes process
+startup and corpus I/O; it is not a separate timer. The 66,019-document arm
+indexes the first N documents in scatter-manifest order, so its retrieval
+metrics are not a fair sample of the corpus and are not compared with the full
+arm; only the latency and build-time scaling are the measurement. The full arm
+reproduces the prior full-corpus retrieval metrics (BM25 0.44, TF-IDF 0.40).
+
+### 14.9 Issue #23: actual-index calibration remains blocked
+
+The guest's only thousands-scale Spotlight index material is the benchmark
+workspace itself. A scoped count over the guest home returned 769,518 indexed
+entries, but 769,498 of them are under `kaseifu-tart-benchmark`; only 20 are
+real home entries. There are no worktree paths (`/.git/` count 0), only 10
+known-folder hits, and the small non-benchmark set has depths 5–8. The benchmark
+corpus is a synthetic flat/100-directory TREC layout with no owner-assigned
+"correct folder" labels. The calibration questions in the #23 plan need a real
+user index and owner-labeled destinations, so the coefficients were not
+re-measured or changed. The blocker is the missing labeled real index, not a
+failed command.
+
+### 14.10 Remaining blocked or unmeasured items
+
+- A separate-corpus size series (a second scattered corpus with its own
+  Spotlight index) is still unmeasured. The index-size series in 14.8 is a
+  same-corpus proxy and is labeled as such.
+- Spotlight index-build time for a newly created root was not measured; the
+  existing index was already present.
+- The #23 coefficient calibration remains blocked as described in 14.9.
+- The five retrieval systems' B–D rows are prior measurements, not re-run on
+  2026-12-02; only A BM25/TF-IDF were re-run as a same-build regression.
+- Issue #47's later signal variants V2 (deterministic term order), V3
+  (word-level term filter) and V4 (parent-directory order) are not implemented
+  or measured. V2 was conditional on the baseline being non-deterministic; the
+  two V0 runs in the earlier controlled experiment matched, so it was deferred.
+- Kaseifu Discovery's per-condition query-term counts for the prior A–D default
+  runs are still not recorded in the aggregate report.
+
+### 14.11 Commands and exit codes
+
+Paths are placeholders: `$B` is the current guest binary, `$W` the condition
+root, `$R` the new private measurement root, and `$S` a stored Spotlight
+sidecar. All commands below exited 0; the gates and runs were serial.
+
+```bash
+# readiness and scatter identity (A–D)
+$B --workspace $W check-index --samples 100 --timeout-ms 30000 --format json
+mdfind -onlyin $W/workspace/scattered 'kMDItemFSName == "*.txt"' | wc -l
+mdfind -onlyin $W/workspace/scattered 'kMDItemTextContent == "*"' | wc -l
+$B --workspace $W verify-scatter --format json
+
+# issue #51, 50-input subset on condition A
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms body --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms body-sanitized --format json
+$B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --format json
+
+# issue #47, 100 inputs on condition A
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
+  --discovery-terms body --format json
+
+# issue #44, frozen Spotlight lists on C and D
+$B --workspace $R run --system bm25 --seed 42 --candidate-k 100 --shortlist $S --format json
+$B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --shortlist $S --format json
+
+# issue #44, Jev preflight then live (key from the environment only)
+KASEIFU_KEY_SOURCE=env $B --workspace $R run --system jev --seed 42 \
+  --candidate-k 100 --jev-candidates $S --jev-dry-run --jev-include-body --format json
+KASEIFU_KEY_SOURCE=env $B --workspace $R run --system jev --seed 42 \
+  --candidate-k 100 --jev-candidates $S --jev-preflight <reviewed-manifest> \
+  --jev-include-body --jev-live --format json
+
+# issue #44, index-size series on the same corpus
+$B --workspace $R run --system bm25 --seed 42 --candidate-k 100 \
+  --bm25-max-docs 66019 --format json
+$B --workspace $R run --system tfidf --seed 42 --candidate-k 100 \
+  --bm25-max-docs 66019 --format json
+$B --workspace $R run --system bm25 --seed 42 --candidate-k 100 --format json
+$B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --format json
+```
+
+### 14.12 Private artefacts
+
+All new outputs are under a new private measurement root on the guest volume:
+`gates/`, `issue47/`, `issue51/`, `shortlist-C/`, `shortlist-D/`, `jev-A/`,
+`jev-B/`, `lat-index-66k/` and `lat-index-full/`. Run directories are `0700`;
+run JSON, CSV, sidecars, payloads and payload manifests are `0600`. The Jev
+payload directories contain corpus text and were not copied to the repository.
+No credential was printed, written to the guest, or stored in a file; the key
+travelled through the SSH stdin environment for the live calls only. The
+Discovery image was detached cleanly after the measurements (`hdiutil detach`
+exited 0); the guest root remained at 11 GiB available. The separate
+`TartTrecIndex` image was not attached or modified.
