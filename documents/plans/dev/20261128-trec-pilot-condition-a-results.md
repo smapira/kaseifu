@@ -6,7 +6,8 @@
   and Kaseifu Discovery. Conditions A and B are also measured for Jev and for
   the same-candidate comparison. The 2026-12-02 guest measurements in section
   14 add the 100-sample and full-coverage gates for A–D, the #51 50-input
-  comparison, the #47 100-input ablation, the C/D same-candidate rows, a
+  comparison and its 100-input/B–D extension, the #47 100-input ablation and
+  acceptance/next-target assessment, the C/D same-candidate rows, a
   current-build Jev A–D matrix and an index-size latency series. Section 14 is
   the current measurement record; sections 4–8 keep their earlier values.
 - Corrected 2026-12-02: the artefact-mode statement is corrected (the `0644`
@@ -977,6 +978,12 @@ in `reproducibility.spotlight`; that is a latency/stability probe, not a second
 completeness proof, so the 100-sample gate and scoped counts above are the
 readiness evidence for every run in this section.
 
+The volume was detached after the first set and reattached for the second set.
+After reattachment, the same 100-sample gate was rerun at 14:58–15:14Z: A, B, C
+and D were again `ready=true` with 528,155 documents, 100/100 name, 100/100
+content and 0 reasons; Data/Discovery free space was 10 GiB. The second-set runs
+started only after that gate.
+
 ### 14.3 Issue #51: `body` versus `body-sanitized` versus TF-IDF
 
 The comparison used condition A (flat, `DOCNO.txt` names), the full 528,155-file
@@ -1173,10 +1180,13 @@ failed command.
 - The #23 coefficient calibration remains blocked as described in 14.9.
 - The five retrieval systems' B–D rows are prior measurements, not re-run on
   2026-12-02; only A BM25/TF-IDF were re-run as a same-build regression.
-- Issue #47's later signal variants V2 (deterministic term order), V3
-  (word-level term filter) and V4 (parent-directory order) are not implemented
-  or measured. V2 was conditional on the baseline being non-deterministic; the
-  two V0 runs in the earlier controlled experiment matched, so it was deferred.
+- Issue #47's later signal variants: V2 (deterministic term order) was deferred
+  because the baseline matched across two runs; V3 (word-level term filter)
+  would change product `normalize_terms` semantics and is deferred to a
+  product-level decision; V4 (parent-directory order) is benchmark-only but is
+  not required by the #47 acceptance criteria and was not implemented in this
+  measurement-only pass. V4 is the documented next investigation target;
+  section 14.13 records the reasoning and the acceptance checklist.
 - Kaseifu Discovery's per-condition query-term counts for the prior A–D default
   runs are still not recorded in the aggregate report.
 
@@ -1199,6 +1209,16 @@ $B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
 $B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 \
   --discovery-terms body-sanitized --format json
 $B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --format json
+
+# issue #51 second set, 100 inputs on A-D (same commands per condition)
+for C in A B C D; do
+  $B --workspace $R/issue51-$C run --system kaseifu --seed 42 \
+    --candidate-k 100 --discovery-terms body --format json
+  $B --workspace $R/issue51-$C run --system kaseifu --seed 42 \
+    --candidate-k 100 --discovery-terms body-sanitized --format json
+  $B --workspace $R/issue51-$C run --system tfidf --seed 42 \
+    --candidate-k 100 --format json
+done
 
 # issue #47, 100 inputs on condition A
 $B --workspace $R run --system kaseifu --seed 42 --candidate-k 100 --format json
@@ -1225,15 +1245,140 @@ $B --workspace $R run --system bm25 --seed 42 --candidate-k 100 --format json
 $B --workspace $R run --system tfidf --seed 42 --candidate-k 100 --format json
 ```
 
-### 14.12 Private artefacts
+### 14.12 Second set: #51 at 100 inputs on A–D
 
-All new outputs are under a new private measurement root on the guest volume:
-`gates/`, `issue47/`, `issue51/`, `shortlist-C/`, `shortlist-D/`, `jev-A/`,
-`jev-B/`, `lat-index-66k/` and `lat-index-full/`. Run directories are `0700`;
-run JSON, CSV, sidecars, payloads and payload manifests are `0600`. The Jev
-payload directories contain corpus text and were not copied to the repository.
-No credential was printed, written to the guest, or stored in a file; the key
-travelled through the SSH stdin environment for the live calls only. The
-Discovery image was detached cleanly after the measurements (`hdiutil detach`
-exited 0); the guest root remained at 11 GiB available. The separate
+The owner asked for the #51 comparison at 100 inputs and on conditions B–D, on
+the existing corpus. The 100-input `body` and `body-sanitized` arms were run by
+a parallel guest worker under a separate private root using the same binary
+SHA-256 `b472369f…` and the 14:58–15:14Z 100-sample gates; the TF-IDF arms were
+run in this worktree's `measure-20261202b` roots immediately afterwards. All 12
+runs evaluated 100 inputs, with `skipped_missing_input=0`, 0 errors and 0
+timeouts. The corpus tree hashes were A `37d8175d…`, B `871a66a2…`, C
+`fe9cb2f7…`, D `05863b36…`, matching sections 2 and 14.2. The manifest hash was
+`802e5031…` in every run.
+
+| Condition | Arm | Hit@1 | CandHit@5 | @10 | @20 | @100 | Coverage | Zero candidates |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| A | `body` | 0.15 | 0.27 | 0.38 | 0.42 | 0.50 | 0.73 | 27 |
+| A | `body-sanitized` | 0.14 | 0.17 | 0.17 | 0.19 | 0.19 | 0.27 | 73 |
+| A | TF-IDF | 0.40 | 0.60 | 0.68 | 0.71 | 0.84 | 1.00 | 0 |
+| B | `body` | 0.16 | 0.30 | 0.39 | 0.41 | 0.49 | 0.73 | 27 |
+| B | `body-sanitized` | 0.12 | 0.17 | 0.17 | 0.18 | 0.19 | 0.27 | 73 |
+| B | TF-IDF | 0.40 | 0.60 | 0.68 | 0.71 | 0.84 | 1.00 | 0 |
+| C | `body` | 0.17 | 0.28 | 0.34 | 0.34 | 0.45 | 0.73 | 27 |
+| C | `body-sanitized` | 0.13 | 0.17 | 0.17 | 0.18 | 0.19 | 0.27 | 73 |
+| C | TF-IDF | 0.40 | 0.60 | 0.68 | 0.71 | 0.84 | 1.00 | 0 |
+| D | `body` | 0.17 | 0.27 | 0.34 | 0.38 | 0.44 | 0.73 | 27 |
+| D | `body-sanitized` | 0.14 | 0.17 | 0.18 | 0.18 | 0.19 | 0.27 | 73 |
+| D | TF-IDF | 0.40 | 0.60 | 0.68 | 0.71 | 0.84 | 1.00 | 0 |
+
+Denominator 100 in every row. `body` used 19.98 terms per input (median/p95
+20); `body-sanitized` used 19.93 (median/p95 20). Both reported 0 empty queries.
+
+| Condition | Arm | Mean / p50 / p95 ms | Wall s | Max RSS |
+|---|---|---:|---:|---:|
+| A | `body` | 958.11 / 427 / 2,554 | 173.70 | 359,464,960 B |
+| A | `body-sanitized` | 362.88 / 285 / 694 | 153.70 | 333,021,184 B |
+| A | TF-IDF | 119.69 / 94 / 276 | 480.04 | 2,824,912,896 B |
+| B | `body` | 962.03 / 486 / 2,243 | 208.93 | 368,721,920 B |
+| B | `body-sanitized` | 232.53 / 231 / 302 | 117.63 | 359,383,040 B |
+| B | TF-IDF | 130.20 / 119 / 224 | 368.69 | 3,032,121,344 B |
+| C | `body` | 725.80 / 328 / 1,814 | 188.56 | 352,911,360 B |
+| C | `body-sanitized` | 207.73 / 203 / 273 | 86.02 | 342,671,360 B |
+| C | TF-IDF | 131.39 / 127 / 195 | 477.24 | 2,906,079,232 B |
+| D | `body` | 702.52 / 320 / 1,436 | 155.20 | 479,444,992 B |
+| D | `body-sanitized` | 220.08 / 216 / 258 | 96.32 | 471,711,744 B |
+| D | TF-IDF | 158.51 / 145 / 303 | 496.52 | 2,899,607,552 B |
+
+Per-input comparison at 100 inputs:
+
+| Condition | Hits: both / `body` only / sanitized only / neither | Coverage: both / `body` only / sanitized only / neither | `body` hits | Sanitized hits |
+|---|---:|---:|---:|---:|
+| A | 7 / 8 / 7 / 78 | 27 / 46 / 0 / 27 | 15 | 14 |
+| B | 8 / 8 / 4 / 80 | 27 / 46 / 0 / 27 | 16 | 12 |
+| C | 6 / 11 / 7 / 76 | 27 / 46 / 0 / 27 | 17 | 13 |
+| D | 5 / 12 / 9 / 74 | 27 / 46 / 0 / 27 | 17 | 14 |
+
+Coverage is the stable part: `body` covered 73/100 inputs in every condition,
+`body-sanitized` 27/100, and the sanitized coverage was a strict subset of the
+`body` coverage in all four (sanitized-only 0; 46 `body`-only, 27 both, 27
+neither). TF-IDF covered all 100 in every condition and contained all 73
+`body`-covered inputs (73 both, 27 TF-IDF only, 0 `body` only). TF-IDF Hit@1 was
+0.40 on A–D and its Candidate Hit@5/10/20/100 were 0.60/0.68/0.71/0.84 on all
+four, reproducing the earlier full-corpus rows. Body-term coverage did not
+change with the filename or directory strategy; Hit@1 varied only between 0.15
+and 0.17 for `body` and 0.12 and 0.14 for `body-sanitized`. That variation is
+not separated from index/run variation and is not a layout effect claim. The
+sanitized arm's smaller covered set has a higher hit rate within that set
+(e.g. 14/27 on A versus 15/73 for `body`), but it also misses many inputs that
+`body` covers; this is still a precision/coverage tradeoff, not an improvement
+claim. After the second set, `verify-scatter` rechecked 528,155 files on A–D
+with 0 missing/size/digest/mtime/filename mismatches and 0 extras, so the corpus
+and scatter trees were not modified by these runs.
+
+### 14.13 #47 acceptance and the next investigation target
+
+The #47 acceptance rules are satisfied for the first controlled iteration:
+
+- The baseline was run twice in the earlier controlled experiment and matched
+  (`140a4473…` sidecar); the 100-input V0 run also reproduced the earlier V0
+  metrics (0.00 Hit@1, 0.24 coverage, 76 zero-candidate inputs).
+- V1 changed exactly one signal (the term source from filename/metadata to the
+  document body), recorded `diagnostics.discovery_terms.source=body`, and used
+  the same manifest, seed, K, corpus and index.
+- The 100-input confirmation was run: V1 Hit@1 0.15, coverage 0.73, 15 gained
+  hits and 0 lost on condition A. The same body term source was also measured on
+  B–D by the #51 100-input extension (§14.12): Hit@1 0.16/0.17/0.17 and coverage
+  0.73 in every condition. That extension is additional evidence, not an #47
+  acceptance requirement. The 50-input and 100-input results are reported with
+  their denominators in section 12 of `20261128d` and section 14.4.
+- Metrics, per-input comparisons, zero/error/timeout counts and latency scopes
+  are recorded; qrels were read only after the candidate list was frozen; the
+  product default is unchanged; `verify-scatter` shows the corpus unchanged.
+
+The remaining variants are assessed as follows:
+
+- **V3 (word-level term filter)** could not be benchmark-only as first
+  proposed: the filter is `normalize_terms` in `src/discovery/search_terms.rs`,
+  which the product Discovery path also calls. Changing `lower.contains(filter)`
+  there would change product query terms, and duplicating the 34-word filter in
+  the benchmark would create a second rule that can drift from the product. It is
+  therefore implemented as a separate benchmark-only function
+  (`normalize_terms_whole_words`, selected with
+  `--discovery-terms metadata-word-filter`); the product path still calls
+  `normalize_terms`. Whether the product should adopt word-level matching remains
+  a product-level decision for a separate issue.
+- **V4 (same-parent-directory first)** is benchmark-only: `rank_documents` in
+  `src/benchmark/systems.rs` is the harness's document ordering, not product
+  ranking. V1 covered 73 inputs but produced only 15 Hit@1, so ordering inside
+  the candidate set is the remaining local signal worth testing. It is
+  implemented as `--discovery-rank same-parent-first`, which reorders candidates
+  that share the input's parent directory first and leaves the candidate set
+  unchanged. On condition A every candidate sits in one flat directory, so V4 is
+  expected to reproduce V0 there; it has to be measured on B or D.
+- **V2 (deterministic term order)** is also implemented, as
+  `--discovery-terms metadata-sorted`, for the reproducibility reason in
+  `20261128d` section 3.
+
+None of V2, V3 or V4 has been measured yet, so none is reported as a result. The
+implementation and the exact commands are in `20261128d` section 13; the
+measurement is the pending step.
+
+### 14.14 Private artefacts
+
+All new outputs are under private measurement roots on the guest volume:
+`measure-20261202/` (`gates/`, `issue47/`, `issue51/`, `shortlist-C/`,
+`shortlist-D/`, `jev-A/`, `jev-B/`, `lat-index-66k/`, `lat-index-full/`) and
+`measure-20261202b/` (`gates/`, `issue51-A/` … `issue51-D/`). The 100-input
+`body`/`body-sanitized` arms of section 14.12 and the 14:58–15:14Z re-gate were
+written by the parallel guest worker under `measure-20261202c/` (`gates/`,
+`issue51/`); the completed run and gate JSONs were inspected and are the source
+of those rows. Run directories are `0700`; run JSON, CSV,
+sidecars, payloads and payload manifests are `0600`. The Jev payload directories
+contain corpus text and were not copied to the repository. No credential was
+printed, written to the guest, or stored in a file; the key travelled through
+the SSH stdin environment for the live calls only. The Discovery image was
+reattached for the second set and detached cleanly afterwards (`hdiutil detach`
+exited 0); before detach the guest root had 10 GiB available and the Discovery
+image had 9.4 GiB available, above the 3 GiB headroom. The separate
 `TartTrecIndex` image was not attached or modified.
