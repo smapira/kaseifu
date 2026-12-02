@@ -239,7 +239,10 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   run, or move data. It did delete its own temporary hard-link staging
   directory, and that step damaged condition A's index (see the guest findings);
   the damage is recorded rather than repaired because the repair needs
-  `mdutil -E`, which stays unauthorized.
+  `mdutil -E`. **The owner decided on 2026-12-02 to leave condition A at 521,729
+  rather than rebuild it**, so treat A's scoped count as 521,729 and prefer B, C
+  or D when a complete-index condition is required. Do not run `mdutil -E`
+  without a new, specific authorization.
 - Keep at least the established 3 GiB Data-volume headroom. Stop any indexing or
   run that would approach that limit, and do not resize or clean up without
   separate, specific authorization.

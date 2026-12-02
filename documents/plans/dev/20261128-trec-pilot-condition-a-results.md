@@ -1776,7 +1776,7 @@ the expansion, what it covered, or whether it is still in force. No resize, no
 cleanup, no `mdutil -E` and no data move was performed, so the question is
 neither answered nor worsened here.
 
-### 15.9 Index-state incident on condition A (measured, unresolved)
+### 15.9 Index-state incident on condition A (measured; owner decided to leave it)
 
 The 15.4 scatter needed a source directory holding exactly the 66,019 selected
 documents, and used **hard links** to condition-A files for that staging step.
@@ -1804,10 +1804,15 @@ entries orphaned. Measured consequences:
 This is a state change this round caused, and it is recorded as such. The one
 command that would restore the previous state is
 `mdutil -E /Volumes/TartTrecDiscovery` (a full re-index of that volume, expected
-to take roughly the same time as the original import); it needs explicit
-authorization and was not run. Until then, treat condition A's scoped count as
-521,729 and its candidate counts as the values above, and keep using B, C or D
-when a complete-index condition is required.
+to take roughly the same time as the original import). **The owner decided on
+2026-12-02 not to run it.** The reasons are recorded rather than reconstructed:
+the recorded Hit@1, coverage and zero-candidate figures are unchanged, the
+remaining difference is about 0.4 % of A's candidate density, a rebuild costs
+hours on a 4 vCPU guest, and the index store (~6.9 GB) leaves limited headroom
+in the image (~9.4 GiB free) while it rebuilds. Until that decision changes,
+treat condition A's scoped count as 521,729 and its candidate counts as the
+values above, and keep using B, C or D when a complete-index condition is
+required.
 
 The same window had a second external event: the data image was detached by
 another participant at about 16:30, mid-index-build, and re-attached; the volume
