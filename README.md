@@ -193,6 +193,10 @@ baseline.
 - **This measures Discovery, not destination accuracy.** It is a 100-input
   pilot, not full-population performance, and unjudged documents are not
   counted as negative.
+- **Non-ASCII coverage is not evaluated.** TREC Robust04 is English-only. The
+  tokenizer retains Unicode alphanumeric runs but does not segment scripts
+  without spaces; this benchmark provides no evidence of query quality for
+  Japanese, Chinese or Thai text. See [Discovery](documents/reference/discovery.md).
 - **Condition A's Spotlight index is incomplete** (6,426 orphaned path entries),
   so its candidate sets are a lower bound; B, C and D are complete.
 
