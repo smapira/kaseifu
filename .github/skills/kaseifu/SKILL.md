@@ -41,6 +41,14 @@ decision is inspectable before it happens, and the move is reversible after.
 5. Read `--format json` instead of scraping text. Keys are add-only: a key never
    disappears and never changes meaning. `watch` emits one JSON object per
    line.
+6. Discovery can use the target's text to form a local Spotlight query: it reads
+   strict UTF-8 `.txt`, `.md` or `.markdown` files up to 1 MiB, normalizes the
+   body and selects up to 20 terms; a refused or empty body falls back to the
+   file name and metadata. Unicode alphanumeric terms are retained, but scripts
+   without spaces are not segmented, so do not claim useful results for text
+   whose word boundaries are not marked by spaces. The TREC evaluation is
+   English-only and does not validate those cases. This query rule is separate
+   from the classifier's input to Jev.
 
 ## Reading the state (nothing changes)
 

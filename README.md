@@ -134,6 +134,8 @@ Options, defaults, exit codes and JSON output for every command are in the
 
 Start here, then follow the task you have:
 
+AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) before advising on or invoking file operations. It describes the operating rules; follow [AGENTS.md](AGENTS.md) for repository work.
+
 | If you want to | Read |
 |---|---|
 | Install, upgrade or remove kaseifu | [Installation](documents/guides/installation.md) |
@@ -195,8 +197,9 @@ baseline.
   counted as negative.
 - **Non-ASCII coverage is not evaluated.** TREC Robust04 is English-only. The
   tokenizer retains Unicode alphanumeric runs but does not segment scripts
-  without spaces; this benchmark provides no evidence of query quality for
-  Japanese, Chinese or Thai text. See [Discovery](documents/reference/discovery.md).
+  without spaces; this benchmark provides no evidence of query quality for text
+  whose word boundaries are not marked by spaces. See
+  [Discovery](documents/reference/discovery.md).
 - **Condition A's Spotlight index is incomplete** (6,426 orphaned path entries),
   so its candidate sets are a lower bound; B, C and D are complete.
 

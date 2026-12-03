@@ -18,6 +18,12 @@ If the next action can be performed using the available tools, perform it.
 
 ---
 
+## Kaseifu agent skill
+
+Before advising about Kaseifu's file-organization behavior or invoking its commands on files, read `.github/skills/kaseifu/SKILL.md` first. It is the product workflow reference for dry runs, approval, discovery, moves and undo; this `AGENTS.md` remains authoritative for repository work and permissions.
+
+---
+
 ## Execution Loop
 
 For implementation tasks, continuously follow:
