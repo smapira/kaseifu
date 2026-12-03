@@ -313,3 +313,13 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
 - Report aggregate metrics only. Include exact command lines, exit codes, commit SHA, OS/VM details, manifest identity, conditions, index coverage/method, costs, timings and limitations without exposing host-specific absolute paths or individual document information.
 - Update documentation only with measured values and clearly labeled uncertainty. State explicitly that qrels-derived document relatedness is a proxy, not TREC's official document-to-document judgment, and that unjudged items are not negatives.
 - Before claiming completion, verify the requested systems/conditions and gates, inspect all diffs for private data and accidental changes, run the relevant tests/checks, and list any blocked or unmeasured requirements. Do not commit, push, publish, tag or release unless explicitly requested.
+
+## README benchmark summary and charts
+
+The README is the project landing page, not the complete experimental record. Keep its benchmark presentation selective and leave the full measurements, ablations and caveats in `documents/reference/benchmark.md` and the aggregate report.
+
+- The README Hit@1 chart and table may show the main discovery comparison: BM25, TF-IDF, Spotlight, Kaseifu Discovery using body terms, and the seeded random baseline.
+- Omit the Jev reranker and the `Kaseifu Discovery (file name and metadata terms)` ablation from the README chart and table. They remain documented in the benchmark reference and aggregate report; this presentation choice does not delete or invalidate their results.
+- Make Kaseifu Discovery visually easy to identify with a distinct, high-contrast label and bar treatment, while keeping the other series readable. Do not rely on color alone: retain the series name and describe the highlight in the chart's accessible description or caption.
+- Preserve the measured values, denominator, condition, and important limitations. State that systems use different information sources and that the Discovery result measures candidate discovery, not destination accuracy; do not imply a controlled comparison where one was not run.
+- If the README needs a simplified chart, use a README-specific asset rather than editing a chart also embedded in the internal report. Keep chart axes, scale, and bar lengths faithful to the reported values.
