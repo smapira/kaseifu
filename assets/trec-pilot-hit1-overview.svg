@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="500" viewBox="0 0 920 500" role="img" aria-labelledby="chartTitle chartDesc">
+  <title id="chartTitle">TREC Robust04-derived D2D pilot: Hit@1 by method</title>
+  <desc id="chartDesc">Hit@1 over the same 100 qrels-derived inputs, seed 42, candidate depth K = 100. BM25 44 percent, TF-IDF 40 percent, Spotlight 16 percent, Kaseifu Discovery using body terms 14 percent, Random 0 percent. Higher is better. Kaseifu Discovery is highlighted. Methods use different information sources; this is an exploratory pilot.</desc>
+
+  <rect width="920" height="500" fill="#ffffff"/>
+
+  <text x="32" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="700" fill="#10232e">TREC Robust04-derived D2D pilot: Hit@1 by method</text>
+  <text x="32" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#55636d">100 qrels-derived inputs · seed 42 · candidate depth K = 100 · higher is better</text>
+
+  <g stroke="#e1e7eb" stroke-width="1">
+    <line x1="375.2" y1="134" x2="375.2" y2="394"/>
+    <line x1="486.4" y1="134" x2="486.4" y2="394"/>
+    <line x1="597.6" y1="134" x2="597.6" y2="394"/>
+    <line x1="708.8" y1="134" x2="708.8" y2="394"/>
+    <line x1="820" y1="134" x2="820" y2="394"/>
+  </g>
+  <line x1="264" y1="394" x2="820" y2="394" stroke="#aebcc5" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#6b7a83" text-anchor="middle">
+    <text x="264" y="414">0</text>
+    <text x="375.2" y="414">10%</text>
+    <text x="486.4" y="414">20%</text>
+    <text x="597.6" y="414">30%</text>
+    <text x="708.8" y="414">40%</text>
+    <text x="820" y="414">50%</text>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+    <rect x="32" y="297" width="840" height="48" rx="4" fill="#fff1e6"/>
+    <text x="248" y="170" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">BM25</text>
+    <rect x="264" y="150" width="489.28" height="30" rx="2" fill="#637987"/>
+    <text x="763.28" y="170" font-size="15" font-weight="700" fill="#0b3d5c">44%</text>
+
+    <text x="248" y="222" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">TF-IDF</text>
+    <rect x="264" y="202" width="444.8" height="30" rx="2" fill="#637987"/>
+    <text x="718.8" y="222" font-size="15" font-weight="700" fill="#0b3d5c">40%</text>
+
+    <text x="248" y="274" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">Spotlight</text>
+    <rect x="264" y="254" width="177.92" height="30" rx="2" fill="#637987"/>
+    <text x="451.92" y="274" font-size="15" font-weight="700" fill="#0b3d5c">16%</text>
+
+    <text x="248" y="326" font-size="14" font-weight="700" fill="#9a3412" text-anchor="end">Kaseifu Discovery (body)</text>
+    <rect x="264" y="306" width="155.68" height="30" rx="2" fill="#b54708"/>
+    <text x="429.68" y="326" font-size="15" font-weight="700" fill="#7c2d12">14%</text>
+
+    <text x="248" y="378" font-size="14" font-weight="600" fill="#1b2b36" text-anchor="end">Random</text>
+    <rect x="262.5" y="358" width="3" height="30" fill="#637987"/>
+    <text x="274" y="378" font-size="15" font-weight="700" fill="#0b3d5c">0%</text>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#55636d">
+    <text x="32" y="454">Hit@1 = share of evaluated inputs whose top pick is a judged-relevant document.</text>
+    <text x="32" y="474">Kaseifu Discovery is highlighted; methods use different information sources.</text>
+    <text x="32" y="494">Condition A only; its incomplete Spotlight index makes those results a lower bound.</text>
+  </g>
+</svg>
