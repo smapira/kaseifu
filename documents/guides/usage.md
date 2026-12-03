@@ -292,12 +292,17 @@ kaseifu ships the skill an agent in another repository reads to call it, embedde
 in the binary:
 
 ```bash
+kaseifu skill show                                            # print the embedded file (writes nothing)
 kaseifu skill install --to .                                  # preview: writes nothing
 kaseifu skill install --to . --write                          # place .github/skills/kaseifu/SKILL.md
 kaseifu skill install --to . --write --force                  # replace an edited copy
 kaseifu skill check --path .github/skills/kaseifu/SKILL.md    # 0 match, 1 stale, 3 no file
 kaseifu skill install --scan ~/Code --write                   # every repository below that holds a copy
 ```
+
+`kaseifu skill show` prints the embedded file, which is also the file
+`install --write` places. The top-level `kaseifu --help` and `kaseifu help` name
+it, and it never reads a repository copy.
 
 A copy that differs from the embedded skill is refused unless `--force` asks for
 the replacement. `--scan` walks lexically, skips `.git`, never follows a symlink,

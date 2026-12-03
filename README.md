@@ -134,7 +134,7 @@ Options, defaults, exit codes and JSON output for every command are in the
 
 Start here, then follow the task you have:
 
-AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) before advising on or invoking file operations. It describes the operating rules; follow [AGENTS.md](AGENTS.md) for repository work.
+AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) before advising on or invoking file operations. It describes the operating rules; follow [AGENTS.md](AGENTS.md) for repository work. Outside this repository, `kaseifu skill show` prints the same file from the binary.
 
 | If you want to | Read |
 |---|---|

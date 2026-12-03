@@ -244,7 +244,9 @@ fn format_help_states_which_commands_support_json() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("uninstall, undo and skill. `watch` emits one JSON object per line"),
+        text.contains(
+            "uninstall, undo, skill install and skill check. `watch` emits one JSON object per line"
+        ),
         "got:\n{text}"
     );
 }

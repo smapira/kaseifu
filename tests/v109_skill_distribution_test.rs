@@ -411,13 +411,16 @@ fn v109_usage_errors_exit_two() {
 }
 
 #[test]
-fn v109_help_names_the_two_verbs_and_stays_ascii() {
+fn v109_help_names_the_three_verbs_and_stays_ascii() {
     let sandbox = Sandbox::new("help");
     let output = sandbox.run(&["skill", "--help"]);
     assert!(output.status.success(), "{}", stderr_of(&output));
     let text = stdout_of(&output);
     assert!(text.is_ascii(), "{text}");
-    assert!(text.contains("install") && text.contains("check"), "{text}");
+    assert!(
+        text.contains("show") && text.contains("install") && text.contains("check"),
+        "{text}"
+    );
     assert!(text.contains(".github/skills/kaseifu/SKILL.md"), "{text}");
 }
 

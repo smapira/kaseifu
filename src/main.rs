@@ -62,13 +62,20 @@ policy check. Files are never moved unless you pass --execute.
 
 Scope: image files are classified today (jpg, jpeg, png, heic, heif, hif,
 tif, tiff, webp). Video (mp4, mov) is not classified yet and its capture
-metadata is not sent to Jev.")]
+metadata is not sent to Jev.
+
+Agent skill: the file another repository's agent reads to call kaseifu is
+embedded in this binary.
+  `kaseifu skill show`        print it (writes nothing)
+  `kaseifu skill install --to <DIR> --write`
+                              place it at `.github/skills/kaseifu/SKILL.md`")]
 struct Cli {
     /// Output format for commands with structured output.
     ///
     /// `json` applies to inspect, classify, organize, move, cluster, doctor,
-    /// setup, auth, config, completions --install, uninstall, undo and skill.
-    /// `watch` emits one JSON object per line with --format json.
+    /// setup, auth, config, completions --install, uninstall, undo, skill
+    /// install and skill check. `watch` emits one JSON object per line with
+    /// --format json.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Auto)]
     format: OutputFormat,
     /// Override the Jev endpoint URL (highest priority).
@@ -497,12 +504,12 @@ enum Commands {
         dir: Option<PathBuf>,
     },
 
-    /// Place or check kaseifu's agent skill file (writes only with --write).
+    /// Place, show or check kaseifu's agent skill file (writes only with --write).
     ///
     /// The skill is the file an agent in another repository reads to call
-    /// kaseifu. This binary carries it, can place it in a repository at
-    /// `.github/skills/kaseifu/SKILL.md`, and can compare an existing copy
-    /// with it; nothing is written without --write.
+    /// kaseifu. This binary carries it: `show` prints it, `install` places it
+    /// in a repository at `.github/skills/kaseifu/SKILL.md`, and `check`
+    /// compares an existing copy with it; nothing is written without --write.
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
@@ -541,6 +548,11 @@ enum ConfigCommands {
 /// `skill` subcommands: the agent skill file this binary carries.
 #[derive(Subcommand)]
 enum SkillCommands {
+    /// Print the embedded skill file (writes nothing).
+    ///
+    /// The text is exactly what `install --write` places, and it goes to
+    /// stdout as Markdown: no report frame, and --format does not apply.
+    Show,
     /// Place the embedded skill in a repository (preview by default).
     ///
     /// The file goes to `<repo>/.github/skills/kaseifu/SKILL.md`, and --write
@@ -4251,13 +4263,15 @@ fn handle_completions(
 
 // --- skill -------------------------------------------
 
-/// `skill`: place or check the agent skill file this binary carries.
+/// `skill`: show, place or check the agent skill file this binary carries.
 ///
-/// Only the file the caller names is involved (`--to` one repository,
-/// `--scan` every repository below one, `--path` one file): the command never
-/// moves a file, and it writes nothing anywhere else.
+/// The embedded file and the path the caller names are the only inputs
+/// (`show` prints the embedded file, `--to` one repository, `--scan` every
+/// repository below one, `--path` one file): the command never moves a file,
+/// and it writes nothing anywhere else.
 fn handle_skill(action: SkillCommands, format: OutputFormat) -> Result<()> {
     match action {
+        SkillCommands::Show => handle_skill_show(),
         SkillCommands::Install {
             to,
             scan,
@@ -4274,6 +4288,20 @@ fn handle_skill(action: SkillCommands, format: OutputFormat) -> Result<()> {
         },
         SkillCommands::Check { path } => handle_skill_check(&path, format),
     }
+}
+
+/// `skill show`: print the embedded skill, exactly as `install --write`
+/// places it.
+///
+/// The bytes come from the binary, not from a repository copy: an edited or
+/// stale `.github/skills/kaseifu/SKILL.md` cannot change the answer. stdout is
+/// the only effect, and --format does not apply because the file itself is the
+/// output.
+fn handle_skill_show() -> Result<()> {
+    let mut stdout = std::io::stdout();
+    stdout.write_all(kaseifu::skill::embedded().as_bytes())?;
+    stdout.flush()?;
+    Ok(())
 }
 
 /// `skill install --to`: one repository. A refusal is reported as a result (the

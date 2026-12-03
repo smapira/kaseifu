@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CLI help points at the embedded agent skill, and `kaseifu skill show`
+  prints it (issue #58).** `kaseifu --help`, `kaseifu -h` and `kaseifu help`
+  now name the two ways to get the file: `kaseifu skill show` prints it and
+  `kaseifu skill install --to <DIR> --write` places it at
+  `.github/skills/kaseifu/SKILL.md`. `show` writes nothing and reads no
+  repository copy, so an edited or stale copy never changes what it prints; the
+  bytes are the embedded skill, which is also what `install --write` places.
+  `--format` does not apply to `show` (the file is printed verbatim), so the
+  `--format` help names `skill install` and `skill check` instead of all of
+  `skill`. `tests/v139_skill_show_help_test.rs`.
+
 - **`cluster --by-date` files a folder's files into date folders (issue #50).**
   The mode is opt-in: without the flag, `cluster` is unchanged (same preview,
   JSON keys and meanings, destination choice, journal rows and exit code). With
