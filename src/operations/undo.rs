@@ -4,6 +4,14 @@
 //! journal only. The reverse path comes from the recorded paths; collision
 //! rules are identical to a move (never overwrite).
 //!
+//! The recorded paths are absolute (issue #59), so a restore lands where the
+//! move took the file out, whatever directory `undo` runs in. A row written
+//! before that change holds the spelling the user typed: a relative path does
+//! not say which directory the move ran in, so such a row is refused with that
+//! reason instead of being resolved against this run's working directory (a
+//! guess that could restore the file into an unrelated folder, or - for a
+//! relative destination - pick up an unrelated file).
+//!
 //! Phase 7 moved folders through the same journal: a folder rename is a `move`
 //! row like any other, so undo has to accept a folder at the recorded path.
 //! The selection order (newest successful move first) is what keeps a child's
@@ -17,6 +25,28 @@
 use crate::storage::history::OperationHistory;
 use std::path::{Path, PathBuf};
 
+/// Which recorded path of a journal row is a relative spelling.
+///
+/// `undo` reads both columns: the destination is the file it has to pick up and
+/// the source is where it has to put it back. A relative spelling in either one
+/// names an unknown directory, so both are guarded (issue #59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedPath {
+    /// `source_path`: where the move took the file from.
+    Source,
+    /// `destination_path`: where the move put the file.
+    Destination,
+}
+
+impl RecordedPath {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Destination => "destination",
+        }
+    }
+}
+
 /// Why an undo failed. In every case the filesystem is preserved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UndoError {
@@ -25,6 +55,15 @@ pub enum UndoError {
     SourceNotAFile(PathBuf),
     DestinationNotADirectory(PathBuf),
     Collision(PathBuf),
+    /// The row was written before kaseifu stored absolute paths (issue #59):
+    /// one of its recorded paths is a relative spelling, so the directory the
+    /// move ran in is not recoverable from the journal. `other` is the other
+    /// end of the move, which the journal does record absolutely.
+    RecordedPathRelative {
+        path: RecordedPath,
+        recorded: String,
+        other: PathBuf,
+    },
     Io(String),
     History(String),
 }
@@ -54,6 +93,45 @@ impl std::fmt::Display for UndoError {
                 "refusing to overwrite {}; nothing was changed",
                 path.display()
             ),
+            Self::RecordedPathRelative {
+                path,
+                recorded,
+                other,
+            } => {
+                // Two things the user cannot guess from the refusal alone, and
+                // both are part of the refusal because this row stays in the
+                // journal: it never becomes undoable, so `undo` stops at it
+                // again, and a `kaseifu move` of the way back is itself a
+                // journaled move, which is what the next `undo` reverses. The
+                // sentences say what the journal holds, not where a file is:
+                // the recorded column may name a file that has since been
+                // moved or deleted, and claiming a location would be a guess.
+                let noun = path.noun();
+                let (note, action) = match path {
+                    RecordedPath::Source => (
+                        format!(
+                            "the journal records the move's destination as {}",
+                            other.display()
+                        ),
+                        "move the file back with `mv` to leave this row as it is, or with \
+                         `kaseifu move <path> --to <folder> --execute` knowing that the next \
+                         `kaseifu undo` reverses that move",
+                    ),
+                    RecordedPath::Destination => (
+                        format!("the move took the file out of {}", other.display()),
+                        "find the file under that relative path and move it back with `mv` to \
+                         leave this row as it is, or with `kaseifu move <path> --to <folder> \
+                         --execute` knowing that the next `kaseifu undo` reverses that move",
+                    ),
+                };
+                write!(
+                    f,
+                    "the journal recorded this move's {noun} as the relative path \
+                     `{recorded}`, which does not say which directory the move ran in, so this \
+                     row cannot be undone; nothing was changed and `kaseifu undo` stops here \
+                     again ({note}; {action})"
+                )
+            }
             Self::Io(detail) => write!(f, "{detail}"),
             Self::History(detail) => write!(f, "journal: {detail}"),
         }
@@ -107,11 +185,32 @@ struct UndoPaths {
 /// Verify preconditions without touching the filesystem or the journal:
 /// the moved target must exist exactly as journaled (a file or a folder), and
 /// the original location must be free (undo never overwrites).
+///
+/// A row whose recorded source or destination is relative is refused first: it
+/// is a structural problem with the row itself (issue #59), holds whatever the
+/// filesystem says, and must not turn into a restore that involves this run's
+/// working directory - for the destination that would move a *different* file
+/// that happens to sit at the relative spelling.
 fn validate_undo_preconditions(
     entry: &crate::storage::history::HistoryEntry,
 ) -> Result<UndoPaths, UndoError> {
     let moved_file = PathBuf::from(&entry.destination_path);
     let original_path = PathBuf::from(&entry.source_path);
+
+    if original_path.is_relative() {
+        return Err(UndoError::RecordedPathRelative {
+            path: RecordedPath::Source,
+            recorded: entry.source_path.clone(),
+            other: moved_file,
+        });
+    }
+    if moved_file.is_relative() {
+        return Err(UndoError::RecordedPathRelative {
+            path: RecordedPath::Destination,
+            recorded: entry.destination_path.clone(),
+            other: original_path,
+        });
+    }
 
     if !moved_file.exists() {
         return Err(UndoError::SourceMissing(moved_file));

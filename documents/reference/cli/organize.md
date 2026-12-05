@@ -16,7 +16,7 @@ reversible with `undo`.
 
 | Argument | Required | Meaning |
 |---|---|---|
-| `<FILE>` | yes | One regular file. A folder is refused before the repository policy, the API key and the journal are touched. |
+| `<FILE>` | yes | One regular file. A folder is refused before the repository policy, the API key and the journal are touched. A relative path is accepted; the journal stores the absolute source (see Constraints). |
 
 ## Options
 
@@ -114,3 +114,10 @@ as success should read `outcome`, not only the exit code.
   listing, not a selection.
 - Every executed move is journaled; there is no flag that performs an
   unjournaled move.
+- The journal records both paths absolute, so the move is reversible from any
+  working directory. `<FILE>` may be relative (`note.md`, `../notes/a.md`) or
+  absolute (`~/Notes/a.md`, which the shell expands): any of them names the same
+  file, the journal records it absolute (not canonicalized, so a symbolic link
+  is kept), and `undo` restores it from wherever it runs. A row written before
+  absolute recording holds the spelling the user typed: `undo` refuses that row
+  with the reason instead of guessing a directory (see [undo](undo.md)).

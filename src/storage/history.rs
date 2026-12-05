@@ -7,6 +7,11 @@
 //! Columns: id, timestamp, operation, source_path, destination_path,
 //! candidate_id, confidence, margin, result, error, undone_at, batch_id, kind.
 //!
+//! Paths are stored absolute (issue #59): a row is read back by `undo`, which
+//! may run from any working directory, so a recorded path never depends on the
+//! one the operation ran in. [`journaled_path`] is the one place that spelling
+//! is decided; every writer goes through it.
+//!
 //! `batch_id` arrived later (batch undo): old journals lack the column and
 //! gain it through the additive migration in [`OperationHistory::open`].
 //! `kind` arrived with `kaseifu move` (issue #22): it records whether the moved
@@ -41,6 +46,28 @@ pub const LEGACY_DATABASE_PATH: &str = "data/kaseifu.db";
 /// changed working directory looked like an empty history.
 pub fn journal_path() -> PathBuf {
     crate::config::storage::app_dir().join(JOURNAL_FILE_NAME)
+}
+
+/// The spelling a journal row stores for `path`: absolute, so the row can be
+/// read back from any working directory (issue #59).
+///
+/// Before this, the path was stored exactly as the user spelled it, so
+/// `organize note.md --execute` recorded `note.md`, the absolute destination
+/// was recorded beside it, and the later `undo` could not tell which directory
+/// that relative source meant: it reported an empty path as unusable and left
+/// the file where it was.
+///
+/// The path is not canonicalized: symbolic links are kept and `..` is left as
+/// written, so the recorded path is the one the move itself used (the operating
+/// system resolves both the same way, against the same working directory). The
+/// current directory is the only thing read, and a path that cannot be made
+/// absolute (the empty path) is stored as given rather than dropped.
+///
+/// Shared with [`crate::operations::relocate`], which compares a planned
+/// directory against the rows of the same batch: both sides have to use this
+/// spelling or one batch records the same directory twice.
+pub fn journaled_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// A `pending` row is treated as an interrupted operation after this long.
@@ -171,15 +198,21 @@ impl OperationHistory {
     /// directory itself is `destination_path`, and the batch id links it to the
     /// moves of the same invocation (that link is what lets `undo` remove the
     /// directories this run created, and only while they are empty).
+    ///
+    /// Both columns are resolved the same way a move's are: a top-level relative
+    /// level (`Archive`) records the working directory as its parent rather than
+    /// the empty path (issue #59).
     pub fn record_directory_creation(
         &self,
         directory: &Path,
         batch_id: Option<&str>,
     ) -> Result<String> {
+        let directory = journaled_path(directory);
+        let parent = directory.parent().unwrap_or(&directory).to_path_buf();
         self.record_pending_in_batch(PendingRecord {
             operation: "mkdir",
-            source: directory.parent().unwrap_or(directory),
-            destination: directory,
+            source: &parent,
+            destination: &directory,
             candidate_id: None,
             confidence: None,
             margin: None,
@@ -190,8 +223,13 @@ impl OperationHistory {
 
     /// [`record_pending`](OperationHistory::record_pending) for a batch member
     /// (batch undo reverses exactly these rows).
+    ///
+    /// Both paths are stored through [`journaled_path`], so the row stays
+    /// resolvable from any working directory (issue #59).
     pub fn record_pending_in_batch(&self, pending: PendingRecord<'_>) -> Result<String> {
         let id = new_operation_id();
+        let source = journaled_path(pending.source);
+        let destination = journaled_path(pending.destination);
         self.conn.execute(
             "INSERT INTO operations
                 (id, timestamp, operation, source_path, destination_path,
@@ -201,8 +239,8 @@ impl OperationHistory {
                 id,
                 now(),
                 pending.operation,
-                pending.source.to_string_lossy(),
-                pending.destination.to_string_lossy(),
+                source.to_string_lossy(),
+                destination.to_string_lossy(),
                 pending.candidate_id,
                 pending.confidence,
                 pending.margin,

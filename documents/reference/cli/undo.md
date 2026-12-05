@@ -62,6 +62,19 @@ a refusal.
   interrupted operation), the undo refuses with that path and changes nothing.
 - A folder rename and any row recorded under its old name resolve because the
   newest operation is reversed first. Journal rows are never rewritten.
+- Recorded paths are absolute, so a restore lands where the move took the file,
+  from whatever directory `undo` runs in.
+- A row written before absolute recording (issue #59) holds the spelling the
+  user typed, so `undo` cannot tell which directory the move ran in. Such a row
+  is refused with the recorded value, the journal's other end and what to run
+  next; it is never resolved against the current working directory, which could
+  restore the file into an unrelated folder or - when the recorded destination
+  is the relative one - pick up an unrelated file. `--last` and `--batch` stop
+  at that refusal, like any other.
+- That refusal does not clear the row: it stays the newest undoable-looking move
+  and stops `undo` again. Following the advice is what puts the file back; a
+  manual `kaseifu move` is itself journaled, so it is what the next `kaseifu
+  undo` reverses, while a plain `mv` leaves the journal as it is.
 - `pending` rows are reported, never repaired, deleted or undone automatically:
   the journal cannot tell an interrupted move from one still in flight.
 - The journal lives at `<home>/Library/Application Support/kaseifu/kaseifu.db`,

@@ -134,6 +134,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`undo` restores a move that was made with a relative path (issue #59).**
+  The journal stored the source path exactly as the user spelled it, so
+  `kaseifu organize note.md --execute` recorded `note.md` beside an absolute
+  destination, and the later `kaseifu undo` could not tell which directory that
+  meant: it reported an empty path as unusable and left the file in the
+  destination. Journal rows now store both paths absolute (not canonicalized:
+  symbolic links are kept, `..` is left as written), so a move is reversible
+  from any working directory; the same holds for `move`, `cluster`, `label` and
+  `organize --to` runs, which record through the same writer. A row written
+  before this build still holds the old spelling: `undo` refuses it with the
+  recorded value, the journal's other end and the next command, instead of
+  guessing a directory from the one it happens to run in (a relative source
+  would restore into that directory; a relative destination would move whatever
+  sits there).
+  `tests/v140_relative_path_undo_test.rs`.
+
 - **A normalized candidate sidecar says what it dropped (issue #32).** The
   file-choice payload and the rerank shortlist already came from one canonical
   builder (manifest order, the input excluded, unknown ids and repeats dropped,

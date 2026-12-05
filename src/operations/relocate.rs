@@ -483,7 +483,12 @@ fn create_missing_directories(
         .unwrap_or_default();
     let mut creations = Vec::with_capacity(batch.missing_directories.len());
     for directory in &batch.missing_directories {
-        if recorded.contains(&directory.to_string_lossy().to_string()) {
+        // The journal stores absolute paths (issue #59), so the comparison has
+        // to use that spelling. Today every planned level already is absolute
+        // (`cluster` resolves `--to`/`--in-place` before planning), so this
+        // keeps the two sides consistent rather than changing a result.
+        let journaled = crate::storage::history::journaled_path(directory);
+        if recorded.contains(&journaled.to_string_lossy().to_string()) {
             continue;
         }
         let row = history

@@ -62,14 +62,16 @@ video files is part of the repository.
 
 ### Constraints found while verifying the tape
 
-1. **A relative `<FILE>` breaks `undo`.** The journal stores the source path as
-   given, so `kaseifu organize kickoff-notes.md --execute` followed by
-   `kaseifu undo` fails with
+1. **A relative `<FILE>` broke `undo` (fixed, issue #59).** The journal used to
+   store the source path as given, so `kaseifu organize kickoff-notes.md
+   --execute` followed by `kaseifu undo` failed with
    `undo failed:  is not a usable directory to restore into; nothing was changed`
-   (the path in that message is empty). An absolute path, which is what `~/...`
-   becomes in the shell, records and restores correctly. The tape therefore
-   always passes `~/demo/...`. This is a defect in `organize`, not in the demo;
-   it needs its own issue.
+   (the path in that message is empty). The journal now records absolute paths,
+   so a relative target is reversible like an absolute one. The recorded tape
+   still passes `~/demo/...` for two other reasons: the published recording was
+   made with the binary that had the defect, and an absolute path keeps the demo
+   readable without also explaining the current directory. A re-recording after
+   the next release may use either spelling.
 2. **A workspace under `/tmp` cannot be a destination.** The never-a-destination
    rules treat `/tmp` as a system tree, so a policy pointing at `/tmp/.../inbox`
    is refused with `destination is not a usable folder`. Keep demo workspaces
