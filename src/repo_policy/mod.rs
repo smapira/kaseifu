@@ -421,6 +421,26 @@ impl RuleMatch {
     }
 }
 
+/// The line printed after a policy fails to parse because a TOML string was
+/// written without quotes (issue #60).
+///
+/// The parser already names the line, the column and the token; what it cannot
+/// say is which rule of the language was broken. A file assembled by a script,
+/// an agent or a demo tape hits this most, because the quotes are the one part
+/// the author did not type by hand.
+pub const UNQUOTED_STRING_HINT: &str =
+    "hint: TOML strings need quotes: name = \"notes-to-inbox\" or name = 'notes-to-inbox'";
+
+/// True when the failure is a TOML string written without quotes.
+///
+/// Only the parser's own wording is inspected, so a policy that fails for any
+/// other reason keeps exactly the message and exit code it had.
+pub fn is_unquoted_string(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("invalid string"))
+}
+
 /// Load the policy of one workspace root.
 ///
 /// A missing file is not an error here (callers look the root up first); a

@@ -160,6 +160,12 @@ must match the whole relative path; `match_contains` (one string or a list, all
 required) sees that same relative path — directory names and the file name, never
 the body.
 
+Every value is a TOML string, so it needs a quote: `name = "notes-to-inbox"`
+and `name = 'notes-to-inbox'` both parse (the second is a literal string, which
+is what a script or a recording tool writes when it cannot type a double
+quote). A value without quotes fails to parse; the error names the line, the
+column and the missing quotes, and nothing is moved.
+
 One rule may also read the file: `match_text_contains` takes one literal string
 the text must contain, as an extra condition on top of the pattern. It applies to
 UTF-8 `.txt`, `.md` and `.markdown` only, is a case-sensitive literal substring,

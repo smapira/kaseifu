@@ -588,7 +588,24 @@ enum SkillCommands {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // The same `Error: ...` block and exit code the runtime prints for
+            // a `Result` main, followed by one line of next-step advice when the
+            // failure is a known shape.
+            eprintln!("Error: {error:?}");
+            if kaseifu::repo_policy::is_unquoted_string(&error) {
+                eprintln!("{}", kaseifu::repo_policy::UNQUOTED_STRING_HINT);
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// One run of the CLI: parse, complete the shell upkeep, dispatch.
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let format = cli.format;
     let overrides = cli_overrides(&cli);
