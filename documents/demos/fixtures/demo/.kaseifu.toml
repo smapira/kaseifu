@@ -1,0 +1,5 @@
+[[rule]]
+name = "notes-to-inbox"
+match_glob = "*.md"
+destination = "inbox/"
+reason = "loose notes belong in the inbox"
