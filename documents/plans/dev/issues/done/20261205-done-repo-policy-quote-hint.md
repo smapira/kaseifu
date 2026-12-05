@@ -46,7 +46,11 @@ Caused by:
 | `cargo test --all-targets --all-features` | 1385 passed, 0 failed（新規 4 件を含む） |
 | 手動（隔離 HOME、`/Users/Shared/...`） | クォート無しで終了 1・ヒントが最終行、クォート済みで dry run が通る |
 
-## 採らなかった案（案B）
+## 案B（実装した）
 
-`kaseifu policy add` / `policy list` による書き込み経路。`configuration.md` の
-「kaseifu never writes or reformats it」を崩すため、再発したら起票し直す。
+`kaseifu policy add` / `policy list`。**`configuration.md` の「never writes」を
+「自分からは書かない。`--write` を明示したときだけ 1 ルール追記する」に改めた**。
+追記のみ・クォートはコマンド側・全体再パース検証・失敗時ロールバック・
+`--dry-run` 相当の既定（プレビュー）という条件で実装した。
+詳細は [計画書](../20261205b-policy-add.md)、参照は
+[cli/policy.md](../../../reference/cli/policy.md)。

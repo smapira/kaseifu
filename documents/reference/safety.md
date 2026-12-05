@@ -96,9 +96,11 @@ told to move.
 | the macOS Keychain, service `com.routeflags.kaseifu.jev`, account `default` | `setup`, `auth set-key`, `auth remove-key`, `uninstall --remove-key` (never in `env` mode) |
 | the zsh completion script | `completions --install`, and a best-effort refresh after any other command |
 | `<repo>/.github/skills/kaseifu/SKILL.md` | `skill install --write` |
+| `<repo>/.kaseifu.toml` | `policy add --write` (appends one rule; never rewrites or reformats) |
 
-No command writes to `.kaseifu.toml`: the repository policy file is read-only
-input, and kaseifu never creates or reformats it.
+No command writes to `.kaseifu.toml` on its own: the repository policy file is
+input, and only `policy add --write` adds to it - as one appended block, leaving
+the existing bytes untouched.
 
 ## Repository policy as an opt-in shortcut
 

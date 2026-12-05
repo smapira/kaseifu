@@ -32,9 +32,9 @@ Two consequences matter for scripts:
 
 - `--format json` is the only way to get JSON from `organize`, `move`,
   `cluster`, `undo`, `doctor`, `config`, `auth`, `setup`, `uninstall`,
-  `completions --install`, `skill install` and `skill check`; piped `auto` gives
-  their text form. `skill show` prints the embedded file itself, so `--format`
-  does not apply to it.
+  `completions --install`, `skill install`, `skill check`, `policy add` and
+  `policy list`; piped `auto` gives their text form. `skill show` prints the
+  embedded file itself, so `--format` does not apply to it.
 - `inspect`, `classify` and the hidden `discover` print JSON whenever the rich
   view is off, so `kaseifu inspect FILE | jq .` needs no flag.
 
@@ -77,6 +77,7 @@ reported in the output but the exit code stays 0.
 | `uninstall` | Remove what kaseifu installed (dry run by default). | [cli/uninstall.md](cli/uninstall.md) |
 | `completions` | Print or install a shell completion script. | [cli/completions.md](cli/completions.md) |
 | `skill` | Print, place or check the embedded agent skill file. | [cli/skill.md](cli/skill.md) |
+| `policy` | Append a rule to `.kaseifu.toml`, or list its rules. | [cli/policy.md](cli/policy.md) |
 | `discover` | Hidden diagnostic: list candidate destinations for one file. | [cli/discover.md](cli/discover.md) |
 
 The hidden `discover` and the alias `rename` are the only commands that do not

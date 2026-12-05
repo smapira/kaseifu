@@ -4,6 +4,7 @@ pub mod explain;
 pub mod generic;
 pub mod inspect;
 pub mod organize;
+pub mod policy;
 pub mod select;
 pub mod skill;
 pub mod uninstall;

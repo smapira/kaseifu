@@ -108,6 +108,7 @@
 
 mod glob;
 mod toml;
+mod write;
 
 use anyhow::{Context, Result, bail};
 use std::cell::RefCell;
@@ -115,6 +116,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub use glob::{Captures, Glob, Template};
 pub use toml::POLICY_FILE_NAME;
+pub use write::{AddReport, AddStatus, NewRule, add_rule, list_rules};
 
 /// Prefix the journal selection of a rule-driven move carries.
 ///
@@ -451,8 +453,20 @@ pub fn load(root: &Path) -> Result<RepoPolicy> {
     let path = root.join(POLICY_FILE_NAME);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("read repository policy {}", path.display()))?;
+    Ok(RepoPolicy {
+        root: root.to_path_buf(),
+        rules: rules_from_text(&path, &text)?,
+    })
+}
+
+/// Parse and validate the rules of one policy file's text.
+///
+/// `path` is only used in messages. A caller that is about to write the file
+/// runs this on the text it intends to write, so a rule that would make the
+/// policy unreadable is refused before anything is written (issue #60).
+pub(super) fn rules_from_text(path: &Path, text: &str) -> Result<Vec<Rule>> {
     let file =
-        toml::parse(&text).with_context(|| format!("repository policy {}", path.display()))?;
+        toml::parse(text).with_context(|| format!("repository policy {}", path.display()))?;
     let mut rules: Vec<Rule> = Vec::with_capacity(file.rule.len());
     for (offset, entry) in file.rule.into_iter().enumerate() {
         let index = offset + 1;
@@ -470,10 +484,7 @@ pub fn load(root: &Path) -> Result<RepoPolicy> {
         }
         rules.push(rule);
     }
-    Ok(RepoPolicy {
-        root: root.to_path_buf(),
-        rules,
-    })
+    Ok(rules)
 }
 
 /// The nearest workspace root at or above `start`.

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`kaseifu policy add` writes a `.kaseifu.toml` rule, and `policy list`
+  reports what it holds (issue #60).** A caller that built the file itself had
+  to know that every value is a quoted TOML string; a missing quote surfaced as
+  a parser message with no next step. `policy add` takes text, writes every
+  value quoted, appends one `[[rule]]` after the bytes already in the file
+  (comments, rule order and quote style survive) and writes nothing without
+  `--write`. The rule is compiled by the same code that reads a policy and the
+  whole file is parsed again before the run succeeds: a rule that would not
+  compile, a duplicate label, a destination outside the policy root, or a file
+  that already fails to parse is refused and the file is unchanged. The write is
+  atomic and re-checked from disk, and a failure restores the previous bytes.
+  `policy list` prints the rules `organize` loads. The parse failure from the
+  same issue also carries a hint line naming the missing quotes
+  (`f2d3ccb`). `tests/v141_policy_add_test.rs`.
+
 - **CLI help points at the embedded agent skill, and `kaseifu skill show`
   prints it (issue #58).** `kaseifu --help`, `kaseifu -h` and `kaseifu help`
   now name the two ways to get the file: `kaseifu skill show` prints it and

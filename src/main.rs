@@ -22,7 +22,7 @@ use kaseifu::platform::macos::fsevents;
 use kaseifu::platform::macos::spotlight::scoped_search;
 use kaseifu::presentation::renderers::{
     classify as classify_view, discover as discover_view, generic, inspect as inspect_view,
-    organize as organize_view, select as select_view, skill as skill_view,
+    organize as organize_view, policy as policy_view, select as select_view, skill as skill_view,
     uninstall as uninstall_view,
 };
 use kaseifu::presentation::{OutputFormat, resolve_mode};
@@ -74,8 +74,8 @@ struct Cli {
     ///
     /// `json` applies to inspect, classify, organize, move, cluster, doctor,
     /// setup, auth, config, completions --install, uninstall, undo, skill
-    /// install and skill check. `watch` emits one JSON object per line with
-    /// --format json.
+    /// install, skill check, policy add and policy list. `watch` emits one JSON
+    /// object per line with --format json.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Auto)]
     format: OutputFormat,
     /// Override the Jev endpoint URL (highest priority).
@@ -514,6 +514,19 @@ enum Commands {
         #[command(subcommand)]
         action: SkillCommands,
     },
+
+    /// Add a rule to .kaseifu.toml, or list the rules it holds.
+    ///
+    /// `add` appends one `[[rule]]` and leaves the bytes already in the file
+    /// untouched, so comments, order and quote style survive. Nothing is
+    /// written without `--write`, and the file is parsed again before the run
+    /// succeeds: a rule that would make the policy unreadable is refused, and a
+    /// failed write leaves the previous file in place. `list` prints the rules
+    /// `organize` actually loads, so a caller can confirm what it wrote.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
 }
 
 /// `auth` subcommands (the key itself is never a CLI argument).
@@ -542,6 +555,50 @@ enum ConfigCommands {
         key: String,
         /// New value.
         value: String,
+    },
+}
+
+/// `policy` subcommands: the repository policy file `.kaseifu.toml`.
+#[derive(Subcommand)]
+enum PolicyCommands {
+    /// Append one rule to .kaseifu.toml (writes only with --write).
+    ///
+    /// The rule is appended, never reformatted: the bytes already in the file
+    /// stay exactly as they are, and the new block is written with every value
+    /// quoted. Without --write the block is printed and nothing is written.
+    /// After an append the whole file is parsed again; a failure restores the
+    /// previous bytes.
+    Add {
+        /// Pattern matched against a file's path relative to the policy root.
+        #[arg(long, value_name = "PATTERN")]
+        glob: String,
+        /// Destination directory, relative to the policy root.
+        #[arg(long, value_name = "DIR")]
+        destination: String,
+        /// Label shown in the proposal (also refuses a duplicate).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Why the rule exists (shown in the proposal).
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Substring the same relative path must contain (repeatable).
+        #[arg(long = "match-contains", value_name = "TEXT")]
+        match_contains: Vec<String>,
+        /// One literal string the file's own text must contain.
+        #[arg(long = "match-text-contains", value_name = "TEXT")]
+        match_text_contains: Option<String>,
+        /// Policy file to write (default: ./.kaseifu.toml).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Write the rule (the default is a preview that writes nothing).
+        #[arg(long)]
+        write: bool,
+    },
+    /// Print the rules of .kaseifu.toml in file order (read-only).
+    List {
+        /// Policy file to read (default: ./.kaseifu.toml).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
     },
 }
 
@@ -614,13 +671,15 @@ async fn run() -> Result<()> {
     // no-subcommand guidance stays side-effect free as well (ZC-2), `uninstall`
     // must see (and delete) the completion files as they are right now (ZC-11),
     // and `skill` only places or checks the file the caller names (a CI step
-    // runs `skill check`, and a check must write nothing else).
+    // runs `skill check`, and a check must write nothing else). `policy` is
+    // here for the same reason: its preview promises that nothing is written.
     if !matches!(
         &cli.command,
         None | Some(Commands::Completions { .. })
             | Some(Commands::Doctor { .. })
             | Some(Commands::Uninstall { .. })
             | Some(Commands::Skill { .. })
+            | Some(Commands::Policy { .. })
     ) {
         kaseifu::completion::refresh_if_stale(&mut Cli::command());
     }
@@ -737,6 +796,7 @@ async fn dispatch(
             .await
         }
         Commands::Skill { action } => handle_skill(action, format),
+        Commands::Policy { action } => handle_policy(action, format),
         _ => unreachable!("support commands route through dispatch_support"),
     }
 }
@@ -4276,6 +4336,64 @@ fn handle_completions(
     .to_string();
     emit_report(format, "KASEIFU / COMPLETIONS", &[line], &json);
     Ok(())
+}
+
+// --- policy ------------------------------------------
+
+/// `policy`: append one rule to `.kaseifu.toml`, or list what it holds.
+///
+/// Only the file the caller names is involved: `add` appends and verifies, and
+/// `list` reads. Neither moves a file, and nothing is written without
+/// `--write`.
+fn handle_policy(action: PolicyCommands, format: OutputFormat) -> Result<()> {
+    match action {
+        PolicyCommands::Add {
+            glob,
+            destination,
+            name,
+            reason,
+            match_contains,
+            match_text_contains,
+            file,
+            write,
+        } => {
+            let file = policy_file(file);
+            let rule = kaseifu::repo_policy::NewRule {
+                name,
+                match_glob: glob,
+                destination,
+                reason,
+                match_contains,
+                match_text_contains,
+            };
+            let report = kaseifu::repo_policy::add_rule(&file, &rule, write)?;
+            let lines = policy_view::add_lines(&report);
+            emit_report(
+                format,
+                "KASEIFU / POLICY",
+                &lines,
+                &policy_view::add_json(&report).to_string(),
+            );
+            Ok(())
+        }
+        PolicyCommands::List { file } => {
+            let file = policy_file(file);
+            let rules = kaseifu::repo_policy::list_rules(&file)?;
+            let lines = policy_view::list_lines(&file, &rules);
+            emit_report(
+                format,
+                "KASEIFU / POLICY",
+                &lines,
+                &policy_view::list_json(&file, &rules).to_string(),
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The policy file a `policy` run reads or writes (`./.kaseifu.toml`).
+fn policy_file(file: Option<PathBuf>) -> PathBuf {
+    file.unwrap_or_else(|| PathBuf::from(kaseifu::repo_policy::POLICY_FILE_NAME))
 }
 
 // --- skill -------------------------------------------

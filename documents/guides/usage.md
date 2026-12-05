@@ -160,11 +160,25 @@ must match the whole relative path; `match_contains` (one string or a list, all
 required) sees that same relative path — directory names and the file name, never
 the body.
 
-Every value is a TOML string, so it needs a quote: `name = "notes-to-inbox"`
-and `name = 'notes-to-inbox'` both parse (the second is a literal string, which
-is what a script or a recording tool writes when it cannot type a double
-quote). A value without quotes fails to parse; the error names the line, the
-column and the missing quotes, and nothing is moved.
+Every value is a TOML string, so it needs a quote: `name = "notes-to-inbox"` and
+`name = 'notes-to-inbox'` both parse (the second is a literal string, which is
+what a script or a recording tool writes when it cannot type a double quote).
+A value without quotes fails to parse; the error names the line and the column,
+and one hint line after it names the missing quotes.
+
+`kaseifu policy add` writes a rule for you, so no TOML is typed by hand:
+
+```bash
+kaseifu policy add --glob '*.md' --destination inbox/ --name notes-to-inbox
+kaseifu policy add --glob '*.md' --destination inbox/ --name notes-to-inbox --write
+kaseifu policy list
+```
+
+Every value is quoted, the block is appended after the bytes already in the file
+(comments, order and quote style survive), the whole file is parsed again before
+the run succeeds, and nothing is written without `--write`. `kaseifu policy
+list` prints the rules `organize` actually loads. →
+[policy options](../reference/cli/policy.md)
 
 One rule may also read the file: `match_text_contains` takes one literal string
 the text must contain, as an extra condition on top of the pattern. It applies to

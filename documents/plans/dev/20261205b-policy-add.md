@@ -113,3 +113,22 @@ cargo test --all-targets --all-features
 
 Plus a manual run in `/Users/Shared/...` with an isolated HOME: add a rule, run
 `organize` with no API key, `--execute`, `undo`.
+
+## Verification result (2026-12-05)
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --all-targets --all-features -- -D warnings`: PASS (0 warnings).
+- `tests/v141_policy_add_test.rs`: 9 passed (preview writes nothing; write then
+  `organize` uses it with no key; an existing commented file keeps every byte as
+  a prefix; duplicate label; unparseable file; destination outside the root;
+  invalid pattern; JSON for both verbs; `list` on a missing file).
+- `tests/v111_repo_policy_test.rs` (17), `tests/v140_repo_policy_quote_hint_test.rs`
+  (4) and `tests/v070_zero_config_p1_help_test.rs` (8) pass unchanged apart from
+  the pinned `--format` sentence, which now names both `policy` verbs.
+- `cargo test --all-targets --all-features`: recorded in the commit message.
+- Manual: preview left the directory untouched; `--write` appended one block and
+  `organize` filed the file by the rule with `JEV_API_KEY` unset; a hand-written
+  file with a trailing comment kept it; a duplicate label and a `../` destination
+  were refused with the file unchanged.
+- Not changed: `organize`, `plan` and `Rule::compile` semantics. The writer only
+  produces text those readers already accept.

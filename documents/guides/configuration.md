@@ -103,8 +103,10 @@ What the query does with those roots, and how terms are chosen, is in
 
 A `.kaseifu.toml` committed next to a repository's files decides placements
 before Discovery and before any model call. It is opt-in, needs no API key, and
-kaseifu never writes or reformats it. Rules, captures, and the text condition are
-in [Usage](usage.md#repository-policy) and
+kaseifu never rewrites it: `kaseifu policy add --write` appends one rule and
+leaves every byte already in the file alone, and a run without `--write` writes
+nothing. Rules, captures, and the text condition are in
+[Usage](usage.md#repository-policy) and
 [Safety](../reference/safety.md#repository-policy-as-an-opt-in-shortcut).
 
 ## Files kaseifu owns
