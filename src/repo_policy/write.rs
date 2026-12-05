@@ -69,22 +69,45 @@ pub fn add_rule(file: &Path, rule: &NewRule, write: bool) -> Result<AddReport> {
     if file.file_name().is_none() {
         bail!("policy file path must name a file: {}", file.display());
     }
-    let existing = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read policy {}", file.display()));
-        }
-    };
-    let created_file = existing.is_empty() && !file.exists();
-
+    let (existing, existed) = read_existing(file)?;
     // The text that is already there has to be readable: appending to a file
     // kaseifu cannot parse would produce a second, unrelated failure.
     if !existing.is_empty() {
         rules_from_text(file, &existing)?;
     }
 
-    let entry = RuleEntry {
+    let block = render_block(&entry_for(rule));
+    let next = appended(&existing, &block);
+    let rule_index = rules_from_text(file, &next)?.len();
+    let report = AddReport {
+        file: file.to_path_buf(),
+        status: if write {
+            AddStatus::Added
+        } else {
+            AddStatus::Preview
+        },
+        rule_index,
+        block,
+        created_file: !existed,
+    };
+    if write {
+        write_verified(file, existing.as_bytes(), next.as_bytes())?;
+    }
+    Ok(report)
+}
+
+/// The text already in `file` and whether the file was there.
+fn read_existing(file: &Path) -> Result<(String, bool)> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok((text, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(error) => Err(error).with_context(|| format!("read policy {}", file.display())),
+    }
+}
+
+/// The `[[rule]]` table a [`NewRule`] describes.
+fn entry_for(rule: &NewRule) -> RuleEntry {
+    RuleEntry {
         name: rule.name.clone(),
         match_glob: rule.match_glob.clone(),
         match_contains: match rule.match_contains.len() {
@@ -95,36 +118,20 @@ pub fn add_rule(file: &Path, rule: &NewRule, write: bool) -> Result<AddReport> {
         match_text_contains: rule.match_text_contains.clone(),
         destination: rule.destination.clone(),
         reason: rule.reason.clone(),
-    };
-    let block = render_block(&entry);
-    let mut next = existing.clone();
+    }
+}
+
+/// `existing` with `block` after it, separated by one blank line.
+fn appended(existing: &str, block: &str) -> String {
+    let mut next = existing.to_string();
     if !next.is_empty() {
         if !next.ends_with('\n') {
             next.push('\n');
         }
         next.push('\n');
     }
-    next.push_str(&block);
-
-    let rules = rules_from_text(file, &next)?;
-    let rule_index = rules.len();
-    let report = AddReport {
-        file: file.to_path_buf(),
-        status: if write {
-            AddStatus::Added
-        } else {
-            AddStatus::Preview
-        },
-        rule_index,
-        block: block.clone(),
-        created_file,
-    };
-    if !write {
-        return Ok(report);
-    }
-
-    write_verified(file, existing.as_bytes(), next.as_bytes())?;
-    Ok(report)
+    next.push_str(block);
+    next
 }
 
 /// The rules of a policy file, for `policy list` (read-only).
