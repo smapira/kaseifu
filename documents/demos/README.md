@@ -94,10 +94,11 @@ video files is part of the repository.
   `Height 720`); frames were extracted and checked at the setup, threshold,
   policy, plan, move and undo beats.
 - The sandbox does not exist after the run.
-- An independent recording of the same scenario reported by the marketing
-  thread (`public-relations-operations`, 2026-12-05): 960×720, 54.8 s, every
-  panel readable, the sandbox removed. It is 15 s longer because that take
-  writes the policy inside the tape (constraint 4) instead of copying it.
+- An independent recording of this tape (same commit, from a `git archive` of
+  `documents/demos`, plus one `Output ... .mp4` line) reported by the marketing
+  thread (`public-relations-operations`, 2026-12-05): 39.9 s, 355 KB GIF and
+  338 KB MP4 at 960×720, every panel readable on the last frame, the sandbox
+  removed. The length matches, so the beats and the copy approach reproduce.
 
 ### Not recorded yet
 
