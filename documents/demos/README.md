@@ -78,6 +78,12 @@ video files is part of the repository.
    there. Build the sandbox from separate unquoted assignments, and write
    captions with `echo '...'`: a typed `# ...` line is executed as a command
    (`zsh: command not found: #`), it is not a comment.
+4. **A policy written inside the tape must use TOML literal strings.** With no
+   double quotes available, `name = notes-to-inbox` is a TOML parse error
+   (`invalid string`). Write `[rule]` through a heredoc with single-quoted TOML
+   values (`name = 'notes-to-inbox'`) instead; it parses and the rule decides.
+   Copying the fixtures, as this tape does, avoids the problem and is about
+   15 s shorter.
 
 ### Verified
 
@@ -88,6 +94,10 @@ video files is part of the repository.
   `Height 720`); frames were extracted and checked at the setup, threshold,
   policy, plan, move and undo beats.
 - The sandbox does not exist after the run.
+- An independent recording of the same scenario reported by the marketing
+  thread (`public-relations-operations`, 2026-12-05): 960×720, 54.8 s, every
+  panel readable, the sandbox removed. It is 15 s longer because that take
+  writes the policy inside the tape (constraint 4) instead of copying it.
 
 ### Not recorded yet
 
