@@ -223,12 +223,13 @@ enum Commands {
     /// moves the files as one journal batch, which `undo --batch` reverses.
     ///
     /// `--by-date` is an opt-in third mode that files by date instead of by
-    /// name and type: every member goes into `<base>/YYYY/MM/DD`, where the
-    /// date is the file's own modification time (its creation time when the
-    /// modification time is unusable) as a local calendar day, and `<base>` is
-    /// the same place the other modes use (`--to`, `--in-place`, otherwise the
-    /// kind root). Nothing is decided by a model - a date folder is named by a
-    /// date - so the same files and dates always produce the same paths. It
+    /// name and type: every member goes into `<base>/YYYY-MM-DD`, one folder
+    /// per day one level below the base, where the date is the file's own
+    /// modification time (its creation time when the modification time is
+    /// unusable) as a local calendar day, and `<base>` is the same place the
+    /// other modes use (`--to`, `--in-place`, otherwise the kind root). Nothing
+    /// is decided by a model - a date folder is named by a date - so the same
+    /// files and dates always produce the same paths. It
     /// creates the folders by definition, so `--create-dir` is not needed
     /// (passing it changes nothing). A file with no usable date is left where
     /// it is and reported as `undated`; `now` is never used as a date. Existing
@@ -257,7 +258,7 @@ enum Commands {
         /// means the home directory, even when the shell did not expand it.
         dir: PathBuf,
         /// Group by date instead of by name and type: file every file into a
-        /// `YYYY/MM/DD` folder under the usual base (pictures, documents, ...;
+        /// `YYYY-MM-DD` folder under the usual base (pictures, documents, ...;
         /// --to, or --in-place). Creates the folders by definition; a file with
         /// no usable date stays where it is and is reported.
         #[arg(long = "by-date")]

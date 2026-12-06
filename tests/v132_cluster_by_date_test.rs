@@ -1,7 +1,8 @@
 //! v0.16.0 issue #50: `kaseifu cluster --by-date`.
 //!
 //! The mode is opt-in and files by date instead of by name and type: every
-//! member goes into `<base>/YYYY/MM/DD`, the date being the file's own
+//! member goes into `<base>/YYYY-MM-DD` - one folder per day, one level below
+//! the base (issue #61) - the date being the file's own
 //! modification time (its creation time when that is unusable) as a local
 //! calendar day. Without the flag, `cluster` is unchanged, which the first test
 //! here pins together with the existing v122/v123/v124 suites.
@@ -227,7 +228,7 @@ fn v132_the_help_says_what_the_mode_does_and_that_the_default_is_unchanged() {
         "the help has to say the default is unchanged: {help}"
     );
     assert!(
-        help.contains("YYYY/MM/DD") && help.contains("undated"),
+        help.contains("YYYY-MM-DD") && help.contains("undated"),
         "the help has to say the folder shape and the fallback: {help}"
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -257,22 +258,22 @@ fn v132_a_preview_plans_the_folders_and_creates_and_journals_nothing() {
     // Each date folder as an absolute path, and each file's move.
     assert!(
         text.contains(&format!(
-            "2026/11/09 -> {}",
-            archive.join("2026/11/09").display()
+            "2026-11-09 -> {}",
+            archive.join("2026-11-09").display()
         )),
         "{text}"
     );
     assert!(
         text.contains(&format!(
             "create directory: {}",
-            archive.join("2026/11/09").display()
+            archive.join("2026-11-09").display()
         )),
         "{text}"
     );
     assert!(
         text.contains(&format!(
             "first-photo.png -> {}",
-            archive.join("2026/11/09/first-photo.png").display()
+            archive.join("2026-11-09/first-photo.png").display()
         )),
         "{text}"
     );
@@ -309,7 +310,7 @@ fn v132_two_previews_of_the_same_fixture_agree_exactly() {
     let second = run(&home, &args);
 
     assert!(first.status.success(), "stderr: {}", stderr_of(&first));
-    // Byte-identical plans: the two files of 2026/11/09 share one bucket and
+    // Byte-identical plans: the two files of 2026-11-09 share one bucket and
     // keep their order, and no folder name depends on time or randomness.
     assert_eq!(stdout_of(&first), stdout_of(&second));
     let json = json_of(&first);
@@ -319,12 +320,12 @@ fn v132_two_previews_of_the_same_fixture_agree_exactly() {
         .iter()
         .map(|group| group["date"].as_str().expect("date").to_string())
         .collect();
-    assert_eq!(labels, vec!["2026/11/09", "2026/11/10"]);
+    assert_eq!(labels, vec!["2026-11-09", "2026-11-10"]);
     let first_group = &json["cluster"]["groups"][0];
     assert_eq!(first_group["file_count"], 2, "{first_group}");
     assert_eq!(
         first_group["directory"].as_str().expect("directory"),
-        archive.join("2026/11/09").to_string_lossy()
+        archive.join("2026-11-09").to_string_lossy()
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -335,7 +336,7 @@ fn v132_an_existing_date_folder_is_reused_at_the_same_path() {
     let home = home_of(&root);
     let dir = fixture(&root);
     let archive = root.join("archive");
-    let existing = archive.join("2026/11/09");
+    let existing = archive.join("2026-11-09");
     std::fs::create_dir_all(&existing).expect("existing date folder");
     std::fs::write(existing.join("already-here.txt"), b"keep").expect("keep");
 
@@ -354,14 +355,14 @@ fn v132_an_existing_date_folder_is_reused_at_the_same_path() {
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     let json = json_of(&output);
 
-    // The same deterministic path - no `2026/11/09 (2)` sibling - and the
+    // The same deterministic path - no `2026-11-09 (2)` sibling - and the
     // folder is not announced as something to create.
     let group = json["cluster"]["groups"]
         .as_array()
         .expect("groups")
         .iter()
-        .find(|group| group["date"] == "2026/11/09")
-        .expect("the 2026/11/09 bucket");
+        .find(|group| group["date"] == "2026-11-09")
+        .expect("the 2026-11-09 bucket");
     assert_eq!(
         group["directory"].as_str().expect("directory"),
         existing.to_string_lossy()
@@ -373,11 +374,207 @@ fn v132_an_existing_date_folder_is_reused_at_the_same_path() {
         .map(|path| path.as_str().expect("path").to_string())
         .collect();
     assert!(
-        !create.iter().any(|path| path.ends_with("2026/11/09")),
+        !create.iter().any(|path| path.ends_with("2026-11-09")),
         "an existing date folder is reused: {create:?}"
     );
-    assert_eq!(entries(&archive), vec!["2026"], "no sibling was planned");
+    assert_eq!(
+        entries(&archive),
+        vec!["2026-11-09"],
+        "no sibling was planned"
+    );
     assert!(existing.join("already-here.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v132_a_day_is_one_folder_one_level_below_the_base() {
+    let root = sandbox("one-level");
+    let home = home_of(&root);
+    let dir = fixture(&root);
+    let archive = root.join("archive");
+    let path = dir.to_string_lossy().to_string();
+    let to = archive.to_string_lossy().to_string();
+    let args = [
+        "cluster",
+        path.as_str(),
+        "--by-date",
+        "--to",
+        to.as_str(),
+        "--format",
+        "json",
+    ];
+
+    let mut execute = args.to_vec();
+    execute.push("--execute");
+    let output = run(&home, &execute);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+
+    // Issue #61: one folder per day, directly below the base - not a
+    // `2026/11/09` subtree that turns one day into three levels.
+    assert_eq!(entries(&archive), vec!["2026-11-09", "2026-11-10"]);
+    assert!(archive.join("2026-11-09/first-photo.png").is_file());
+    assert!(archive.join("2026-11-09/second-photo.png").is_file());
+    assert!(archive.join("2026-11-10/note.md").is_file());
+
+    // The label, the folder and the planned destination are the same string on
+    // one level.
+    let json = json_of(&output);
+    let groups = json["cluster"]["groups"].as_array().expect("groups");
+    assert_eq!(groups.len(), 2, "{json}");
+    for group in groups {
+        let label = group["date"].as_str().expect("date");
+        let directory = PathBuf::from(group["directory"].as_str().expect("directory"));
+        assert_eq!(directory, archive.join(label), "{group}");
+        assert_eq!(
+            directory.parent(),
+            Some(archive.as_path()),
+            "a date folder is one level below the base: {group}"
+        );
+    }
+
+    // Running again over the same files reuses the same folders: no second
+    // folder for a day is created (no `2026-11-09 (2)`), and a taken name is
+    // refused rather than overwritten.
+    write_at(
+        &dir.join("first-photo.png"),
+        b"png-1",
+        at(2026, 11, 9, 9, 15),
+    );
+    write_at(
+        &dir.join("second-photo.png"),
+        b"png-2",
+        at(2026, 11, 9, 21, 45),
+    );
+    write_at(&dir.join("note.md"), b"note", at(2026, 11, 10, 12, 0));
+    let again = run(&home, &args);
+    assert!(again.status.success(), "stderr: {}", stderr_of(&again));
+    let json = json_of(&again);
+    for group in json["cluster"]["groups"].as_array().expect("groups") {
+        assert_eq!(
+            group["create_directories"]
+                .as_array()
+                .expect("create_directories")
+                .len(),
+            0,
+            "a second run would create a folder: {group}"
+        );
+        assert_eq!(
+            PathBuf::from(group["directory"].as_str().expect("directory")),
+            archive.join(group["date"].as_str().expect("date")),
+            "{group}"
+        );
+    }
+    assert_eq!(
+        entries(&archive),
+        vec!["2026-11-09", "2026-11-10"],
+        "a second run made a folder"
+    );
+    assert_eq!(
+        std::fs::read(archive.join("2026-11-09/first-photo.png")).expect("read"),
+        b"png-1",
+        "a preview overwrote the filed file"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v132_a_file_already_in_its_date_folder_is_not_moved() {
+    let root = sandbox("already-in-date-folder");
+    let home = home_of(&root);
+    let archive = root.join("archive");
+    // The scanned directory is the date folder itself, so every member is
+    // already where this mode would put it.
+    let day = archive.join("2026-11-09");
+    std::fs::create_dir_all(&day).expect("date folder");
+    write_at(&day.join("photo.png"), b"png", at(2026, 11, 9, 10, 0));
+    write_at(&day.join("note.md"), b"md", at(2026, 11, 9, 11, 0));
+    let path = day.to_string_lossy().to_string();
+    let to = archive.to_string_lossy().to_string();
+    let args = [
+        "cluster",
+        path.as_str(),
+        "--by-date",
+        "--to",
+        to.as_str(),
+        "--format",
+        "json",
+    ];
+
+    let output = run(&home, &args);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let json = json_of(&output);
+    assert!(
+        json["cluster"]["groups"]
+            .as_array()
+            .expect("groups")
+            .is_empty(),
+        "files inside the destination folder were planned again: {json}"
+    );
+    assert_eq!(
+        json["cluster"]["already_in_destination"]
+            .as_array()
+            .expect("already")
+            .len(),
+        2,
+        "{json}"
+    );
+
+    // An execute has nothing to do, says why, and touches neither the files nor
+    // the folder.
+    let mut execute = args.to_vec();
+    execute.push("--execute");
+    let execute = run(&home, &execute);
+    assert_eq!(
+        execute.status.code(),
+        Some(1),
+        "stdout: {}",
+        stdout_of(&execute)
+    );
+    assert!(
+        stderr_of(&execute).contains("already in the destination"),
+        "stderr: {}",
+        stderr_of(&execute)
+    );
+    assert_eq!(entries(&day), vec!["note.md", "photo.png"]);
+    assert_eq!(entries(&archive), vec!["2026-11-09"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v132_an_older_nested_date_tree_is_left_alone() {
+    let root = sandbox("old-nested-tree");
+    let home = home_of(&root);
+    let dir = fixture(&root);
+    let archive = root.join("archive");
+    // A tree an older release made: `2026/11/09`, three levels. This run only
+    // reads the folder it is scanning and creates `YYYY-MM-DD` folders, so the
+    // past result is not renamed, restructured or emptied (issue #61).
+    let old = archive.join("2026/11/09");
+    std::fs::create_dir_all(&old).expect("old tree");
+    write_at(&old.join("older.png"), b"old", at(2026, 11, 9, 10, 0));
+
+    let output = run(
+        &home,
+        &[
+            "cluster",
+            &dir.to_string_lossy(),
+            "--by-date",
+            "--to",
+            &archive.to_string_lossy(),
+            "--execute",
+        ],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+
+    // The old tree is exactly as it was ...
+    assert_eq!(std::fs::read(old.join("older.png")).expect("read"), b"old");
+    assert_eq!(entries(&old), vec!["older.png"]);
+    // ... and the new folder sits beside `2026`, not inside it.
+    assert_eq!(
+        entries(&archive),
+        vec!["2026", "2026-11-09", "2026-11-10"],
+        "the new folders are one level, beside the old tree"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -413,9 +610,9 @@ fn v132_execute_creates_moves_and_the_counts_match_what_happened() {
     for destination in &planned {
         assert!(Path::new(destination).is_file(), "{destination} is missing");
     }
-    assert!(archive.join("2026/11/09/first-photo.png").is_file());
-    assert!(archive.join("2026/11/09/second-photo.png").is_file());
-    assert!(archive.join("2026/11/10/note.md").is_file());
+    assert!(archive.join("2026-11-09/first-photo.png").is_file());
+    assert!(archive.join("2026-11-09/second-photo.png").is_file());
+    assert!(archive.join("2026-11-10/note.md").is_file());
     assert!(entries(&dir).is_empty(), "the flat folder is empty");
 
     // The counts are what happened: per group, the files on disk.
@@ -457,7 +654,7 @@ fn v132_a_collision_keeps_the_existing_bytes_and_the_rest_of_the_batch_runs() {
     // Two members of one date: one of them is already taken at the destination.
     write_at(&dir.join("taken.png"), b"mine", at(2026, 11, 9, 10, 0));
     write_at(&dir.join("free.png"), b"free", at(2026, 11, 9, 11, 0));
-    let date = archive.join("2026/11/09");
+    let date = archive.join("2026-11-09");
     std::fs::create_dir_all(&date).expect("date folder");
     std::fs::write(date.join("taken.png"), b"theirs").expect("taken");
 
@@ -528,8 +725,9 @@ fn v132_a_regular_file_where_a_date_folder_goes_is_refused() {
     let path = dir.to_string_lossy().to_string();
     let to = archive.to_string_lossy().to_string();
     std::fs::create_dir_all(&archive).expect("archive");
-    // `2026` has to be a folder for the plan to hold; a file is refused.
-    std::fs::write(archive.join("2026"), b"i am a file").expect("blocker");
+    // The one folder this day needs has to be a folder; a file in its place is
+    // refused instead of being replaced.
+    std::fs::write(archive.join("2026-11-09"), b"i am a file").expect("blocker");
     let before = entries(&dir);
 
     for extra in [vec![], vec!["--execute"]] {
@@ -549,13 +747,17 @@ fn v132_a_regular_file_where_a_date_folder_goes_is_refused() {
             stderr_of(&output)
         );
         assert_eq!(
-            std::fs::read(archive.join("2026")).expect("read"),
+            std::fs::read(archive.join("2026-11-09")).expect("read"),
             b"i am a file",
             "the blocking file was replaced"
         );
         assert_eq!(entries(&dir), before, "a refusal changes nothing");
     }
-    assert_eq!(entries(&archive), vec!["2026"], "nothing else was created");
+    assert_eq!(
+        entries(&archive),
+        vec!["2026-11-09"],
+        "nothing else was created"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -570,10 +772,10 @@ fn v132_undo_restores_the_moves_and_removes_only_the_created_empty_folders() {
     write_at(&dir.join("note.md"), b"note", at(2026, 11, 10, 10, 0));
     // Pre-existing: one folder the run reuses (with its own file) and one it
     // never touches.
-    let reused = archive.join("2026/11/09");
+    let reused = archive.join("2026-11-09");
     std::fs::create_dir_all(&reused).expect("reused");
     std::fs::write(reused.join("own.txt"), b"own").expect("own");
-    let unrelated = archive.join("2019/01/01");
+    let unrelated = archive.join("2019-01-01");
     std::fs::create_dir_all(&unrelated).expect("unrelated");
 
     let output = run(
@@ -594,7 +796,7 @@ fn v132_undo_restores_the_moves_and_removes_only_the_created_empty_folders() {
         .as_str()
         .expect("batch id")
         .to_string();
-    assert!(archive.join("2026/11/10/note.md").is_file());
+    assert!(archive.join("2026-11-10/note.md").is_file());
 
     let undo = run(&home, &["undo", "--batch", &batch]);
     assert!(undo.status.success(), "stderr: {}", stderr_of(&undo));
@@ -611,11 +813,11 @@ fn v132_undo_restores_the_moves_and_removes_only_the_created_empty_folders() {
     assert!(reused.is_dir(), "a pre-existing folder was removed");
     assert!(unrelated.is_dir(), "an unrelated folder was removed");
     assert!(
-        !archive.join("2026/11/10").exists(),
+        !archive.join("2026-11-10").exists(),
         "a created folder stayed"
     );
     assert!(
-        !archive.join("2026/11/10/note.md").exists(),
+        !archive.join("2026-11-10/note.md").exists(),
         "the moved file stayed"
     );
     let text = stdout_of(&undo);
@@ -663,18 +865,18 @@ fn v132_the_boundaries_land_in_the_documented_folders() {
     let json = json_of(&output);
 
     let mut expected = vec![
-        ("dec31.txt", "2026/12/31"),
-        ("jan1.txt", "2027/01/01"),
-        ("jan31.txt", "2027/01/31"),
-        ("feb1.txt", "2027/02/01"),
-        ("leap.txt", "2028/02/29"),
-        ("mar1.txt", "2028/03/01"),
-        ("feb28.txt", "2027/02/28"),
+        ("dec31.txt", "2026-12-31"),
+        ("jan1.txt", "2027-01-01"),
+        ("jan31.txt", "2027-01-31"),
+        ("feb1.txt", "2027-02-01"),
+        ("leap.txt", "2028-02-29"),
+        ("mar1.txt", "2028-03-01"),
+        ("feb28.txt", "2027-02-28"),
     ];
     if midnight.is_some() {
         // Two minutes apart, two folders: the boundary is the local day.
-        expected.push(("late.txt", "2026/12/31"));
-        expected.push(("early.txt", "2027/01/01"));
+        expected.push(("late.txt", "2026-12-31"));
+        expected.push(("early.txt", "2027-01-01"));
     }
     for (name, label) in expected {
         let destination = archive.join(label).join(name);
@@ -762,7 +964,7 @@ fn v132_a_file_without_a_usable_date_is_reported_as_undated_and_left_alone() {
     assert!(text.contains("left in place: no usable date"), "{text}");
     // Never dropped, never guessed.
     assert!(dir.join("no-date.bin").is_file(), "the undated file moved");
-    assert!(archive.join("2026/11/09/dated.txt").is_file());
+    assert!(archive.join("2026-11-09/dated.txt").is_file());
     assert!(!archive.join("undated").exists(), "an invented bucket");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -832,8 +1034,8 @@ fn v132_each_kind_files_under_its_own_standard_folder() {
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
 
     // Issue #27's roots, with the date tree below them (issue #50 decision 10).
-    assert!(home.join("Pictures/2026/11/09/photo.png").is_file());
-    assert!(home.join("Documents/2026/11/09/note.md").is_file());
+    assert!(home.join("Pictures/2026-11-09/photo.png").is_file());
+    assert!(home.join("Documents/2026-11-09/note.md").is_file());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -864,8 +1066,8 @@ fn v132_in_place_puts_the_tree_in_the_folder_and_a_second_run_refiles_nothing() 
         ],
     );
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    assert!(dir.join("2026/11/09/photo.png").is_file());
-    assert!(dir.join("2026/11/10/note.md").is_file());
+    assert!(dir.join("2026-11-09/photo.png").is_file());
+    assert!(dir.join("2026-11-10/note.md").is_file());
 
     // A second run finds the files inside the folder it would choose.
     let again = run(
@@ -894,7 +1096,7 @@ fn v132_in_place_puts_the_tree_in_the_folder_and_a_second_run_refiles_nothing() 
         .expect("already")
         .len();
     assert_eq!(placed, 2, "{json}");
-    assert!(dir.join("2026/11/09/photo.png").is_file());
+    assert!(dir.join("2026-11-09/photo.png").is_file());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -999,7 +1201,7 @@ fn v132_json_only_adds_keys_in_date_mode() {
     ] {
         assert!(group.get(key).is_some(), "missing {key}");
     }
-    assert_eq!(group["date"], "2026/11/09");
+    assert_eq!(group["date"], "2026-11-09");
     assert!(group["name"].is_null(), "a date folder is not model-named");
     let _ = std::fs::remove_dir_all(&root);
 }

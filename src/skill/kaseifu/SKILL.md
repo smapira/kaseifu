@@ -169,10 +169,11 @@ unrelated one-off files. `--name-source` picks where the names come from: `type`
 model when a key resolves, falling back to the type name with the reason).
 `--execute` moves the files as one journal batch; `undo --batch <id>` moves them
 back and removes the folders and parent levels kaseifu created. `--by-date` is
-opt-in and files by date instead: every file goes into `<base>/YYYY/MM/DD`, the
-date being its own modification time (its creation time when that is unusable)
-as a local calendar day, with `<base>` the standard folder for its kind, `--to`,
-or <dir> with `--in-place`. It creates the folders by definition (no
+opt-in and files by date instead: every file goes into `<base>/YYYY-MM-DD`, one
+folder per day one level below the base, the date being its own
+modification time (its creation time when that is unusable) as a local calendar
+day, with `<base>` the standard folder for its kind, `--to`, or <dir> with
+`--in-place`. It creates the folders by definition (no
 `--create-dir` needed), reuses an existing date folder instead of making a
 second one, never overwrites a taken name, and files a file with no usable date
 as `undated` and leaves it where it is (`now` is never used). `--by-type`,

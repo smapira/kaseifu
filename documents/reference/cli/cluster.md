@@ -22,7 +22,7 @@ type and name. It moves files; it never renames one.
 | Option | Value | Default | Meaning |
 |---|---|---|---|
 | `--create-dir` | flag | off | Build the named folders instead of filing only into directories that already exist. |
-| `--by-date` | flag | off | Third mode: file every member into `<base>/YYYY/MM/DD`. Implies folder creation. |
+| `--by-date` | flag | off | Third mode: file every member into `<base>/YYYY-MM-DD`, one folder per day, one level below the base. Implies folder creation. |
 | `--min <N>` | integer | `2` | Smallest group kept (creating mode). Smaller groups stay in place as `ungrouped`. |
 | `--max <N>` | integer | `20` | Largest group; a bigger type is split. |
 | `--by-type` | flag | off | Skip the token pass: one folder per kind. Needs `--create-dir`. |
@@ -60,7 +60,7 @@ folder is the extension and nothing else (`~/Pictures/png`, `~/Documents/html`).
 | `--create-dir` | `<kind root>/<extension>/<group name>`, or flat in the type folder when the group name is the type name |
 | `--to BASE` | the same, under `BASE` |
 | `--in-place` | the same, inside the scanned directory |
-| `--by-date` | `<base>/YYYY/MM/DD`, local calendar day |
+| `--by-date` | `<base>/YYYY-MM-DD`, local calendar day, one level |
 
 Every regular file with an extension is typed by that extension, whatever it is.
 A file with **no** extension has no type folder and goes flat into the kind root:
@@ -107,6 +107,9 @@ JSON (`--format json`) is one `cluster` object:
 
 `by_date`, `groups[].date` and `undated` are additive: a run without `--by-date`
 prints `false`, `null` and `[]`, and every other key keeps its meaning.
+`groups[].date` is the folder name (`2026-11-09`), so the text report's date
+label, the JSON `date` and the last element of `groups[].directory` are the
+same string.
 
 ## Exit codes
 
@@ -134,11 +137,15 @@ prints `false`, `null` and `[]`, and every other key keeps its meaning.
   (run `label` on files whose capture time matters), and a file with no usable
   date - unreadable metadata, or a `1970-01-01` timestamp, which is the "the
   clock was never set" sentinel - is left in place and reported as `undated`.
-  `--recursive` works as usual, and the date tree stays rooted at the base, so a
-  second run finds the files where it would put them and reports them as
-  `already in the destination`.
+  `--recursive` works as usual, and every date folder sits directly under the
+  base, so a second run over a tree it has already filed finds the files where
+  it would put them and reports them as `already in the destination`.
 - A file already in the folder it would be filed into is left where it is and
   reported as `already in the destination`.
+- A date folder an older release made as `2026/11/09` (three levels) is neither
+  renamed nor converted: this mode only creates and reuses `YYYY-MM-DD`
+  folders. Its files are filed like any other member, so they move only when
+  the scan reaches them (`--recursive`) and they have a usable date.
 - Membership is decided without a model: a file's type and the tokens of its
   name. With `--name-source auto` or `model` the model only chooses a folder
   name among deterministic candidates, and the type name is used when no key

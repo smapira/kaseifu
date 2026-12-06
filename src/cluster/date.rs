@@ -18,10 +18,12 @@
 //!   not belong to, and would make two runs of the same folder disagree. A file
 //!   with no usable date is [`UNDATED`] instead: reported, and left where it is.
 //! - **The calendar date is the local one**, taken from the stored instant when
-//!   the plan runs. A folder named `2026/11/09` has to mean the day the person
+//!   the plan runs. A folder named `2026-11-09` has to mean the day the person
 //!   remembers, which is their wall clock, not UTC.
-//! - **The folder is `YYYY/MM/DD`, zero-padded and nested**, so every listing
-//!   is chronological and a year or a month view is free.
+//! - **The folder is `YYYY-MM-DD`: one level, zero-padded and sortable.** One
+//!   day is one folder, so `find`, `rsync` and a photo app's date grouping all
+//!   see the day as a single name instead of a `2026/11/09` subtree three
+//!   levels deep (issue #61).
 //!
 //! The resolved value is [`Date`] - `rename`'s type - so both commands
 //! mean the same thing by "the file's date" and the report names the source
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The folder shape this mode builds (`--help` and the report say the same).
-pub const SHAPE: &str = "YYYY/MM/DD";
+pub const SHAPE: &str = "YYYY-MM-DD";
 
 /// The word the report uses for a file without a usable date, and the rule
 /// that goes with it: it stays where it is.
@@ -45,9 +47,9 @@ pub const UNDATED: &str = "undated";
 /// The earliest day a filesystem date is believed to name.
 ///
 /// `1970-01-01` is what an unset clock, an archive entry with no time and a
-/// broken copy all write. Filing a file under `1970/01/01` would be a guess
-/// dressed as a date, so any timestamp on or before that local day is treated
-/// as no date at all (issue #50, decision 4).
+/// broken copy all write. Filing a file under a `1970-01-01` folder would be a
+/// guess dressed as a date, so any timestamp on or before that local day is
+/// treated as no date at all (issue #50, decision 4).
 const FIRST_PLAUSIBLE_YEAR: i32 = 1970;
 
 /// The date of one file, or `None` when it has no usable one.
@@ -93,23 +95,21 @@ fn local_date(time: Option<SystemTime>, source: &'static str) -> Option<Date> {
     })
 }
 
-/// The bucket name of one date: `2026/11/09`, zero-padded and nested.
+/// The folder name of one date: `2026-11-09`, zero-padded and one level.
 ///
 /// It is the path *below* the base, so the same string is the report's label
 /// and the folder's relative path - there is no second spelling to keep in
-/// step.
+/// step, and the text report and `--format json` both print this one string.
 pub fn label(date: &Date) -> String {
-    format!("{:04}/{:02}/{:02}", date.year, date.month, date.day)
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
 }
 
-/// The date folder below `base` (`<base>/2026/11/09`).
+/// The date folder below `base` (`<base>/2026-11-09`).
 ///
-/// Joined level by level rather than as one string with separators, so the
-/// result is a real path on every platform the tool builds for.
+/// Built from [`label`] rather than by joining year, month and day, so the
+/// folder's name and the report's label cannot disagree (issue #61).
 pub fn directory(base: &Path, date: &Date) -> PathBuf {
-    base.join(format!("{:04}", date.year))
-        .join(format!("{:02}", date.month))
-        .join(format!("{:02}", date.day))
+    base.join(label(date))
 }
 
 #[cfg(test)]
@@ -143,7 +143,7 @@ mod tests {
 
         let date = resolve_from(Some(modified), Some(created)).expect("a date");
 
-        assert_eq!(label(&date), "2026/11/09");
+        assert_eq!(label(&date), "2026-11-09");
         assert_eq!(date.source, "modified");
     }
 
@@ -153,7 +153,7 @@ mod tests {
 
         let date = resolve_from(None, Some(created)).expect("a date");
 
-        assert_eq!(label(&date), "2026/11/09");
+        assert_eq!(label(&date), "2026-11-09");
         assert_eq!(date.source, "created");
     }
 
@@ -169,23 +169,23 @@ mod tests {
         assert!(resolve_from(Some(before_epoch), None).is_none());
         let created = instant(2026, 11, 9, 12, 0).expect("instant");
         let date = resolve_from(Some(before_epoch), Some(created)).expect("a date");
-        assert_eq!(label(&date), "2026/11/09");
+        assert_eq!(label(&date), "2026-11-09");
         assert_eq!(date.source, "created");
     }
 
     #[test]
     fn the_boundaries_each_land_in_their_own_day() {
         // Year: December 31 -> January 1.
-        assert_eq!(label(&on(2026, 12, 31, 12, 0)), "2026/12/31");
-        assert_eq!(label(&on(2027, 1, 1, 12, 0)), "2027/01/01");
+        assert_eq!(label(&on(2026, 12, 31, 12, 0)), "2026-12-31");
+        assert_eq!(label(&on(2027, 1, 1, 12, 0)), "2027-01-01");
         // Month: January 31 -> February 1 (February has no 30th).
-        assert_eq!(label(&on(2027, 1, 31, 12, 0)), "2027/01/31");
-        assert_eq!(label(&on(2027, 2, 1, 12, 0)), "2027/02/01");
+        assert_eq!(label(&on(2027, 1, 31, 12, 0)), "2027-01-31");
+        assert_eq!(label(&on(2027, 2, 1, 12, 0)), "2027-02-01");
         // Leap day: 2028 is a leap year, 2027 is not.
-        assert_eq!(label(&on(2028, 2, 29, 12, 0)), "2028/02/29");
-        assert_eq!(label(&on(2028, 3, 1, 12, 0)), "2028/03/01");
-        assert_eq!(label(&on(2027, 2, 28, 12, 0)), "2027/02/28");
-        assert_eq!(label(&on(2027, 3, 1, 12, 0)), "2027/03/01");
+        assert_eq!(label(&on(2028, 2, 29, 12, 0)), "2028-02-29");
+        assert_eq!(label(&on(2028, 3, 1, 12, 0)), "2028-03-01");
+        assert_eq!(label(&on(2027, 2, 28, 12, 0)), "2027-02-28");
+        assert_eq!(label(&on(2027, 3, 1, 12, 0)), "2027-03-01");
     }
 
     #[test]
@@ -202,8 +202,8 @@ mod tests {
         let last = resolve_from(Some(late), None).expect("a date");
         let first = resolve_from(Some(early), None).expect("a date");
 
-        assert_eq!(label(&last), "2026/12/31");
-        assert_eq!(label(&first), "2027/01/01");
+        assert_eq!(label(&last), "2026-12-31");
+        assert_eq!(label(&first), "2027-01-01");
         assert_eq!(
             early.duration_since(late).expect("later").as_secs() / 60,
             2,
@@ -221,17 +221,30 @@ mod tests {
         assert_ne!(label(&morning), label(&next));
         assert_eq!(
             directory(Path::new("/base"), &morning),
-            PathBuf::from("/base/2026/11/09")
+            PathBuf::from("/base/2026-11-09")
+        );
+    }
+
+    #[test]
+    fn a_day_is_one_folder_one_level_below_the_base() {
+        // Issue #61: the day is a single name, not a year/month/day subtree.
+        let date = on(2026, 11, 9, 12, 0);
+        let folder = directory(Path::new("/base"), &date);
+
+        assert_eq!(folder.parent(), Some(Path::new("/base")));
+        assert_eq!(
+            folder.file_name().and_then(|name| name.to_str()),
+            Some(label(&date).as_str())
         );
     }
 
     #[test]
     fn the_shape_and_the_path_levels_are_the_documented_ones() {
         let date = on(2026, 11, 9, 12, 0);
-        assert_eq!(SHAPE, "YYYY/MM/DD");
-        assert_eq!(label(&date), "2026/11/09");
+        assert_eq!(SHAPE, "YYYY-MM-DD");
+        assert_eq!(label(&date), "2026-11-09");
         // Zero padding is what keeps a listing chronological.
-        assert_eq!(label(&on(2026, 1, 5, 12, 0)), "2026/01/05");
+        assert_eq!(label(&on(2026, 1, 5, 12, 0)), "2026-01-05");
         assert_eq!(UNDATED, "undated");
     }
 }

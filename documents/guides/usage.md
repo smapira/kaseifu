@@ -134,8 +134,9 @@ script's argument means. Every created level is removed again by `undo --batch`.
 → [options](../reference/cli/cluster.md)
 
 Dates can be used instead of types (`cluster --by-date`), which files a folder's
-files into `YYYY/MM/DD` folders from each file's date and leaves undated files in
-place with a reason. → [options](../reference/cli/cluster.md)
+files into one `YYYY-MM-DD` folder per day, one level below the base, from each
+file's date and leaves undated files in place with a reason.
+→ [options](../reference/cli/cluster.md)
 
 ## Repository policy
 

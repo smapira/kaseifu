@@ -38,9 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cluster --by-date` files a folder's files into date folders (issue #50).**
   The mode is opt-in: without the flag, `cluster` is unchanged (same preview,
   JSON keys and meanings, destination choice, journal rows and exit code). With
-  it, every member goes into `<base>/YYYY/MM/DD`, where `<base>` follows the
-  existing rules (the OS standard folder for the file's kind, `--to <base>`, or
-  the scanned directory with `--in-place`) and the date is the file's own
+  it, every member goes into `<base>/YYYY-MM-DD` - one folder per day, one level
+  below the base (issue #61) - where `<base>` follows the existing rules (the OS
+  standard folder for the file's kind, `--to <base>`, or the scanned directory
+  with `--in-place`) and the date is the file's own
   modification time, its creation time when that is unusable, as a local
   calendar day. Nothing is model-named, so the same members and dates produce
   the same folders and the same order on every run; a file with no usable date
@@ -51,10 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule per file, refuses a regular file where a date folder has to go, and
   journals the run as one batch so `undo --batch <id>` restores the files and
   removes only the folders that run created and only while they are empty. A
-  directory level two folders of one run share (`<base>`, `<base>/2026/11`) is
-  now journaled once per run instead of once per folder, so `undo` never holds
-  a row for a directory it has already removed; the undo output and the files
-  are unchanged.
+  directory level that two groups of one run share (`<base>`, or `<base>/png`
+  in the type modes) is now journaled once per run instead of once per folder,
+  so `undo` never holds a row for a directory it has already removed; the undo
+  output and the files are unchanged.
   `--by-type`, `--min`, `--max`, `--include-folders` and
   `--name-source auto|model` do not apply and are refused instead of being
   ignored. The JSON gains `by_date`, `groups[].date` and `undated` (additive).

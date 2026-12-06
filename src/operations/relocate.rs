@@ -464,7 +464,7 @@ pub fn execute_batch_in(
 ///
 /// A level one batch already recorded is not recorded again: a run that files
 /// several destinations under one batch id (a `cluster` run) can share an
-/// ancestor between two groups (`<base>`, `<base>/2026/11`), and a second row
+/// ancestor between two groups (`<base>`, `<base>/png`), and a second row
 /// for the same directory would leave `undo --batch` with a row for a directory
 /// it has already removed.
 fn create_missing_directories(

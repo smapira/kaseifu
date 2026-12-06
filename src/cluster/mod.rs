@@ -27,12 +27,12 @@
 //! directories are discovered, reported and left alone, never moved.
 //!
 //! A third, opt-in mode groups by date instead (issue #50): `--by-date` files
-//! every member into `<base>/YYYY/MM/DD`, where the date is the file's own
+//! every member into `<base>/YYYY-MM-DD`, where the date is the file's own
 //! modification (then creation) time in local time and `<base>` follows the
-//! same `--to` / `--in-place` / kind-root rules. The folders are the mode's
-//! output, so it implies `--create-dir`; the date is decided by [`date`], never
-//! by a model, and the moves go through the same journaled batch as the other
-//! two modes.
+//! same `--to` / `--in-place` / kind-root rules. One day is one folder, one
+//! level below the base (issue #61). The folders are the mode's output, so it
+//! implies `--create-dir`; the date is decided by [`date`], never by a model,
+//! and the moves go through the same journaled batch as the other two modes.
 
 pub mod date;
 pub mod grouping;
@@ -145,7 +145,7 @@ pub struct PlannedGroup {
     /// directory that already exists (rules 2-3), the name is the type name
     /// itself (rule 5), or the run groups by date.
     pub name: Option<String>,
-    /// The date bucket this group files into (`2026/11/09`), for `--by-date`
+    /// The date bucket this group files into (`2026-11-09`), for `--by-date`
     /// (issue #50); `None` in the name-and-type modes. It is the label of the
     /// folder below the base, so it is also the folder's relative path.
     pub date: Option<String>,
@@ -483,8 +483,10 @@ fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Re
 /// Rules 6 (issue #50): file every member into its date folder.
 ///
 /// The date is the file's own ([`date::resolve`]) and the folder is
-/// `<base>/YYYY/MM/DD`, where `<base>` follows the same #27 rules as the other
-/// modes (`--to`, `--in-place`, otherwise the kind root of the member's kind).
+/// `<base>/YYYY-MM-DD` - one level, so a day stays one folder when the tree is
+/// carried to another machine - where `<base>` follows the same #27 rules as
+/// the other modes (`--to`, `--in-place`, otherwise the kind root of the
+/// member's kind).
 /// No model is asked anything: a date folder is named by a date, which is also
 /// why the same members and dates produce the same paths on every run.
 ///
@@ -492,15 +494,17 @@ fn plan_into_existing(destination: &DestinationBase, members: Vec<Member>) -> Re
 ///
 /// - a date for a file that has none: it goes to `undated` and stays where it is
 ///   (a guessed date is a wrong destination, and `now` would differ per run);
-/// - a second folder for a date: an existing `2026/11/09` is reused, never given
-///   a timestamped sibling;
+/// - a second folder for a date: an existing `2026-11-09` is reused, never given
+///   a timestamped sibling; the `2026/11/09` tree an older release made is not
+///   renamed or restructured into the new spelling - the run only creates and
+///   reuses `YYYY-MM-DD` folders (issue #61);
 /// - a split or a merge of a day: `--min`/`--max` are refused before this runs,
 ///   because a day is a fact and not a group the run decides.
 ///
 /// A member already inside its date folder is left alone and reported (#29's
 /// rule, asked about the date folder itself). That check applies to
 /// `--in-place` too, which is what stops a second `--recursive --in-place` run
-/// from planning `2026/11/09/a.png` into `2026/11/09` again.
+/// from planning `2026-11-09/a.png` into `2026-11-09` again.
 fn plan_by_date(
     root: &Path,
     destination: &DestinationBase,
