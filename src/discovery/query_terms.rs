@@ -13,12 +13,14 @@
 //! read keeps the query it had before this rule existed.
 //!
 //! The rule itself - markup and entity references removed, NFKC, full lowercase,
-//! tokens split on non-alphanumeric characters, English stopwords dropped before
-//! the cap, the 20 most frequent terms with ties broken by term order - is
-//! recorded in
-//! `documents/plans/dev/20261201b-discovery-body-term-normalization.md`. The
-//! benchmark imports these functions instead of keeping a copy, so the measured
-//! rule and the shipped rule cannot drift apart.
+//! the body split into Han, Hiragana, Katakana and Latin/digit runs, Hiragana-only
+//! runs dropped, English stopwords dropped before the cap, and the most frequent
+//! terms with ties broken by term order - is recorded in
+//! `documents/plans/dev/20261201b-discovery-body-term-normalization.md`, and the
+//! split and the CJK term cap were revised for non-alphabetic scripts in
+//! `documents/plans/dev/20261205c-non-ascii-proposal.md`. The benchmark imports
+//! these functions instead of keeping a copy, so the measured rule and the shipped
+//! rule cannot drift apart.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,13 +31,27 @@ use super::search_terms::{extract_terms, normalize_terms};
 use crate::models::file_context::NormalizedFileContext;
 use crate::repo_policy::extract_text;
 
-/// Number of distinct terms a body query carries (issue #51 D5).
+/// Number of distinct terms a body query carries when the body yields no Han or
+/// Katakana run (issue #51 D5).
 ///
 /// The #51 rule applies the cap after the stopword filter and never pads a
 /// shorter query. The older unsanitized body rule
 /// ([`crate::benchmark::systems::spotlight_query`]) uses the same limit, which
-/// keeps the two rules comparable on one input.
+/// keeps the two rules comparable on one input. A body that yields a Han or
+/// Katakana run uses [`CJK_BODY_QUERY_TERM_LIMIT`] instead.
 pub const BODY_QUERY_TERM_LIMIT: usize = 20;
+
+/// Number of distinct terms a body query carries when the body yields at least
+/// one Han or Katakana run (`documents/plans/dev/20261205c-non-ascii-proposal.md`
+/// R4).
+///
+/// `mdfind` ANDs the terms it is given, and the index segments each term again,
+/// so the term count - not the split - is what makes a query strict: on the
+/// measured four-document corpus a two-term query returned two files and a
+/// three-term query returned one. Han and Katakana terms stay whole (R2), so a
+/// CJK body yields few terms, and this cap keeps the query broad enough that the
+/// documents sharing most of its words survive the AND.
+pub const CJK_BODY_QUERY_TERM_LIMIT: usize = 3;
 
 /// Where one run's query terms came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,29 +124,49 @@ pub fn body_query_terms(path: &Path) -> Option<Vec<String>> {
     Some(sanitized_body_terms(&text))
 }
 
-/// The body-query rule issue #51 decided, and the product standard since the
-/// owner's 2026-12-02 decision.
+/// The body-query rule issue #51 decided, revised for non-alphabetic scripts in
+/// `documents/plans/dev/20261205c-non-ascii-proposal.md`, and the product
+/// standard since the owner's 2026-12-02 decision.
 ///
-/// A body with fewer than [`BODY_QUERY_TERM_LIMIT`] eligible terms yields a
-/// shorter query and nothing pads it; a body with none yields an empty one.
-/// This function states the rule only - whether an empty result falls back to
-/// the file name and metadata is [`query_terms`]'s decision.
+/// The body is split into Han, Hiragana, Katakana and Latin/digit runs (R1). Han,
+/// Katakana and Latin/digit runs are terms as they stand, never character
+/// bigrams, because Spotlight matches a word prefix only: `京都` inside
+/// `東京都` and `ーヒ` inside `コーヒー` do not match, while `東京` and `コー` do
+/// (R2). Hiragana-only runs are dropped (R3) because particles, auxiliaries and
+/// okurigana collect there; the cost is that a Hiragana-only content word
+/// (`かんたん`) is lost. A body that yields a Han or Katakana run carries at most
+/// [`CJK_BODY_QUERY_TERM_LIMIT`] terms, a body that does not carries up to
+/// [`BODY_QUERY_TERM_LIMIT`] (R4).
+///
+/// A body with fewer eligible terms than the cap yields a shorter query and
+/// nothing pads it; a body with none yields an empty one. This function states
+/// the rule only - whether an empty result falls back to the file name and
+/// metadata is [`query_terms`]'s decision.
 pub fn sanitized_body_terms(text: &str) -> Vec<String> {
-    let stripped = strip_markup(text);
+    let runs = body_runs(&strip_markup(text));
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-    for token in normalize_and_tokenize(&stripped) {
-        if is_english_stopword(&token) {
+    for (script, run) in &runs {
+        if !script.keeps_term() || is_english_stopword(run) {
             continue;
         }
-        *counts.entry(token).or_insert(0) += 1;
+        *counts.entry(run.clone()).or_insert(0) += 1;
     }
-    top_terms(counts)
+    let limit = if runs.iter().any(|(script, _)| script.is_cjk()) {
+        CJK_BODY_QUERY_TERM_LIMIT
+    } else {
+        BODY_QUERY_TERM_LIMIT
+    };
+    top_terms(counts, limit)
 }
 
 /// Term selection shared by the #51 rule and the older unsanitized body rule:
 /// count descending, then the term in `str` order (UTF-8 byte order, which is
-/// code point order for valid UTF-8), then the term cap.
-pub(crate) fn top_terms(counts: BTreeMap<String, u32>) -> Vec<String> {
+/// code point order for valid UTF-8), then `limit`.
+///
+/// The limit is an argument because it is the caller's rule: the #51 rule has two
+/// limits ([`BODY_QUERY_TERM_LIMIT`] and [`CJK_BODY_QUERY_TERM_LIMIT`]), the older
+/// unsanitized rule has one.
+pub(crate) fn top_terms(counts: BTreeMap<String, u32>, limit: usize) -> Vec<String> {
     let mut ranked: Vec<(u32, String)> = counts
         .into_iter()
         .map(|(term, count)| (count, term))
@@ -138,7 +174,7 @@ pub(crate) fn top_terms(counts: BTreeMap<String, u32>) -> Vec<String> {
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     ranked
         .into_iter()
-        .take(BODY_QUERY_TERM_LIMIT)
+        .take(limit)
         .map(|(_, term)| term)
         .collect()
 }
@@ -226,20 +262,102 @@ fn entity_span_end(chars: &[char], start: usize) -> Option<usize> {
     Some(cursor + 1)
 }
 
-/// NFKC (width, ligature and compatibility forms), then lowercase, then every
-/// character that is not alphanumeric is a separator.
+/// The script a body run is written in (R1).
+///
+/// Latin, digits and every other alphanumeric script share [`Self::Other`],
+/// because `report2026` is one token today and must stay one term: splitting
+/// letters from digits would change every ASCII body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunScript {
+    Han,
+    Hiragana,
+    Katakana,
+    /// Latin, digits, and every other alphanumeric script (Thai, Greek, ...).
+    Other,
+}
+
+impl RunScript {
+    /// The class of `c`, or `None` for a character that separates runs.
+    ///
+    /// The ranges are the main blocks: Han is CJK Unified Ideographs, Extension A,
+    /// the compatibility ideographs and the supplementary planes; Katakana also
+    /// covers the phonetic extensions. Half-width forms need no range because
+    /// NFKC has already folded them into the full-width ones.
+    fn of(c: char) -> Option<Self> {
+        match c as u32 {
+            0x3040..=0x309F => Some(Self::Hiragana),
+            0x30A0..=0x30FF | 0x31F0..=0x31FF => Some(Self::Katakana),
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => {
+                Some(Self::Han)
+            }
+            _ if c.is_alphanumeric() => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// Whether a run of this script can be a term. Hiragana collects particles,
+    /// auxiliaries and okurigana (`に`, `の`, `います`), so it cannot (R3).
+    fn keeps_term(self) -> bool {
+        !matches!(self, Self::Hiragana)
+    }
+
+    /// Whether this script makes the body a CJK body for the term cap (R4).
+    fn is_cjk(self) -> bool {
+        matches!(self, Self::Han | Self::Katakana)
+    }
+}
+
+/// Characters that cannot start a word, so they extend the run they follow: the
+/// prolonged sound mark (`コーヒー`, `らーめん`) and the ideographic iteration
+/// mark (`日々`).
+const RUN_JOINERS: [char; 2] = ['\u{30FC}', '\u{3005}'];
+
+/// Whether `term` is written in Han or Katakana: the scripts whose body terms
+/// are ORed in the query instead of ANDed (`similarity::build_search_query`).
+pub(crate) fn contains_cjk(term: &str) -> bool {
+    term.chars()
+        .any(|c| matches!(RunScript::of(c), Some(script) if script.is_cjk()))
+}
+
+/// NFKC (width, ligature and compatibility forms), lowercase, then the body split
+/// into runs at script boundaries (R1).
+///
+/// A run ends at a character of another class and at every character that is not
+/// alphanumeric. A [`RUN_JOINERS`] character joins the run it follows instead of
+/// starting one, and separates when there is no run to join, so a leading `ー`
+/// never becomes a term of its own.
 ///
 /// `unicode-normalization` is the only Unicode dependency available, so there is
-/// no case folding table and no word segmentation: `to_lowercase` is the full
-/// lowercase mapping (final sigma and `ß`/`ss` stay distinct) and a script
-/// without spaces stays one token. Both costs are recorded in the plan.
-fn normalize_and_tokenize(text: &str) -> Vec<String> {
+/// no case folding table (`to_lowercase` is the full lowercase mapping: final
+/// sigma and `ß`/`ss` stay distinct) and no word segmentation - this is a script
+/// split, not a word split. Both costs are recorded in the plan.
+fn body_runs(text: &str) -> Vec<(RunScript, String)> {
     let normalized: String = text.nfkc().collect::<String>().to_lowercase();
-    normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
+    let mut closed: Vec<(RunScript, String)> = Vec::new();
+    let mut open: Option<(RunScript, String)> = None;
+    for c in normalized.chars() {
+        if RUN_JOINERS.contains(&c) {
+            if let Some((_, run)) = open.as_mut() {
+                run.push(c);
+            }
+            continue;
+        }
+        let script = RunScript::of(c);
+        match open.take() {
+            Some((opened, mut run)) if Some(opened) == script => {
+                run.push(c);
+                open = Some((opened, run));
+            }
+            previous => {
+                if let Some(previous) = previous {
+                    closed.push(previous);
+                }
+                open = script.map(|script| (script, c.to_string()));
+            }
+        }
+    }
+    closed.extend(open);
+    closed
 }
 
 /// English function words dropped from a body query (issue #51).
@@ -757,7 +875,7 @@ mod tests {
                 &["ōsaka", "東京"],
             ),
             (
-                "a script without spaces stays one token",
+                "a Han run is one term, however long (no character bigrams)",
                 "東京都庁 東京都庁 東京",
                 &["東京都庁", "東京"],
             ),
@@ -769,6 +887,143 @@ mod tests {
                 "fixture: {name}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The split for non-alphabetic scripts (issue #55 follow-up)
+    // -----------------------------------------------------------------------
+
+    fn runs(parts: &[(RunScript, &str)]) -> Vec<(RunScript, String)> {
+        parts
+            .iter()
+            .map(|(script, run)| (*script, (*run).to_string()))
+            .collect()
+    }
+
+    /// The splitter, not the rule: runs, their scripts and the separators. A run
+    /// ends at another script and at every non-alphanumeric character; Latin and
+    /// digits share a class so an ASCII body tokenizes exactly as before.
+    #[test]
+    fn the_body_splits_at_script_boundaries() {
+        assert_eq!(
+            body_runs("東京都に住んでいます。Café2026 コーヒー 駅"),
+            runs(&[
+                (RunScript::Han, "東京都"),
+                (RunScript::Hiragana, "に"),
+                (RunScript::Han, "住"),
+                (RunScript::Hiragana, "んでいます"),
+                (RunScript::Other, "café2026"),
+                (RunScript::Katakana, "コーヒー"),
+                (RunScript::Han, "駅"),
+            ])
+        );
+    }
+
+    /// `ー` and `々` cannot start a word: they extend the run they follow, and a
+    /// leading `ー` separates instead of becoming a term of its own.
+    #[test]
+    fn the_prolonged_sound_mark_and_iteration_mark_join_their_run() {
+        assert_eq!(
+            body_runs("コーヒー"),
+            runs(&[(RunScript::Katakana, "コーヒー")])
+        );
+        assert_eq!(
+            body_runs("らーめん"),
+            runs(&[(RunScript::Hiragana, "らーめん")])
+        );
+        assert_eq!(body_runs("日々"), runs(&[(RunScript::Han, "日々")]));
+        assert_eq!(body_runs("ーコ"), runs(&[(RunScript::Katakana, "コ")]));
+    }
+
+    /// The worked examples of `documents/plans/dev/20261205c-non-ascii-proposal.md`
+    /// §5, term by term: the script split (R1), whole runs and never bigrams (R2),
+    /// Hiragana dropped (R3) and the CJK cap (R4).
+    ///
+    /// The first row is the plan's own sentence, but not the plan's expected
+    /// terms. R1-R3 also yield `住` and `通` there: each is a single-Han run in
+    /// front of its okurigana, exactly like `飲` of `飲みます` and `駅`, which the
+    /// plan requires. Dropping them would take a dictionary or a reading of
+    /// okurigana, both outside the plan's scope (§7), so this test pins what the
+    /// rule yields and the difference is recorded in the plan.
+    #[test]
+    fn the_worked_examples_of_the_non_ascii_rule() {
+        let cases: [(&str, &str, &[&str]); 7] = [
+            (
+                "a sentence splits into its runs, ties by code point",
+                "東京都に住んでいます。東京の会社に通っています。",
+                &["会社", "住", "東京"],
+            ),
+            (
+                "the #51 fixture keeps its two terms",
+                "東京都庁 東京都庁 東京",
+                &["東京都庁", "東京"],
+            ),
+            (
+                "the cap takes the first three, ties by code point",
+                "café ōsaka 東京ファイル",
+                &["café", "ōsaka", "ファイル"],
+            ),
+            ("a single Han character is a term", "駅", &["駅"]),
+            (
+                "a Han run of one character survives its okurigana",
+                "飲みます",
+                &["飲"],
+            ),
+            ("Hiragana only yields no term", "かんたん", &[]),
+            ("Hiragana particles yield no term", "にはのを", &[]),
+        ];
+        for (name, body, expected) in cases {
+            assert_eq!(
+                sanitized_body_terms(body),
+                expected.to_vec(),
+                "fixture: {name}"
+            );
+        }
+    }
+
+    /// An ASCII body yields exactly what it did before this rule: every
+    /// non-alphanumeric character separates, digits stay inside their run, and
+    /// the cap stays at [`BODY_QUERY_TERM_LIMIT`] because no run is CJK.
+    #[test]
+    fn an_ascii_body_keeps_its_terms_and_order() {
+        assert_eq!(
+            sanitized_body_terms("report2026 Report2026 - harbour.tide, harbour_tide"),
+            vec!["harbour", "report2026", "tide"],
+            "digits stay in their word, one term per given word"
+        );
+        assert_eq!(
+            sanitized_body_terms("harbour lantern tide beacon"),
+            vec!["beacon", "harbour", "lantern", "tide"],
+            "a Latin body keeps all four: the cap of 3 is a CJK rule"
+        );
+    }
+
+    /// R4: the cap is 3 once the body yields a Han or Katakana run, and the #51
+    /// ranking still decides which three - frequency first, then code point
+    /// order.
+    #[test]
+    fn a_cjk_body_caps_at_three_terms() {
+        assert_eq!(CJK_BODY_QUERY_TERM_LIMIT, 3);
+        assert_eq!(
+            sanitized_body_terms("漢字 東京 大阪 京都 名古屋"),
+            vec!["京都", "名古屋", "大阪"],
+            "five Han runs, three kept, ties by code point"
+        );
+        assert_eq!(
+            sanitized_body_terms("アルファ ベータ ガンマ デルタ"),
+            vec!["アルファ", "ガンマ", "デルタ"],
+            "Katakana alone makes a body a CJK body"
+        );
+        assert_eq!(
+            sanitized_body_terms("東京 東京 大阪 京都 名古屋 漢字"),
+            vec!["東京", "京都", "名古屋"],
+            "frequency first, then the code point order"
+        );
+        assert_eq!(
+            sanitized_body_terms("harbour lantern tide beacon コーヒー"),
+            vec!["beacon", "harbour", "lantern"],
+            "one Katakana run caps a Latin body too"
+        );
     }
 
     /// Issue #51: a body with no eligible term yields an empty query. Nothing

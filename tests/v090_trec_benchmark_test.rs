@@ -531,6 +531,7 @@ fn v090_opaque_names_leave_only_the_extension_score() {
         .collect();
     let files = kaseifu::discovery::find_similar_files_with(
         &terms,
+        kaseifu::discovery::QueryTermSource::NameAndMetadata,
         &normalized.target.filename,
         normalized.target.extension.as_deref(),
         &normalized.target.path,

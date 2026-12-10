@@ -263,10 +263,12 @@ pub enum Command {
         /// metadata only (the product default before the owner made the #51 body
         /// rule the standard), `body` the unsanitized body terms only (issue
         /// #47), `body-sanitized` the #51 body rule only (markup removed, NFKC +
-        /// lowercase, Unicode-aware tokens, English stopwords dropped), and
-        /// `metadata-sorted` / `metadata-word-filter` the metadata terms with
-        /// one rule changed (issue #47 V2 / V3). Nothing falls back when a body
-        /// rule is named. Rejected for every other system.
+        /// lowercase, runs cut at script boundaries with Hiragana-only runs
+        /// dropped, English stopwords dropped, at most 3 terms when the body has
+        /// Han or Katakana), and `metadata-sorted` / `metadata-word-filter` the
+        /// metadata terms with one rule changed (issue #47 V2 / V3). Nothing
+        /// falls back when a body rule is named. Rejected for every other
+        /// system.
         #[arg(long, value_name = "SOURCE")]
         discovery_terms: Option<String>,
 

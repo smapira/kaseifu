@@ -110,6 +110,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A body written in Han or Katakana ORs its terms instead of ANDing them (same
+  #55 follow-up).** `mdfind` ANDs the terms it is given, so the three-term rule
+  still returned almost nothing: measured on an isolated indexed APFS volume, it
+  retrieved no sibling document for either Japanese body (0 of 3), while the
+  same three terms, one `kMDItemTextContent == '<term>'` condition each and
+  ORed, retrieved all three and two of three. A bare `||` between words is not
+  an OR (`東京 || 会社` matched nothing); the attribute form is, and each
+  condition matches like the bare word it replaces. Only body terms take the OR
+  shape - file-name and metadata terms are searched across every field, so a
+  content predicate would narrow them by mistake - a term the query language
+  would misread keeps the whole query in the word form instead of being dropped,
+  and ASCII-only bodies are untouched, so the measured TREC comparison does not
+  move. The query source is now carried into the search
+  (`QueryTermSource`), which is how the builder knows a term came from a body.
+  `src/discovery/similarity.rs`, `src/discovery/query_terms.rs`,
+  `src/discovery/mod.rs`, `src/benchmark/systems.rs`,
+  `documents/reference/discovery.md`, `src/skill/kaseifu/SKILL.md`,
+  `.github/skills/kaseifu/SKILL.md`.
+
+- **A body written in Japanese is searched as whole script runs, capped at three
+  terms (issue #55 follow-up).** The #51 body rule split at non-alphanumeric
+  characters only, so a Japanese sentence became one long term; `mdfind` ANDs
+  the terms it is given and Spotlight segments each of them again, so such a
+  query matched almost nothing. The body is now cut at script boundaries (Han,
+  Hiragana, Katakana, Latin/digit), and Han, Katakana and Latin/digit runs are
+  used **whole**, never as character bigrams. The reason is measured on an
+  indexed APFS disk image: Spotlight matches word prefixes only, so a query that
+  starts mid-word never matched (`京都` inside `東京都`, `ーヒ` inside
+  `コーヒー`), while word prefixes did (`東京`, `コー`); an earlier bigram plan was
+  withdrawn for that reason. Hiragana-only runs are dropped, because particles,
+  auxiliaries and okurigana collect there (`に`, `の`, `います`) and match every
+  document; the documented cost is that a content word written only in Hiragana
+  (`かんたん`) is no longer searched. A body that yields a Han or Katakana run
+  carries at most **3** terms (`CJK_BODY_QUERY_TERM_LIMIT`), because the term
+  count, not the split, is what makes the AND strict: on the measured
+  four-document corpus a two-term query returned two files and a three-term query
+  one. (These bodies are ORed instead of ANDed now - see the entry above - and
+  the cap is what keeps that OR short.) A Latin/digit-only body keeps the
+  20-term limit (`BODY_QUERY_TERM_LIMIT`)
+  and its order, so an ASCII body produces exactly the terms it did before. The
+  ranking (frequency, then code point) and the English stopword list are
+  unchanged, and the policy path was not touched: `match_text_contains` is a
+  substring test over the path, not a tokenizer. `src/discovery/query_terms.rs`,
+  `src/discovery/mod.rs`, `src/benchmark/systems.rs`,
+  `documents/reference/discovery.md`,
+  `documents/plans/dev/20261201b-discovery-body-term-normalization.md`,
+  `documents/plans/dev/20261205c-non-ascii-proposal.md`,
+  `src/skill/kaseifu/SKILL.md`, `.github/skills/kaseifu/SKILL.md`.
+
 - **Discovery queries with the document's own body (issue #51, owner decision).**
   A run with no flag now builds its Spotlight query from the target document's
   own body when that body yields terms, and from the file name and metadata when

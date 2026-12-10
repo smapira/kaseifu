@@ -308,12 +308,12 @@ pub const KASEIFU_BODY_CONSTRAINT: &str = "this run sources kaseifu Discovery qu
 /// Information source recorded for the sanitized body variant (issue #51). Same
 /// search, same document score; the term rule is the product standard, but this
 /// variant runs it alone, without the product's file name and metadata fallback.
-pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery with the #51 sanitized document body terms only (markup and entities removed, NFKC + lowercase, Unicode-aware tokens, English stopwords dropped before the cap, top 20 by frequency with ties by term order; no fallback to file name or metadata terms) searched with the product Discovery search; body text read as UTF-8 with invalid bytes replaced; document score from file name and extension";
+pub const KASEIFU_BODY_SANITIZED_INFORMATION_SOURCE: &str = "kaseifu Discovery with the #51 sanitized document body terms only (markup and entities removed, NFKC + lowercase, runs cut at script boundaries with Hiragana-only runs dropped, English stopwords dropped before the cap, at most 3 terms when the body yields a Han or Katakana run and 20 otherwise, by frequency with ties by term order; no fallback to file name or metadata terms) searched with the product Discovery search; body text read as UTF-8 with invalid bytes replaced; document score from file name and extension";
 
 /// Constraint line for the sanitized body variant: the generic line describes
 /// the product term path, which is false here for the same reason as
 /// [`KASEIFU_BODY_CONSTRAINT`].
-pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body only (markup removed, English stopwords dropped), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
+pub const KASEIFU_BODY_SANITIZED_CONSTRAINT: &str = "this run sources kaseifu Discovery query terms from the sanitized document body only (markup removed, Hiragana-only runs and English stopwords dropped, at most 3 terms when the body has Han or Katakana), while its document score still uses file name and extension; a hit is therefore not a body-only ranking result";
 
 /// Information source recorded for the metadata-only variant.
 ///
@@ -426,10 +426,21 @@ where
     if term_source.is_some_and(DiscoveryTermSource::uses_body) && terms.is_empty() {
         return Ok(Prediction::default());
     }
+    // The query shape depends on where the terms came from (a CJK body ORs its
+    // content predicates), so a pinned variant states its source the same way
+    // the product path does.
+    let query_source = observed_source.unwrap_or_else(|| {
+        if term_source.is_some_and(DiscoveryTermSource::uses_body) {
+            QueryTermSource::Body
+        } else {
+            QueryTermSource::NameAndMetadata
+        }
+    });
     // The hit window is enforced inside `find_similar_files_with` through the
     // search closure's limit (the product passes MAX_SPOTLIGHT_HITS there).
     let files = crate::discovery::find_similar_files_with(
         &terms,
+        query_source,
         &normalized.target.filename,
         normalized.target.extension.as_deref(),
         &normalized.target.path,
@@ -1298,15 +1309,16 @@ pub const SPOTLIGHT_SEARCH_HITS: usize = 10_000;
 /// Deterministic body query: top token counts, ties alphabetical.
 ///
 /// This is the unsanitized body rule (issue #47 V1), kept as its own benchmark
-/// variant. The term selection and the cap come from the product
-/// (`crate::discovery::top_terms`), which the #51 rule uses too, so the two
-/// body rules differ only in how they tokenize.
+/// variant. The term selection and the order come from the product
+/// (`crate::discovery::top_terms`), which the #51 rule uses too, so the two body
+/// rules differ only in how they tokenize and in the cap the #51 rule adds for a
+/// body written in Han or Katakana. This variant keeps the 20-term limit.
 pub fn spotlight_query(text: &str) -> String {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for token in tokenize(text) {
         *counts.entry(token).or_insert(0) += 1;
     }
-    crate::discovery::top_terms(counts).join(" ")
+    crate::discovery::top_terms(counts, crate::discovery::BODY_QUERY_TERM_LIMIT).join(" ")
 }
 
 /// Standalone Spotlight: search with deterministic body terms, map the

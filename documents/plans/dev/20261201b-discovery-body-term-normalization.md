@@ -14,6 +14,34 @@
 - 比較実行は **guest（`spotlight-test`）のみ**で行う。このワークスペースには
   guest も Spotlight 索引も無いため、比較は **blocked** として記録する（§7）。
 
+## 改訂（2026-12-10）: 分割と語数上限
+
+D3 の分割と D5 の上限は、非アスキー本文のために
+[`20261205c-non-ascii-proposal.md`](20261205c-non-ascii-proposal.md) の R1〜R4 で
+置き換えた。**正本はこの改訂と 20261205c §4** であり、下の D3・D5 はその範囲で
+過去の決定として読む。
+
+- **分割（R1・D3 の 4 を置き換え）**: 本文を文字種（Han / Hiragana / Katakana /
+  その他英数字）の連続に切る。NFKC・小文字化は D3 のまま。英数字は 1 クラスなので
+  ASCII 本文の語は変わらない。`ー` と `々` は前の run を延ばす。
+- **run はそのまま 1 語（R2）**: 文字バイグラムにしない。実測で Spotlight は語の
+  先頭からの接頭辞しか一致せず（`東京都` に対する `京都`、`コーヒー` に対する
+  `ーヒ` は不一致）、バイグラム案は撤回した。
+- **Hiragana だけの run は落とす（R3）**: 助詞・助動詞・送り仮名が集まるため。
+  代償として、かなだけの内容語（`かんたん`）は語にならない。
+- **上限（R4・D5 を置き換え）**: Han または Katakana の run を含む本文は **3 語**、
+  含まない本文は従来どおり **20 語**。並び順は D4 のまま（回数降順 → コードポイント
+  順）。`mdfind` が語を AND するため、厳しさを決めるのは分割ではなく語数である
+  （実測: 4 文書のコーパスで 2 語 → 2 件、3 語 → 1 件、バイグラム 7 語 → 0 件）。
+- 実装は `src/discovery/query_terms.rs` の `body_runs` と `CJK_BODY_QUERY_TERM_LIMIT`。
+  `top_terms` は上限を引数で受け取る（旧来の未サニタイズ規則は 20 語のまま）。
+- **受け入れ基準の 1 行**: 20261205c §5 は本文
+  `東京都に住んでいます。東京の会社に通っています。` の語を `会社`, `東京`,
+  `東京都` と書いていたが、R1〜R3 では `住` と `通` も語になる（各 1 回の Han 1 文字
+  で、`飲みます` の `飲`・`駅` と同じ形）。2026-12-10 の決定で規則の出力
+  `会社`, `住`, `東京` を正とし、20261205c §5 をその内容に直した。理由と代替案は
+  20261205c §9。
+
 ## 0. 決定記録（2026-12-02、owner 指示）: 本文語規則は製品標準
 
 - issue #51 が決めた本文語規則（§3）は、**製品の Discovery の標準**とする。owner
@@ -134,6 +162,9 @@ import する（`src/benchmark/systems.rs` の `discovery_body_sanitized_terms`�
 
 ### D3. Unicode のトークン化と正規化
 
+> **2026-12-10 改訂**: 下の決定のうち 4（区切りでの分割）は、文字種の境界で切る
+> 規則に置き換えた。冒頭の「改訂（2026-12-10）」と 20261205c §4 R1〜R3 を読む。
+
 **決定**: 次の順で処理する。
 
 1. マークアップ除去（D1）
@@ -194,6 +225,10 @@ import する（`src/benchmark/systems.rs` の `discovery_body_sanitized_terms`�
 
 ### D5. 20 語の上限とクエリの順序
 
+> **2026-12-10 改訂**: 上限は本文が Han または Katakana の run を含むとき **3 語**に
+> なる。下の 20 語はそれを含まない本文（と旧来の未サニタイズ規則）の上限として
+> 読む。並び順の決定は変わらない。
+
 **決定**: 上限は **20 語**（製品側の `BODY_QUERY_TERM_LIMIT`。実装移行前は
 benchmark の `SPOTLIGHT_QUERY_TERMS` で、値は同じ）。クエリの語順
 は**選択順そのもの**（頻度降順 → 語の昇順）で、1 個の空白で連結する。
@@ -232,7 +267,7 @@ benchmark の `SPOTLIGHT_QUERY_TERMS` で、値は同じ）。クエリの語順
 
 | 場所 | 内容 |
 |---|---|
-| `src/discovery/query_terms.rs` | **規則の本体と製品の語源選択**（2026-12-02 以降）。`sanitized_body_terms`（#51 の規則）、`strip_markup`、`normalize_and_tokenize`、`ENGLISH_STOPWORDS`、`top_terms`（`body` と共通の選択・順序）、`body_query_terms`（`extract_text` の拒否は `None`）、`query_terms`（本文優先＋ファイル名・メタデータのフォールバック、`QueryTermSource`）|
+| `src/discovery/query_terms.rs` | **規則の本体と製品の語源選択**（2026-12-02 以降）。`sanitized_body_terms`（#51 の規則）、`strip_markup`、`body_runs`（2026-12-10 改訂: 文字種の境界で分割し、run と文字種を返す）、`ENGLISH_STOPWORDS`、`top_terms`（`body` と共通の選択・順序。上限は引数）、`body_query_terms`（`extract_text` の拒否は `None`）、`query_terms`（本文優先＋ファイル名・メタデータのフォールバック、`QueryTermSource`）|
 | `src/discovery/mod.rs` | `discover_with_outcome_and_shape` が `query_terms` を使う。ログは語源と語数だけで、語は出さない（本文経路のため）|
 | `src/discovery/similarity.rs` | mdfind クエリのログを語数に変更（本文語を出さない）|
 | `src/benchmark/systems.rs` | `DiscoveryTermSource::{Metadata, MetadataSorted, MetadataWordFilter, Body, BodySanitized}`（フラグ無しは製品経路）、`KASEIFU_*_INFORMATION_SOURCE` / `KASEIFU_*_CONSTRAINT`、`discovery_body_sanitized_terms`（製品の `sanitized_body_terms` を import）、`spotlight_query`（`body` 用。選択と上限は製品の `top_terms`）|
@@ -274,7 +309,7 @@ benchmark の `SPOTLIGHT_QUERY_TERMS` で、値は同じ）。クエリの語順
 | 9 | `café café naïve` | `café naïve` | アクセントを落とさない。非 ASCII 語を残す |
 | 10 | `Ｆｕｌｌ ﬁle ﬁle Ｆｕｌｌ` | `file full` | NFKC が全角と合字を畳む |
 | 11 | `東京 東京 Ōsaka ōsaka` | `ōsaka 東京` | 小文字化。同数はコードポイント順（`ō` < `東`） |
-| 12 | `東京都庁 東京都庁 東京` | `東京都庁 東京` | 空白なしスクリプトは 1 トークン（分割しない） |
+| 12 | `東京都庁 東京都庁 東京` | `東京都庁 東京` | Han の run はそのまま 1 語（文字バイグラムにしない。2026-12-10 改訂）|
 
 ### 6.3 適格な語が無い本文
 
@@ -288,7 +323,15 @@ benchmark の `SPOTLIGHT_QUERY_TERMS` で、値は同じ）。クエリの語順
 | `lantern lantern tide harbour` | `lantern harbour tide`（3 語） | 20 語未満はそのまま。埋めない |
 | 24 語を 1 回ずつ（`alpha beta … omega`） | 昇順の先頭 20 語（`alpha beta chi delta epsilon eta gamma iota kappa lambda mu nu omega omicron phi pi psi rho sigma tau`） | 20 語で打ち切る。同数は語順 |
 
-### 6.5 ファイル経由（`<TEXT>` 抽出との結合）
+### 6.5 非アスキー本文の分割（2026-12-10 追加）
+
+受け入れ基準とフィクスチャは
+[`20261205c-non-ascii-proposal.md`](20261205c-non-ascii-proposal.md) §5。テストは
+`src/discovery/query_terms.rs` の `the_body_splits_at_script_boundaries`（分割器）、
+`the_worked_examples_of_the_non_ascii_rule`（受け入れ基準）、`a_cjk_body_caps_at_three_terms`
+（3 語の上限）と `an_ascii_body_keeps_its_terms_and_order`（ASCII が変わらないこと）。
+
+### 6.6 ファイル経由（`<TEXT>` 抽出との結合）
 
 `<DOC>\n<DOCNO>DOCNO-9</DOCNO>\n<TEXT>\n<HEADLINE>lantern tide</HEADLINE>\n<P>the harbour lantern the</P>\n</TEXT>\n</DOC>\n`
 → `lantern harbour tide`。`docno` / `headline` / `the` / ファイル名の語は入らな
@@ -449,7 +492,7 @@ missing/size/digest/mtime/filename の不一致 0、extra 0 だった。
 | 3 | 製品既定はファイル名・メタデータ語のまま | **2026-12-02 に owner 指示で撤回**。製品既定は本文優先＋フォールバック（§0） |
 | 4 | 句読点・`<TEXT>` 内タグ・一般語・非 ASCII・混在スクリプトの期待語と順序をテストで固定 | **満たす**（§6.1、§6.2。テストは製品側の `src/discovery/query_terms.rs` に移した） |
 | 5 | 同じ入力 2 回で同じ語・同じ順序、20 語を超えない | **満たす**（各フィクスチャで 2 回呼び比較、上限テスト） |
-| 6 | 20 語未満のときの挙動がテストされ、ファイル名/メタデータ語にフォールバックしない | **満たす**（§6.3、§6.4、§6.5。空本文は検索を呼ばず `Prediction::default()`）。ただし製品経路は本文が語を返さないときだけフォールバックする（§0） |
+| 6 | 20 語未満のときの挙動がテストされ、ファイル名/メタデータ語にフォールバックしない | **満たす**（§6.3、§6.4、§6.6。空本文は検索を呼ばず `Prediction::default()`）。ただし製品経路は本文が語を返さないときだけフォールバックする（§0） |
 | 7 | 3 変種を同じ凍結サブセット・同じ入力 ID・コーパス・索引・seed・候補上限・ランキングで比較し、語規則だけが違う | **満たす（2026-12-02 測定）**（§7.4、追加の 100 入力/B〜D は §7.6。設定は §7.2 のまま） |
 | 8 | 候補凍結後に qrels を読み、採点だけに使う | **満たす（2026-12-02 測定）**（run は候補リストを凍結してから採点する。語の選択・調整には使っていない） |
 | 9 | 集約指標と明示的な分母で報告し、doc ID・本文・qrels 行・候補リスト・payload・資格情報・私的パスを出さない | **満たす（2026-12-02 測定）**（§7.4 と §7.6 は集約値と分母のみ。個別文書は出していない） |

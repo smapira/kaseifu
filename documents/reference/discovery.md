@@ -61,13 +61,43 @@ Applied to the text `repo_policy::extract_text` returns:
 | 2. Entities | An entity-shaped span (`&`, two to ten ASCII alphanumerics or `#`, then `;`) is removed. |
 | 3. Replacement | Every removed span becomes **one space**, so a tag between two words can never join them. |
 | 4. Normalization | NFKC, then full Unicode lowercase (`to_lowercase`, so final sigma and `ß`/`ss` stay distinct). |
-| 5. Tokens | Split on every non-alphanumeric character; empty tokens dropped. Non-ASCII words survive because the test is `char::is_alphanumeric`. A script written without spaces stays one token. |
-| 6. Stopwords | English function words dropped **before** the cap. The list is 129 sorted lowercase entries; a test pins both properties so an edit cannot silently stop matching. |
-| 7. Cap | The 20 most frequent remaining terms, ties broken by the term in byte order (code point order for UTF-8). A shorter list is never padded. |
+| 5. Runs | Cut at every non-alphanumeric character **and** at every change of script: Han, Hiragana, Katakana, and the rest (Latin, digits and any other alphanumeric script share one class, so `report2026` stays one term). `ー` and `々` cannot start a word and extend the run they follow (`コーヒー`, `日々`); with no run to extend they separate. |
+| 6. Hiragana | Hiragana-only runs are **dropped**. Particles, auxiliaries and okurigana collect there (`に`, `の`, `います`) and match every document; the cost is that a Hiragana-only content word (`かんたん`) is lost. A run with Han in it keeps its Han part (`飲みます` keeps `飲`). |
+| 7. Stopwords | English function words dropped **before** the cap. The list is 129 sorted lowercase entries; a test pins both properties so an edit cannot silently stop matching. |
+| 8. Cap | At most **3** terms when the body yielded a Han or Katakana run, at most **20** otherwise. Frequency descending, ties broken by the term in byte order (code point order for UTF-8). A shorter list is never padded. |
+
+Han, Katakana and Latin terms are used **whole**: never character bigrams, and
+never a word segmentation. The reason is measured, not stylistic:
+
+- Spotlight indexes words and matches **word prefixes only**. `東京` matches a
+  body containing `東京都`, but `京都` does not; `コー` matches `コーヒー`, but
+  `ーヒ` does not. A bigram that starts mid-word can never match, which is why an
+  earlier bigram plan was withdrawn.
+- It ANDs the space-separated terms, and it segments each of them again, so the
+  **term count** is what makes a query strict. On a four-document corpus a
+  two-term query returned two files, a three-term query returned one, and a
+  seven-term bigram query returned none. That is why a non-alphabetic body is
+  capped at three.
+- A bare `||` is not an OR here (`東京 || 会社` matched nothing), but ORing one
+  `kMDItemTextContent == '<term>'` condition per term is: on the same corpus the
+  three ANDed terms returned no sibling document (0 of 3) and the same three
+  terms ORed returned all three and two of three. A body written in Han or
+  Katakana therefore uses the OR form; ASCII-only bodies keep the word query.
+
+The measurements and the decision record are in
+`../plans/dev/20261205c-non-ascii-proposal.md`; the rule they revise is
+`../plans/dev/20261201b-discovery-body-term-normalization.md`.
 
 There is no case folding table and no word segmentation (the only Unicode
 dependency available is `unicode-normalization`); both costs are recorded in the
-decision record `../plans/dev/20261201b-discovery-body-term-normalization.md`.
+decision record. Scripts that mark no word boundary are therefore not matched
+reliably at all: Thai is indexed as one word and the query side splits it, so a
+body containing `ภาษาไทย` does not match its own text. Thai stays outside the
+rule (that plan's R5).
+
+The **policy** path is not affected: `match_text_contains` is a substring test
+over the path, not a tokenizer, so `repo_policy::extract_text` and the policy
+match are unchanged.
 
 ### The reader (`repo_policy::extract_text`)
 
@@ -108,7 +138,8 @@ exists to remove that non-determinism; the product path does not call it.
 
 | Target | `mdfind` query |
 |---|---|
-| Any file | The terms joined by spaces (AND semantics), searched within the scope. |
+| A file whose terms are not body terms, or whose body is ASCII only | The terms joined by spaces (AND semantics), searched within the scope. |
+| A body written in Han or Katakana | One `kMDItemTextContent == '<term>'` condition per term, ORed, within the scope. |
 | An image (`.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.hif`, `.tif`, `.tiff`, `.webp`) | `kMDItemContentTypeTree == 'public.image'` AND one `kMDItemFSName == '*term*'c` condition per usable term, ORed together |
 
 The image row's conditions are built only from terms that occur in the file's own
@@ -121,6 +152,16 @@ that mixes bare words with attributes (`Failed to create query`). The name-based
 form applies the image scope inside Spotlight, because a Rust-side filter would
 only ever see the truncated hit list. When no query-safe name term exists, the
 image falls back to the plain word query.
+
+The Han/Katakana body row exists because the AND form asks for every term at
+once: on the measured corpus it returned no sibling document for either Japanese
+body (0 of 3), while the same terms ORed returned all three and two of three
+(`../plans/dev/20261205c-non-ascii-proposal.md` §10). Each condition matches like
+the bare word it replaces. Only body terms take this shape - name and metadata
+terms are searched across all fields, so a content predicate would narrow them
+by mistake - and a term the query language would misread (anything outside
+letters, digits and `. - _ @ # +`) keeps the whole query in the word form rather
+than being dropped.
 
 A hit is dropped when its parent directory is one a person could not have picked
 (system tree, app bundle, Library tree, cache or temporary area, hidden name,
@@ -199,7 +240,7 @@ a `destination already exists`.
 |---|---|
 | Raw Spotlight hits fetched and scored | 10,000 (`mdfind` has no result limit; truncating before ranking made the result depend on hit order) |
 | Candidate destinations returned | 50, after ranking (this is what bounds the Jev payload and the `discover` listing) |
-| Body query terms | 20 |
+| Body query terms | 20, or 3 when the body contains a Han or Katakana run |
 | Body text read | 1 MiB, plain text and Markdown only |
 | Search scope | `--roots`, else the configured roots, else the home directory |
 

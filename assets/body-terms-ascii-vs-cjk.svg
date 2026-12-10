@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="520" viewBox="0 0 920 520" role="img" aria-labelledby="chartTitle chartDesc">
+  <title id="chartTitle">Body-term queries: sibling documents retrieved, ASCII against Japanese</title>
+  <desc id="chartDesc">Sibling documents retrieved out of three, for one ASCII body and two Japanese bodies, under three query shapes. Old rule: whole runs split only at non-alphanumeric characters, ANDed. New terms AND: script runs with Hiragana dropped and at most three terms, ANDed. New terms OR: the same terms as kMDItemTextContent equality conditions joined by ||, which is what ships for a Han or Katakana body. ASCII body: 1, 1 and 2 siblings. Japanese body A: 0, 0 and 3. Japanese body B: 0, 0 and 2.</desc>
+  <rect width="920" height="520" fill="#ffffff"/>
+  <text x="32" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="700" fill="#10232e">Body-term queries: sibling documents retrieved</text>
+  <text x="32" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#55636d">Symmetric corpus: one target and three siblings per body · siblings retrieved out of 3 · higher is better</text>
+  <text x="32" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#55636d">Spotlight index on an isolated APFS volume · hand-written bodies · sibling recall, not Hit@1</text>
+  <line x1="96" y1="408.0" x2="888" y2="408.0" stroke="#e1e7eb" stroke-width="1"/>
+  <text x="84" y="412.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">0</text>
+  <line x1="96" y1="316.0" x2="888" y2="316.0" stroke="#e1e7eb" stroke-width="1"/>
+  <text x="84" y="320.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">1</text>
+  <line x1="96" y1="224.0" x2="888" y2="224.0" stroke="#e1e7eb" stroke-width="1"/>
+  <text x="84" y="228.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">2</text>
+  <line x1="96" y1="132.0" x2="888" y2="132.0" stroke="#e1e7eb" stroke-width="1"/>
+  <text x="84" y="136.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">3</text>
+  <line x1="96" y1="408" x2="888" y2="408" stroke="#9aa7ae" stroke-width="1"/>
+  <rect x="126.0" y="316.0" width="56" height="92.0" fill="#b9c4cb" rx="2"/>
+  <text x="154.0" y="308.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#10232e">1</text>
+  <rect x="200.0" y="316.0" width="56" height="92.0" fill="#6f8794" rx="2"/>
+  <text x="228.0" y="308.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#10232e">1</text>
+  <rect x="274.0" y="224.0" width="56" height="184.0" fill="#1f6f8b" rx="2"/>
+  <text x="302.0" y="216.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#10232e">2</text>
+  <text x="228.0" y="434.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#10232e">ASCII body</text>
+  <text x="418.0" y="400.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#b23b3b">0</text>
+  <text x="492.0" y="400.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#b23b3b">0</text>
+  <rect x="538.0" y="132.0" width="56" height="276.0" fill="#1f6f8b" rx="2"/>
+  <text x="566.0" y="124.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#10232e">3</text>
+  <text x="492.0" y="434.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#10232e">Japanese body A</text>
+  <text x="682.0" y="400.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#b23b3b">0</text>
+  <text x="756.0" y="400.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#b23b3b">0</text>
+  <rect x="802.0" y="224.0" width="56" height="184.0" fill="#1f6f8b" rx="2"/>
+  <text x="830.0" y="216.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="700" fill="#10232e">2</text>
+  <text x="756.0" y="434.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#10232e">Japanese body B</text>
+  <rect x="96" y="474" width="14" height="14" fill="#b9c4cb" rx="2"/>
+  <text x="118" y="485" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#10232e">Old rule (AND)</text>
+  <rect x="257.6" y="474" width="14" height="14" fill="#6f8794" rx="2"/>
+  <text x="279.6" y="485" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#10232e">New terms, AND</text>
+  <rect x="419.20000000000005" y="474" width="14" height="14" fill="#1f6f8b" rx="2"/>
+  <text x="441.20000000000005" y="485" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="13" fill="#10232e">New terms, OR (shipped)</text>
+  <text x="32" y="502" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">The AND shapes retrieve no sibling for either Japanese body; OR retrieves all three for A and two for B, and is what ships.</text>
+  <text x="32" y="518" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#55636d">ASCII siblings: 1 with both AND shapes, 2 with OR. ASCII-only bodies keep the AND word query.</text>
+</svg>

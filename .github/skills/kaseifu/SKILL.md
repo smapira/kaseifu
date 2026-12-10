@@ -43,12 +43,19 @@ decision is inspectable before it happens, and the move is reversible after.
    line.
 6. Discovery can use the target's text to form a local Spotlight query: it reads
    strict UTF-8 `.txt`, `.md` or `.markdown` files up to 1 MiB, normalizes the
-   body and selects up to 20 terms; a refused or empty body falls back to the
-   file name and metadata. Unicode alphanumeric terms are retained, but scripts
-   without spaces are not segmented, so do not claim useful results for text
-   whose word boundaries are not marked by spaces. The TREC evaluation is
-   English-only and does not validate those cases. This query rule is separate
-   from the classifier's input to Jev.
+   body and selects at most 3 terms when the body contains a Han or Katakana run
+   (20 otherwise); a refused or empty body falls back to the file name and
+   metadata. The body is cut at script boundaries and Han, Katakana and
+   Latin/digit runs are used whole - never as character pairs, because Spotlight
+   matches word prefixes only and a pair that starts mid-word cannot match. Such
+   a body is searched with one ORed `kMDItemTextContent` condition per term,
+   because the AND form returned no sibling document in measurement; ASCII-only
+   bodies keep the AND word query. Hiragana-only runs are dropped, so a content
+   word written only in Hiragana is
+   not searched, and scripts whose word boundaries are not marked by spaces are
+   not segmented at all, so do not claim useful results for them (Thai text does
+   not match). The TREC evaluation is English-only and does not validate those
+   cases. This query rule is separate from the classifier's input to Jev.
 
 ## Reading the state (nothing changes)
 

@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::discovery::destinations::is_excluded_destination;
-use crate::discovery::{MAX_SPOTLIGHT_HITS, SimilarFile, scoring};
+use crate::discovery::{MAX_SPOTLIGHT_HITS, QueryTermSource, SimilarFile, scoring};
 use crate::platform::macos::spotlight;
+
+use super::query_terms::contains_cjk;
 
 /// A similar-file scan plus the one index fact discovery cannot infer later.
 ///
@@ -27,6 +29,7 @@ pub struct SimilarFiles {
 
 pub fn find_similar_files(
     terms: &[String],
+    source: QueryTermSource,
     target_file_name: &str,
     target_ext: Option<&str>,
     target_path: &Path,
@@ -34,6 +37,7 @@ pub fn find_similar_files(
 ) -> anyhow::Result<Vec<SimilarFile>> {
     find_similar_files_with(
         terms,
+        source,
         target_file_name,
         target_ext,
         target_path,
@@ -44,6 +48,7 @@ pub fn find_similar_files(
 
 pub fn find_similar_files_with<F>(
     terms: &[String],
+    source: QueryTermSource,
     target_file_name: &str,
     target_ext: Option<&str>,
     target_path: &Path,
@@ -55,6 +60,7 @@ where
 {
     let scan = scan_similar_files_with(
         terms,
+        source,
         target_file_name,
         target_ext,
         target_path,
@@ -68,6 +74,7 @@ where
 /// target (see [`SimilarFiles::target_indexed`]).
 pub fn scan_similar_files_with<F>(
     terms: &[String],
+    source: QueryTermSource,
     target_file_name: &str,
     target_ext: Option<&str>,
     target_path: &Path,
@@ -84,7 +91,7 @@ where
     let mut results = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let search_query = build_search_query(terms, target_file_name);
+    let search_query = build_search_query(terms, source, target_file_name);
 
     // The number of terms, never the words: on the product path they can be
     // words from the target document's body.
@@ -189,19 +196,52 @@ fn canonical_key(p: &Path) -> String {
 ///
 /// `mdfind` accepts either a bare word sequence ("sequence of words", AND
 /// semantics) or an attribute expression, but never both: mixing them fails
-/// with `Failed to create query` (verified against the real CLI). Image
-/// targets therefore express their file-name words as attribute conditions
-/// and AND them with the image content type tree scope, so the scope is
-/// applied while Spotlight searches — a Rust-side filter only ever sees the
-/// truncated hit list, in which images never appear.
+/// with `Failed to create query` (verified against the real CLI). Two kinds of
+/// target therefore express their conditions as attribute expressions: images
+/// (file-name words ANDed with the image content type tree) and bodies written
+/// in Han or Katakana (one content predicate per term, ORed). Both fall back to
+/// the word query when their conditions cannot be built, so a target whose
+/// query shape is unknown keeps the historical one.
 ///
-/// Non-image targets keep the historical word query unchanged.
-fn build_search_query(terms: &[String], target_file_name: &str) -> String {
+/// ASCII body terms and file-name/metadata terms keep the word query, which is
+/// why the measured TREC comparison (English corpus) does not move.
+fn build_search_query(terms: &[String], source: QueryTermSource, target_file_name: &str) -> String {
     let word_query = || terms.join(" ");
-    if !crate::context::image_metadata::is_image_file(Path::new(target_file_name)) {
-        return word_query();
+    if crate::context::image_metadata::is_image_file(Path::new(target_file_name)) {
+        return image_scoped_query(terms, target_file_name).unwrap_or_else(word_query);
     }
-    image_scoped_query(terms, target_file_name).unwrap_or_else(word_query)
+    content_or_query(terms, source).unwrap_or_else(word_query)
+}
+
+/// One `kMDItemTextContent` predicate per term, ORed, for a body written in Han
+/// or Katakana; `None` for every other target, which keeps the word query.
+///
+/// Measured on an isolated indexed APFS volume (2026-12-10, record in
+/// `documents/plans/dev/20261205c-non-ascii-proposal.md` §10): the same three
+/// terms returned no sibling document for either Japanese body when ANDed
+/// (0 of 3) and all three and two of three when ORed. A bare `東京 || 会社` is
+/// not a query `mdfind` accepts (0 hits); these predicates are, and each one
+/// matches exactly like the bare word it replaces.
+///
+/// Only body terms take this shape: file-name and metadata terms are searched
+/// across all fields, so a content predicate would narrow them by mistake.
+/// Terms the query language would misread also keep the word query, so no term
+/// is silently dropped from the search.
+fn content_or_query(terms: &[String], source: QueryTermSource) -> Option<String> {
+    if source != QueryTermSource::Body {
+        return None;
+    }
+    if !terms.iter().any(|term| contains_cjk(term)) {
+        return None;
+    }
+    if !terms.iter().all(|term| is_query_safe(term)) {
+        return None;
+    }
+    let conditions: Vec<String> = terms
+        .iter()
+        .map(|term| format!("kMDItemTextContent == '{term}'"))
+        .collect();
+    Some(conditions.join(" || "))
 }
 
 /// Image scope plus file-name conditions, or `None` when no usable word is
@@ -249,4 +289,75 @@ fn is_query_safe(term: &str) -> bool {
         && term
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '#' | '+'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(list: &[&str]) -> Vec<String> {
+        list.iter().map(|term| (*term).to_string()).collect()
+    }
+
+    #[test]
+    fn a_japanese_body_ors_one_content_predicate_per_term() {
+        assert_eq!(
+            build_search_query(
+                &terms(&["コーヒー", "会社", "住"]),
+                QueryTermSource::Body,
+                "note.txt"
+            ),
+            "kMDItemTextContent == 'コーヒー' || kMDItemTextContent == '会社' || kMDItemTextContent == '住'"
+        );
+    }
+
+    #[test]
+    fn an_ascii_body_keeps_the_word_query() {
+        assert_eq!(
+            build_search_query(
+                &terms(&["harbour", "lantern"]),
+                QueryTermSource::Body,
+                "note.txt"
+            ),
+            "harbour lantern"
+        );
+    }
+
+    #[test]
+    fn metadata_terms_keep_the_word_query_even_in_japanese() {
+        // Name and metadata terms are searched across all fields, so a content
+        // predicate would narrow them by mistake.
+        assert_eq!(
+            build_search_query(
+                &terms(&["議事録"]),
+                QueryTermSource::NameAndMetadata,
+                "議事録.txt"
+            ),
+            "議事録"
+        );
+    }
+
+    #[test]
+    fn a_term_the_query_language_would_misread_keeps_the_word_query() {
+        // No term is silently dropped: the whole query falls back instead.
+        assert_eq!(
+            build_search_query(&terms(&["東京", "a'b"]), QueryTermSource::Body, "note.txt"),
+            "東京 a'b"
+        );
+    }
+
+    #[test]
+    fn an_image_target_keeps_its_scoped_query() {
+        let query = build_search_query(
+            &terms(&["IMG", "3020"]),
+            QueryTermSource::NameAndMetadata,
+            "IMG_3020.jpeg",
+        );
+        assert!(
+            query.starts_with("kMDItemContentTypeTree == 'public.image' && ("),
+            "{query}"
+        );
+        assert!(query.contains("kMDItemFSName == '*IMG*'c"), "{query}");
+        assert!(query.contains("kMDItemFSName == '*3020*'c"), "{query}");
+    }
 }

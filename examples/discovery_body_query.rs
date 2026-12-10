@@ -12,14 +12,19 @@
 //!
 //! The #51 rule is the product standard and lives in `kaseifu::discovery`; the
 //! unsanitized rule is the benchmark variant beside it, and both use the same
-//! term selection and cap. The rule is recorded in
-//! `documents/plans/dev/20261201b-discovery-body-term-normalization.md`.
+//! term selection and order. They differ in how they split and in the cap: the
+//! #51 rule cuts the body at script boundaries and caps a body that yields a Han
+//! or Katakana run at 3 terms, the unsanitized variant splits on non-alphanumeric
+//! characters and keeps 20. The rule is recorded in
+//! `documents/plans/dev/20261201b-discovery-body-term-normalization.md`, with the
+//! split and the CJK cap in
+//! `documents/plans/dev/20261205c-non-ascii-proposal.md`.
 
 use kaseifu::benchmark::systems::spotlight_query;
-use kaseifu::discovery::{BODY_QUERY_TERM_LIMIT, sanitized_body_terms};
+use kaseifu::discovery::{BODY_QUERY_TERM_LIMIT, CJK_BODY_QUERY_TERM_LIMIT, sanitized_body_terms};
 
 /// Synthetic bodies, each aimed at one part of the rule.
-const BODIES: [(&str, &str); 4] = [
+const BODIES: [(&str, &str); 5] = [
     (
         "clean ASCII: the two rules must agree",
         "harbour lantern harbour tide lantern harbour",
@@ -31,6 +36,10 @@ const BODIES: [(&str, &str); 4] = [
     (
         "Unicode and mixed scripts",
         "café café 東京 東京 Ōsaka ōsaka Ｆｕｌｌ ﬁle",
+    ),
+    (
+        "Japanese: script runs, Hiragana dropped, three terms",
+        "東京都に住んでいます。東京の会社に通っています。",
     ),
     (
         "no eligible term at all",
@@ -58,7 +67,10 @@ fn main() {
         );
         println!();
     }
-    println!("cap: {BODY_QUERY_TERM_LIMIT} distinct terms, never padded");
+    println!(
+        "cap: {BODY_QUERY_TERM_LIMIT} distinct terms, or {CJK_BODY_QUERY_TERM_LIMIT} \
+         when the body yields a Han or Katakana run; never padded"
+    );
 }
 
 fn render(terms: &[String]) -> String {

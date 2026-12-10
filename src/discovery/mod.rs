@@ -19,8 +19,8 @@ pub use candidates::{
 };
 pub use destinations::is_excluded_destination;
 pub use query_terms::{
-    BODY_QUERY_TERM_LIMIT, QueryTermSource, QueryTerms, body_query_terms, query_terms,
-    sanitized_body_terms,
+    BODY_QUERY_TERM_LIMIT, CJK_BODY_QUERY_TERM_LIMIT, QueryTermSource, QueryTerms,
+    body_query_terms, query_terms, sanitized_body_terms,
 };
 pub use scope::{resolve_scope, resolve_scope_with};
 pub use scoring::{
@@ -36,7 +36,7 @@ pub use similarity::{
 };
 
 /// The term selection the body rules share (the #51 rule and the older
-/// unsanitized one): frequency, then term order, then the cap.
+/// unsanitized one): frequency, then term order, then the caller's cap.
 pub(crate) use query_terms::top_terms;
 
 /// [`discover`] plus the standard-folder prior (issue #18).
@@ -281,6 +281,7 @@ where
         query.terms.len()
     );
     let terms = query.terms;
+    let source = query.source;
 
     // Step 2: Search using Spotlight (mdfind) or the provided search boundary
     let target_name = normalized.target.filename.clone();
@@ -289,6 +290,7 @@ where
     let target_parent = normalized.parent_directory.clone();
     let scan = similarity::scan_similar_files_with(
         &terms,
+        source,
         &target_name,
         target_ext.as_deref(),
         &target_path,
