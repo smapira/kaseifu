@@ -147,13 +147,23 @@ Rules that follow from it:
   the full string did not. Scripts without spaces (Thai, Chinese written only in Han)
   are therefore unreliable; #62 tracks them.
 
-## 8. Environment hazards that look like test failures
+## 8. One failure that is not a regression: a backgrounded quality gate
 
-With an effectively empty index, each `mdfind`/`mdls` call on this host took about
-11 s. Tests that drive a PTY and run Discovery can exceed their 30 s budget when the
-full suite runs in parallel, then pass in ~4.5 s when run alone
-(`tests/v070_zero_config_p1_select_test.rs`). Check "alone" before blaming a change,
-and report both results.
+`tests/v070_zero_config_p1_select_test.rs::pty_select_sigint_changes_nothing` sends
+`SIGINT` to the child and asserts that it dies from that signal. When
+`scripts/quality_check.sh` is started as a background job of a non-interactive
+shell (`(nohup … &)`, `cmd &` in a script), POSIX puts `SIGINT` in `SIG_IGN` for
+that job and every descendant, so the signal does nothing, the child stays
+alive, and the test fails after its 30 s budget with the panel on screen. The
+same suite passes when the gate runs in the foreground.
+
+Measured 2026-12-10: identical code, `trap '' INT; cargo test --test
+v070_zero_config_p1_select_test` fails, foreground passes in ~4.5 s.
+
+- Run the gate in the foreground (or with `SIGINT` reset before exec) before
+  blaming a change or a slow machine.
+- Do not "fix" this by lengthening the PTY deadline or by making the deadline
+  idle-based: both leave the test unable to see the signal it is testing.
 
 ## 9. Clean up
 
