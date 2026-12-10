@@ -81,6 +81,15 @@ Use the repository's existing `kaseifu-bench` implementation. This is an evaluat
   while Data is disabled, so `IndexReport.indexing_enabled=true` alone is not
   evidence of the image volume's state. Use direct `mdutil -s` on Discovery and
   the actual scoped `mdfind` probes together.
+- 2026-12-10: `~/kaseifu-tart-benchmark/volumes/TartTrecDiscovery.sparseimage`
+  (26 GB) mounted read-only at `/Volumes/TartTrecDiscovery` and still held the
+  corpus tree, `manifests/d2d-seed42-100.json` (100 entries), `runs/` (69
+  artefacts, newest 2026-12-01) and an empty `reports/`; `cond-A` was not on the
+  image (B–D were). `mdutil -s /Volumes/TartTrecDiscovery` reported **indexing
+  disabled** again, so a new official run needs the owner's authorization to
+  re-enable it. The read-only mount changed nothing and the guest was stopped
+  afterwards. Listing `workspace/scattered` over that image did not finish within
+  240 s; look documents up by path instead of listing 528k entries.
 - The earlier #46 capacity calculation is superseded by the 2026-12-02 checks (11
   GiB free, full gates passing). The 2026-11-30 volume expansion was confirmed as
   authorized in advance by the owner on 2026-12-02, so the B–D provenance is not
