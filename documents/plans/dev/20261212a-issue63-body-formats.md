@@ -46,7 +46,7 @@ Issue: [#63](https://github.com/smapira/kaseifu/issues/63)。関連: #42（メ�
 
 `scripts/spotlight_body_probe.sh` は同じ測定を 14 ファイルの小さいコーパスで
 再現する（2026-12-12 の実測: mdls は 4 / 4 が `(null)`、`== 'zarnex'` は 7 / 14、
-漢字だけの中国語は 1 / 14 → 2 / 14、タイ語は 0 / 14 → 2 / 14）。
+漢字だけの中国語は 0〜1 / 14 → バイグラム OR 2 / 14、タイ語は 0 / 14 → 2 / 14）。
 
 ### 2.1 索引は形式ごとに本文を持つか
 
@@ -347,3 +347,66 @@ rm -f "$IMG"
 
 同じ手順を 1 コマンドにまとめた `scripts/spotlight_body_probe.sh` を追加した
 （コーパス・クエリ・後始末を含む）。
+
+## 10. 決定（2026-12-12、オーナー回答）と実装
+
+オーナーの回答は「`mdimport -t -d3` をその場で走らせ、返る `kMDItemTextContent` を
+本文に使う。`mdls` は不可」だった（回答の見出しは「B を採用」だが、本文の指定は
+本稿の案 A' = importer をその場で、であり、B（自前パーサ）とは別物。実装は
+本文の指定に従った）。以下は採用した仕様と、採らなかった案の実測値。
+
+### 10.1 採用しなかった案（実測値つき）
+
+| 案 | 実測 | 採らなかった理由 |
+|---|---|---|
+| A `mdls -name kMDItemTextContent` | 9 / 9 が `(null)`。索引されて `kMDItemTextContent` クエリで引ける `plain.txt` でも `(null)`。所要 0.04 s | 本文が常に取れない。速さは無関係 |
+| B 自前パーサ（既存 `rename::document`）| `cupsfilter` の通常 PDF（FlateDecode）で本文 0 語。返る 12 個の `T:` 信号は復号ノイズ。DOCX は ZIP で `Cargo.toml` に ZIP/inflate なし | 実際の PDF から本文が取れない。取れるようにするには展開器と ZIP のクレート追加が要る |
+| C `textutil` 併用 | docx 0.08 s、html 0.52 s、**PDF 不可** | PDF だけ別経路になり、抽出規則が 2 つに分かれる |
+| D 画像 OCR | 文字を描いた PNG の `kMDItemTextContent` は `(null)`、索引でも 0 / 1 | 索引の本文にならない。製品の OCR は Vision を Swift ブリッジ越しに呼ぶ別の費用体系 |
+
+採った案 A'（`mdimport -t -d3`）の根拠は、**索引と同じ抽出器**になること。
+兄弟は索引側の importer が作った語で載っているので、目標側の語と索引側の語が
+同じ規則で作られる（#62 で測った「索引側とクエリ側の語分割の食い違い」を増やさない）。
+
+### 10.2 実装した仕様
+
+| 項目 | 実装 |
+|---|---|
+| 形式 | `.txt` / `.md` / `.markdown` は現行の UTF-8 読み。`.pdf` / `.docx` / `.html` / `.htm` / `.rtf` は importer。それ以外は `UnsupportedFormat`（名前で判定し、ファイルに触らない）|
+| 入力上限 | `IMPORTER_INPUT_MAX_BYTES` = 20 MiB。メタデータで先に判定し、超えたら importer を起動しない |
+| 本文上限 | `MATCH_TEXT_MAX_BYTES` = 1 MiB（既存）。超えたら全文拒否（部分抽出しない）|
+| 時間 | `IMPORTER_TIMEOUT` = 5 s。超えたら子プロセスを `kill` して `wait` し、`TextRefusal::Timeout` |
+| 新しい拒否 | `ImporterUnavailable`（起動不可・想定外の出力）、`Timeout`。`Empty` は「本文なし」（スキャン PDF、画像だけの文書）|
+| パース | `kMDItemTextContent = "..."` の行だけを取り、`\Uxxxx` を復号。閉じ引用符が無い・値が属性でない・行が無いは `ImporterUnavailable`（将来の macOS で壊れても降格するだけ）|
+| 差し替え | `TextSource` trait（`read_plain` / `read_imported`）と `extract_text_with`。単体テストは偽の source でディスパッチ・上限・拒否を固定し、importer の実物に依存しない |
+| ポリシー | 同じ入口なので `match_text_contains` も 4 形式に広がる（意図した変更。`documents/reference/discovery.md` と `safety.md` に明記）|
+
+### 10.3 性能（オーナー指定の実測）
+
+`organize` は 1 回 1 ファイルなので、1 ファイルあたりの増分がそのまま N ファイルの
+増分になる。`discover`（同じ本文読みを通る）で、隔離 HOME・stdin 閉じで 3 回ずつ:
+
+| 入力 | 実測 |
+|---|---|
+| `.txt`（UTF-8 読み）| 0.17 / 0.14 / 0.14 s |
+| `.pdf`（importer）| 0.51 / 0.17 / 0.17 s |
+
+- 冷えた 1 回目だけ +0.34 s、以後は +0.03 s。**キャッシュは入れない**。理由:
+  `LocalRuleText` が 1 回の評価内で既にメモ化しており、複数ルールでも 1 回しか
+  読まない。呼び出しは 1 ファイル単位なので、実行をまたぐキャッシュは永続化が
+  必要になり、+0.03 s には見合わない。
+- シェルから `mdimport -t -d3` を直接 3 回測ったときは 0.8〜1.0 s だった
+  （§2.3）。製品から呼ぶと 0.17 s なので、差は計測条件（同時に走っていた他の
+  測定、Python 経由の起動）とみられる。**製品経路の数値を採る。**
+
+### 10.4 検証
+
+- 単体（`repo_policy::importer`）: パーサ 4 件（正常・エスケープ・本文なし・
+  想定外の形）と、ハングする子を 50 ms で打ち切る 1 件。
+- 単体（`repo_policy`）: 形式表、ディスパッチ、拒否の通過、入力上限の境界
+  （ちょうど 20 MiB は通り +1 は拒否し、importer を起動しない）。
+- 統合 `tests/v142_document_body_text_test.rs` 8 件: 実 PDF の本文、Discovery の
+  語、本文レイヤなし PDF の拒否、HTML、`textutil` で作った DOCX、ポリシーの
+  PDF 一致、20 MiB 超の拒否、画像の非対応。`mdimport` / `textutil` が無いホストでは
+  skip する。
+- 全体: 1442 passed / 0 failed。

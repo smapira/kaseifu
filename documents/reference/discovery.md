@@ -65,15 +65,18 @@ Applied to the text `repo_policy::extract_text` returns:
 | 6. Hiragana | Hiragana-only runs are **dropped**. Particles, auxiliaries and okurigana collect there (`に`, `の`, `います`) and match every document; the cost is that a Hiragana-only content word (`かんたん`) is lost. A run with Han in it keeps its Han part (`飲みます` keeps `飲`). |
 | 7. Stopwords | English function words dropped **before** the cap. The list is 129 sorted lowercase entries; a test pins both properties so an edit cannot silently stop matching. |
 | 8. Cap | At most **3** terms when the body yielded a Han or Katakana run, at most **20** otherwise. Frequency descending, ties broken by the term in byte order (code point order for UTF-8). A shorter list is never padded. |
+| 9. Han-only body | When the body has Han runs and **no Hiragana and no Katakana** (Chinese, or a Japanese heading without kana), each Han run of two or more characters yields its **two-character bigrams** instead of one whole-run term (issue #62). A one-character run stays itself. |
+| 10. Thai | A run containing a Thai character (U+0E00–U+0E7F) is **dropped** (issue #62): Spotlight segments Thai differently on the index side and the query side, so the term cannot match. A Thai-only body therefore yields no term and falls back to the file name and metadata. |
 
-Han, Katakana and Latin terms are used **whole**: never character bigrams, and
-never a word segmentation. The reason is measured, not stylistic:
+Han, Katakana and Latin terms are used **whole**, and there is no word
+segmentation. The reason is measured, not stylistic:
 
-- Spotlight indexes words and matches **word prefixes only**. `東京` matches a
-  body containing `東京都`, but `京都` does not; `コー` matches `コーヒー`, but
-  `ーヒ` does not. A bigram that starts mid-word can never match, which is why an
-  earlier bigram plan was withdrawn.
-- It ANDs the space-separated terms, and it segments each of them again, so the
+- A term matches when the index holds it as a word. A slice that starts mid-word
+  never matches: `京都` does not match a body containing `東京都`, and `ーヒ` does
+  not match `コーヒー`. That is why an earlier bigram plan was withdrawn, and why
+  the bigrams of rule 9 are only used where the whole-run term was measured to
+  fail as well.
+- A space-separated query is **ANDed**, and each term is segmented again, so the
   **term count** is what makes a query strict. On a four-document corpus a
   two-term query returned two files, a three-term query returned one, and a
   seven-term bigram query returned none. That is why a non-alphabetic body is
@@ -83,6 +86,17 @@ never a word segmentation. The reason is measured, not stylistic:
   three ANDed terms returned no sibling document (0 of 3) and the same three
   terms ORed returned all three and two of three. A body written in Han or
   Katakana therefore uses the OR form; ASCII-only bodies keep the word query.
+- Rule 9 was measured on 2026-12-12: for a Han-only body the whole-run term
+  retrieved none of its siblings (0 of 1) while three bigrams retrieved the
+  sibling that shares a two-character word (1 of 1) and added no unrelated
+  document. The same bigrams on a kana-free Japanese heading retrieved 3 of 4
+  documents against 2 of 4 for the whole run.
+- Rule 10 was measured on the same day: the whole-body Thai term matched none of
+  seven Thai documents, not even the one it came from, and a prefix wildcard was
+  erratic (2 of 3 siblings at four characters, 0 of 3 at seven, one query
+  matching five of six documents), so no prefix length could be shipped. Numbers
+  and the rejected options are in
+  `../plans/dev/20261212b-issue62-non-spacing-scripts.md` §10.
 
 The measurements and the decision record are in
 `../plans/dev/20261205c-non-ascii-proposal.md`; the rule they revise is
@@ -90,29 +104,29 @@ The measurements and the decision record are in
 
 There is no case folding table and no word segmentation (the only Unicode
 dependency available is `unicode-normalization`); both costs are recorded in the
-decision record. Scripts that mark no word boundary are therefore not matched
-reliably: Spotlight segments Thai on the index side and again on the query side,
-and the two need not agree, so neither a whole sentence nor every single word
-matches. Measured 2026-12-12 on an isolated indexed volume: a body of
-`รายงานประจำปีสำนักงานกรุงเทพ` matched nothing at all, `== 'ประจำปี'` matched
-nothing even when that word was the whole document, while `== 'สำนักงาน'`
-matched every document containing it. Thai stays outside the rule (that plan's
-R5), so a Thai-only body produces terms that cannot match; issue #62 carries the
-proposal to fall back to the file name instead
-(`../plans/dev/20261212b-issue62-non-spacing-scripts.md`).
+decision record. Scripts that mark no word boundary are therefore handled by
+rules 9 and 10 rather than by a tokenizer. Measured 2026-12-12 on an isolated
+indexed volume: a Thai body of `รายงานประจำปีสำนักงานกรุงเทพ` matched nothing at
+all, `== 'ประจำปี'` matched nothing even when that word was the whole document,
+while `== 'สำนักงาน'` matched every document containing it. Since no term this
+rule can derive is reliable for Thai, rule 10 drops it and the body falls back to
+the file name and metadata.
 
-The **policy** path is not affected: `match_text_contains` is a substring test
-over the path, not a tokenizer, so `repo_policy::extract_text` and the policy
-match are unchanged.
+The **policy** path reads through the same reader, so `match_text_contains` widened
+with it (issue #63): the four document formats below are substring matches too.
+The match itself is still a literal, case-sensitive `contains`, not a tokenizer.
 
 ### The reader (`repo_policy::extract_text`)
 
 | Property | Rule |
 |---|---|
-| Formats | `.txt`, `.md`, `.markdown` (extension compared case-insensitively). Everything else is `UnsupportedFormat`, decided from the name before the file is touched. |
-| Size | At most 1 MiB (`MATCH_TEXT_MAX_BYTES`), checked from metadata first and again on the read; one byte over is refused. |
-| Encoding | Strict UTF-8. A file that is not valid UTF-8 is refused rather than decoded with replacements, so bytes that merely spell a word cannot become a query term. |
+| Plain formats | `.txt`, `.md`, `.markdown` (extension compared case-insensitively), read as UTF-8 bytes. |
+| Document formats | `.pdf`, `.docx`, `.html`, `.htm`, `.rtf` are read by running the macOS Spotlight importer on that one file (`mdimport -t -d3`), which returns the file's own text without adding it to the index. Measured 2026-12-12: `mdls -name kMDItemTextContent` returns `(null)` for every format even when the file is indexed and searchable, so the index cannot be read back; the importer can. |
+| Size | Text and Markdown: at most 1 MiB (`MATCH_TEXT_MAX_BYTES`), checked from metadata first and again on the read. A document container: at most 20 MiB of input (`IMPORTER_INPUT_MAX_BYTES`), checked from metadata before the importer runs, and at most 1 MiB of extracted text. |
+| Time | A document container: 5 s (`IMPORTER_TIMEOUT`). The importer process is killed and reaped, so a hung extraction cannot stall a `select` panel or a batch. |
+| Encoding | Text and Markdown: strict UTF-8. A document: whatever the importer returns, decoded from its escaped attribute value. |
 | Shape | A regular file (a symbolic link is followed to its target). |
+| Everything else | An image, audio, video, a spreadsheet, an archive or an unknown type is `UnsupportedFormat`, decided from the name before the file is touched. Images stay out of scope: the image importer reported `kMDItemTextContent = "<null>"` for a picture with drawn text, and OCR is a different cost class. |
 
 ### Every refusal
 
@@ -123,12 +137,14 @@ the file.
 
 | Refusal | Cause |
 |---|---|
-| `UnsupportedFormat` | Not one of the three text extensions: a PDF, an image, audio, video, an office document, an unknown type. No byte of it is read. |
+| `UnsupportedFormat` | Not one of the text or document extensions: an image, audio, video, a spreadsheet, an archive, an unknown type. No byte of it is read. |
 | `NotAFile` | The path is a directory, socket or similar. |
-| `TooLarge` | Above 1 MiB, from metadata or on the read. |
+| `TooLarge` | Above 1 MiB of text, or above 20 MiB of container input, from metadata or on the read. |
 | `Unreadable` | Metadata, open or read failed (missing, permission). |
-| `NotUtf8` | Not valid UTF-8. |
-| `Empty` | Valid UTF-8 with nothing in it. |
+| `NotUtf8` | Text or Markdown that is not valid UTF-8. |
+| `Empty` | Nothing to read: an empty text file, or a document whose importer reported no text (a scanned PDF without a text layer, an image-only document). |
+| `ImporterUnavailable` | The platform importer could not be started, or its output did not carry a text attribute this reader understands. The output shape is parsed minimally on purpose: a future macOS that prints something else falls back to the file name instead of failing the run. |
+| `Timeout` | The importer did not answer within 5 s, and its process was killed. |
 
 ### The fallback rule
 

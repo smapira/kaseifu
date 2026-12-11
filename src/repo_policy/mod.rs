@@ -107,6 +107,7 @@
 //! plan builders use.
 
 mod glob;
+mod importer;
 mod toml;
 mod write;
 
@@ -281,12 +282,33 @@ pub trait RuleText {
 /// cannot be read past it.
 pub const MATCH_TEXT_MAX_BYTES: u64 = 1 << 20;
 
-/// Extensions this reader understands (lowercase, compared against the file's
-/// extension case-insensitively). Anything else is an unsupported format - PDF,
-/// images, audio, video and OCR are not read at all (issue #42 decided that no
-/// media format is supported; the reasons and the reopening conditions are in
-/// `documents/plans/dev/20261201d-repo-policy-media-scope.md`).
+/// Extensions read directly as UTF-8 (lowercase, compared against the file's
+/// extension case-insensitively). Issue #63 kept these on the plain read: it is
+/// stricter than an importer (no lossy decode, no prefix) and needs no process.
 const MATCH_TEXT_EXTENSIONS: [&str; 3] = ["txt", "md", "markdown"];
+
+/// Container formats whose text comes from the platform's Spotlight importer
+/// (issue #63). Measured 2026-12-12: the importer returns each format's own text
+/// for a file that is not in the index, while `mdls` returns `(null)` for
+/// `kMDItemTextContent` even when the file is indexed and searchable.
+const IMPORTED_TEXT_EXTENSIONS: [&str; 5] = ["pdf", "docx", "html", "htm", "rtf"];
+
+/// The largest container file handed to the importer (20 MiB, issue #63).
+///
+/// A PDF's text layer is small next to its imaging and fonts, so the extracted
+/// bodies stay under [`MATCH_TEXT_MAX_BYTES`] while the container is large. Checked
+/// from metadata before the importer is started, so an oversized file costs no
+/// process and no read.
+pub const IMPORTER_INPUT_MAX_BYTES: u64 = 20 << 20;
+
+/// How long the importer may take for one file before the body is refused
+/// (issue #63).
+///
+/// Measured 2026-12-12 on a synthetic corpus: 0.03 s for a one-page PDF and
+/// 0.8-1.0 s for a DOCX or an HTML file, process start included. Five seconds is
+/// the measured worst case with room for a cold importer; a file that needs longer
+/// is refused rather than allowed to stall `select` or a batch.
+pub const IMPORTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why the candidate file's own text is not available as evidence (#42).
 ///
@@ -299,41 +321,117 @@ const MATCH_TEXT_EXTENSIONS: [&str; 3] = ["txt", "md", "markdown"];
 /// author's `reason`.
 ///
 /// There is deliberately no media variant. The formats this reader accepts are
-/// [`MATCH_TEXT_EXTENSIONS`], so an image, a PDF, an audio file or a video is
-/// [`TextRefusal::UnsupportedFormat`] rather than a format someone assumed;
-/// adding one means recording the decision for it first (issue #42).
+/// [`MATCH_TEXT_EXTENSIONS`] and [`IMPORTED_TEXT_EXTENSIONS`], so an image, an
+/// audio file or a video is [`TextRefusal::UnsupportedFormat`] rather than a
+/// format someone assumed; adding one means recording the decision for it first
+/// (issue #42, revised for documents by issue #63).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextRefusal {
-    /// The extension is not a plain-text or Markdown one: every media format,
-    /// and every format nobody decided. Checked before the file is touched, so
-    /// the verdict does not depend on the file's contents and no media byte is
+    /// The extension is not a text, Markdown or imported-document one: every media
+    /// format, and every format nobody decided. Checked before the file is touched,
+    /// so the verdict does not depend on the file's contents and no media byte is
     /// read to reach it.
     UnsupportedFormat,
     /// The path is not a regular file (a directory, a socket, ...).
     NotAFile,
-    /// Larger than [`MATCH_TEXT_MAX_BYTES`], from metadata or on the read.
+    /// Larger than [`MATCH_TEXT_MAX_BYTES`] for the text, or than
+    /// [`IMPORTER_INPUT_MAX_BYTES`] for a container file.
     TooLarge,
     /// `metadata`, `open` or `read` failed (missing, unreadable, permission).
     Unreadable,
     /// Not valid UTF-8, so there is no decoded text to compare.
     NotUtf8,
-    /// Valid UTF-8 with nothing in it.
+    /// Valid UTF-8 with nothing in it, or an importer that reported no text (a
+    /// scanned PDF without a text layer, an image-only document).
     Empty,
+    /// The platform importer could not be started on this host, or its output did
+    /// not carry a text attribute this reader understands. The body is not
+    /// evidence in either case, so the rule does not match (issue #63).
+    ImporterUnavailable,
+    /// The importer did not answer within [`IMPORTER_TIMEOUT`], and its process was
+    /// killed (issue #63).
+    Timeout,
 }
 
 /// Read one supported file as text, or name the reason it is not evidence.
 ///
-/// This is the production extraction step [`LocalRuleText`] uses, and the seam
-/// a future media format would enter: a new format returns `Ok(text)` only when
-/// the text is the file's own content, and a [`TextRefusal`] otherwise - never
-/// a partial or approximated text, which could turn a truncated body into a
-/// false match (issue #42).
+/// This is the production extraction step [`LocalRuleText`] uses, and the seam a
+/// format enters: a format returns `Ok(text)` only when the text is the file's own
+/// content, and a [`TextRefusal`] otherwise - never a partial or approximated text,
+/// which could turn a truncated body into a false match (issue #42). Text and
+/// Markdown are read directly; a document container is asked of the platform
+/// importer ([`IMPORTED_TEXT_EXTENSIONS`], issue #63).
 pub fn extract_text(file: &Path) -> std::result::Result<String, TextRefusal> {
-    use std::io::Read as _;
+    extract_text_with(&LocalTextSource, file)
+}
 
-    if !supported_text_file(file) {
+/// [`extract_text`] with the text sources supplied.
+///
+/// The seam exists so a unit test can pin the dispatch, the caps and the refusal
+/// handling without starting the platform importer: the real importer is exercised
+/// by its own parser tests and by a test that skips when `mdimport` is absent.
+pub fn extract_text_with(
+    source: &dyn TextSource,
+    file: &Path,
+) -> std::result::Result<String, TextRefusal> {
+    let Some(extension) = text_extension(file) else {
+        return Err(TextRefusal::UnsupportedFormat);
+    };
+    if MATCH_TEXT_EXTENSIONS.contains(&extension.as_str()) {
+        return source.read_plain(file);
+    }
+    if !IMPORTED_TEXT_EXTENSIONS.contains(&extension.as_str()) {
         return Err(TextRefusal::UnsupportedFormat);
     }
+    // The container's own caps are checked before the source is asked, so an
+    // oversized file costs no process and no read whichever source is in use.
+    let metadata = std::fs::metadata(file).map_err(|_| TextRefusal::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(TextRefusal::NotAFile);
+    }
+    if metadata.len() > IMPORTER_INPUT_MAX_BYTES {
+        return Err(TextRefusal::TooLarge);
+    }
+    let body = source.read_imported(file)?;
+    if body.is_empty() {
+        return Err(TextRefusal::Empty);
+    }
+    if body.len() as u64 > MATCH_TEXT_MAX_BYTES {
+        return Err(TextRefusal::TooLarge);
+    }
+    Ok(body)
+}
+
+/// Where a file's own text comes from, one method per reader.
+///
+/// The production implementation is [`LocalTextSource`]; a test supplies its own
+/// to pin dispatch and refusal handling without a process or a fixture on disk.
+pub trait TextSource {
+    /// Read a plain-text or Markdown file as strict UTF-8.
+    fn read_plain(&self, file: &Path) -> std::result::Result<String, TextRefusal>;
+
+    /// Ask the platform importer for a container format's text.
+    fn read_imported(&self, file: &Path) -> std::result::Result<String, TextRefusal>;
+}
+
+/// The production sources: a UTF-8 read for text and Markdown, the platform
+/// importer for document containers.
+pub struct LocalTextSource;
+
+impl TextSource for LocalTextSource {
+    fn read_plain(&self, file: &Path) -> std::result::Result<String, TextRefusal> {
+        read_plain_text(file)
+    }
+
+    fn read_imported(&self, file: &Path) -> std::result::Result<String, TextRefusal> {
+        importer::read_text(file, IMPORTER_TIMEOUT)
+    }
+}
+
+/// Read a text or Markdown file as strict UTF-8, refusing early on size.
+fn read_plain_text(file: &Path) -> std::result::Result<String, TextRefusal> {
+    use std::io::Read as _;
+
     // Size first: an oversized file is refused from metadata, so its bytes are
     // not read at all.
     let metadata = std::fs::metadata(file).map_err(|_| TextRefusal::Unreadable)?;
@@ -391,11 +489,10 @@ impl RuleText for LocalRuleText {
     }
 }
 
-/// Whether a path carries an extension this reader can extract text from.
-fn supported_text_file(file: &Path) -> bool {
+/// The lowercased extension of `file`, or `None` when it has none.
+fn text_extension(file: &Path) -> Option<String> {
     file.extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|extension| MATCH_TEXT_EXTENSIONS.contains(&extension.as_str()))
 }
 
 /// A rule that matched one file, with its destination already resolved.
@@ -993,25 +1090,187 @@ mod tests {
         );
     }
 
-    /// The supported formats are plain text and Markdown, decided by the
-    /// extension without regard to case; everything else is unsupported.
+    /// The reader's formats: text and Markdown are read directly, the four
+    /// document containers are asked of the importer (#63), and an image, an
+    /// audio/video file, a spreadsheet or an archive is unsupported - decided from
+    /// the name, so nothing is opened. `mdls` is not the importer: it returned
+    /// `(null)` for every format in the 2026-12-12 measurement, indexed or not.
     #[test]
-    fn only_plain_text_and_markdown_are_supported() {
-        for supported in ["note.txt", "note.md", "note.markdown", "NOTE.TXT"] {
-            assert!(supported_text_file(Path::new(supported)), "{supported}");
+    fn the_reader_names_its_formats() {
+        for plain in ["note.txt", "note.md", "note.markdown", "NOTE.TXT"] {
+            let extension = text_extension(Path::new(plain)).expect("an extension");
+            assert!(
+                MATCH_TEXT_EXTENSIONS.contains(&extension.as_str()),
+                "{plain} is read as text"
+            );
+        }
+        for imported in [
+            "brief.pdf",
+            "report.docx",
+            "page.html",
+            "page.htm",
+            "memo.rtf",
+        ] {
+            let extension = text_extension(Path::new(imported)).expect("an extension");
+            assert!(
+                IMPORTED_TEXT_EXTENSIONS.contains(&extension.as_str()),
+                "{imported} is asked of the importer"
+            );
         }
         for unsupported in [
-            "brief.pdf",
             "photo.png",
             "clip.mp4",
             "sheet.xlsx",
+            "brief.PDF.old",
+            "archive.zip",
             "no-extension",
         ] {
-            assert!(
-                !supported_text_file(Path::new(unsupported)),
-                "{unsupported}"
+            assert_eq!(
+                extract_text(Path::new(unsupported)),
+                Err(TextRefusal::UnsupportedFormat),
+                "{unsupported}: refused from the name, and no file is touched"
             );
         }
+    }
+
+    /// A source that answers from memory and counts how often it was asked, so
+    /// dispatch, caps and refusals can be pinned without the platform importer.
+    struct FakeSource {
+        plain_calls: std::cell::Cell<usize>,
+        imported_calls: std::cell::Cell<usize>,
+        imported: std::result::Result<String, TextRefusal>,
+    }
+
+    impl FakeSource {
+        fn new(imported: std::result::Result<String, TextRefusal>) -> Self {
+            Self {
+                plain_calls: std::cell::Cell::new(0),
+                imported_calls: std::cell::Cell::new(0),
+                imported,
+            }
+        }
+    }
+
+    impl TextSource for FakeSource {
+        fn read_plain(&self, _file: &Path) -> std::result::Result<String, TextRefusal> {
+            self.plain_calls.set(self.plain_calls.get() + 1);
+            Ok("plain body".to_string())
+        }
+
+        fn read_imported(&self, _file: &Path) -> std::result::Result<String, TextRefusal> {
+            self.imported_calls.set(self.imported_calls.get() + 1);
+            self.imported.clone()
+        }
+    }
+
+    /// Each extension reaches exactly one source, and an unsupported one reaches
+    /// neither.
+    #[test]
+    fn the_dispatch_asks_the_matching_source() {
+        let root = sandbox("dispatch");
+        let text = root.join("note.txt");
+        std::fs::write(&text, b"plain body").expect("text file");
+        let document = root.join("brief.pdf");
+        std::fs::write(&document, b"%PDF-1.4").expect("document file");
+
+        let source = FakeSource::new(Ok("document body".to_string()));
+        assert_eq!(
+            extract_text_with(&source, &text),
+            Ok("plain body".to_string())
+        );
+        assert_eq!(source.plain_calls.get(), 1);
+        assert_eq!(
+            source.imported_calls.get(),
+            0,
+            "a text file uses no importer"
+        );
+
+        let source = FakeSource::new(Ok("document body".to_string()));
+        assert_eq!(
+            extract_text_with(&source, &document),
+            Ok("document body".to_string())
+        );
+        assert_eq!(source.imported_calls.get(), 1);
+        assert_eq!(
+            source.plain_calls.get(),
+            0,
+            "a document is not read as bytes"
+        );
+
+        let source = FakeSource::new(Ok("never".to_string()));
+        let image = root.join("photo.png");
+        std::fs::write(&image, b"\x89PNG").expect("image file");
+        assert_eq!(
+            extract_text_with(&source, &image),
+            Err(TextRefusal::UnsupportedFormat)
+        );
+        assert_eq!(source.plain_calls.get(), 0);
+        assert_eq!(source.imported_calls.get(), 0);
+    }
+
+    /// Every refusal the importer can answer with is a refusal, never partial text,
+    /// and an empty answer is its own reason.
+    #[test]
+    fn the_importer_refusals_are_kept() {
+        let root = sandbox("importer-refusals");
+        let document = root.join("brief.docx");
+        std::fs::write(&document, b"PK").expect("document file");
+        for refusal in [
+            TextRefusal::Empty,
+            TextRefusal::Timeout,
+            TextRefusal::ImporterUnavailable,
+            TextRefusal::TooLarge,
+        ] {
+            let source = FakeSource::new(Err(refusal));
+            assert_eq!(
+                extract_text_with(&source, &document),
+                Err(refusal),
+                "{refusal:?} clears through unchanged"
+            );
+        }
+        let source = FakeSource::new(Ok(String::new()));
+        assert_eq!(
+            extract_text_with(&source, &document),
+            Err(TextRefusal::Empty),
+            "an empty body is a refusal even when the source succeeded"
+        );
+        let source = FakeSource::new(Ok("x".repeat(MATCH_TEXT_MAX_BYTES as usize + 1)));
+        assert_eq!(
+            extract_text_with(&source, &document),
+            Err(TextRefusal::TooLarge),
+            "one byte over the text cap is refused, not truncated"
+        );
+    }
+
+    /// The container cap is checked before the source is asked: an oversized file
+    /// costs no process, and the boundary is exact.
+    #[test]
+    fn the_container_cap_is_checked_before_the_importer_runs() {
+        let root = sandbox("container-cap");
+        let at_cap = root.join("at-cap.pdf");
+        let file = std::fs::File::create(&at_cap).expect("sparse file");
+        file.set_len(IMPORTER_INPUT_MAX_BYTES).expect("size set");
+        let over_cap = root.join("over-cap.pdf");
+        let file = std::fs::File::create(&over_cap).expect("sparse file");
+        file.set_len(IMPORTER_INPUT_MAX_BYTES + 1)
+            .expect("size set");
+
+        let source = FakeSource::new(Ok("document body".to_string()));
+        assert_eq!(
+            extract_text_with(&source, &at_cap),
+            Ok("document body".to_string()),
+            "a file exactly at the cap is read"
+        );
+        assert_eq!(
+            extract_text_with(&source, &over_cap),
+            Err(TextRefusal::TooLarge),
+            "one byte over the cap is refused from metadata"
+        );
+        assert_eq!(
+            source.imported_calls.get(),
+            1,
+            "the oversized file never reached the importer"
+        );
     }
 
     /// A directory the test owns, for the cases that have to touch a file.
@@ -1132,12 +1391,12 @@ mod tests {
             std::fs::write(&path, bytes).expect("write");
             path
         };
-        // Deterministic synthetic signatures: PNG, PDF, MP4 (`ftyp`), MP3 (ID3).
+        // Deterministic synthetic signatures: PNG, MP4 (`ftyp`), MP3 (ID3), ZIP.
         let png = media("photo.png", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
-        let pdf = media("brief.pdf", b"%PDF-1.7\n1 0 obj <</Type/Page>>\nBT (");
         let mp4 = media("clip.mp4", b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom");
         let mp3 = media("call.mp3", b"ID3\x04\0\0\0\0\0\0");
-        for path in [&png, &pdf, &mp4, &mp3] {
+        let archive = media("bundle.zip", b"PK\x03\x04");
+        for path in [&png, &mp4, &mp3, &archive] {
             assert_eq!(
                 extract_text(path),
                 Err(TextRefusal::UnsupportedFormat),
@@ -1145,6 +1404,17 @@ mod tests {
                 path.display()
             );
         }
+
+        // A document container is a supported format since issue #63, so the
+        // verdict is no longer decided from the name: the importer answers, and its
+        // answer is a refusal only when the file really carries no text.
+        let pdf = media("brief.pdf", b"%PDF-1.7\n1 0 obj <</Type/Page>>\nBT (");
+        assert_ne!(
+            extract_text(&pdf),
+            Err(TextRefusal::UnsupportedFormat),
+            "{}",
+            pdf.display()
+        );
 
         let note = root.join("brief.md");
         std::fs::write(&note, NEEDLE).expect("write");

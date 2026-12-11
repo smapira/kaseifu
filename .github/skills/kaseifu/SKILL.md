@@ -41,21 +41,25 @@ decision is inspectable before it happens, and the move is reversible after.
 5. Read `--format json` instead of scraping text. Keys are add-only: a key never
    disappears and never changes meaning. `watch` emits one JSON object per
    line.
-6. Discovery can use the target's text to form a local Spotlight query: it reads
-   strict UTF-8 `.txt`, `.md` or `.markdown` files up to 1 MiB, normalizes the
-   body and selects at most 3 terms when the body contains a Han or Katakana run
-   (20 otherwise); a refused or empty body falls back to the file name and
-   metadata. The body is cut at script boundaries and Han, Katakana and
-   Latin/digit runs are used whole - never as character pairs, because Spotlight
-   matches word prefixes only and a pair that starts mid-word cannot match. Such
-   a body is searched with one ORed `kMDItemTextContent` condition per term,
-   because the AND form returned no sibling document in measurement; ASCII-only
-   bodies keep the AND word query. Hiragana-only runs are dropped, so a content
-   word written only in Hiragana is
-   not searched, and scripts whose word boundaries are not marked by spaces are
-   not segmented at all, so do not claim useful results for them (Thai text does
-   not match). The TREC evaluation is English-only and does not validate those
-   cases. This query rule is separate from the classifier's input to Jev.
+6. Discovery can use the target's text to form a local Spotlight query. It reads
+   strict UTF-8 `.txt`, `.md` or `.markdown` files up to 1 MiB, and asks the
+   macOS Spotlight importer for `.pdf`, `.docx`, `.html` and `.rtf` bodies (20 MiB
+   of input, 1 MiB of text, 5 s per file). It normalizes the body and selects at
+   most 3 terms when the body contains a Han or Katakana run (20 otherwise); a
+   refused or empty body falls back to the file name and metadata. The body is cut
+   at script boundaries and Han, Katakana and Latin/digit runs are used whole,
+   except in a Han-only body (no kana at all), where Han runs yield two-character
+   pairs: the whole-run term matched no sibling document in measurement while the
+   pairs matched the one sharing a two-character word. Such a body is searched
+   with one ORed `kMDItemTextContent` condition per term, because the AND form
+   returned no sibling document in measurement; ASCII-only bodies keep the AND
+   word query. Hiragana-only runs are dropped, so a content word written only in
+   Hiragana is not searched, and a Thai run is dropped entirely: the index and the
+   query side segment Thai differently, so the whole-body term matched none of the
+   measured Thai documents and no prefix length was stable. A Thai-only body
+   therefore falls back to the file name. The TREC evaluation is English-only and
+   does not validate those cases. This query rule is separate from the
+   classifier's input to Jev.
 
 ## Reading the state (nothing changes)
 
@@ -215,12 +219,14 @@ and is refused). `match_glob` must match the whole path, and `match_contains`
 (optional) requires its strings to appear in the same relative path - directory
 names and the file name, never the file body. `match_text_contains` (optional,
 one literal string) adds the file's own text as one more AND condition: it is
-opt-in per rule, so a rule without it reads nothing; only UTF-8 plain text and
-Markdown (`.txt`, `.md`, `.markdown`) are read, the match is a case-sensitive
-substring, and PDF, images, video and OCR are out of scope. A file that cannot
-be read (unsupported format, unreadable, over 1 MiB, empty) makes the rule miss -
-it never falls back to the path alone. The text is read at most once per decision
-and never printed: the report shows the rule, its pattern, the destination and
+opt-in per rule, so a rule without it reads nothing; UTF-8 plain text and Markdown
+(`.txt`, `.md`, `.markdown`) are read directly and PDF, DOCX, HTML and RTF through
+the macOS Spotlight importer (20 MiB of input, 1 MiB of text, 5 s per file), the
+match is a case-sensitive substring, and images, video and OCR are out of scope. A
+file that cannot be read (unsupported format, unreadable, over the cap, empty, no
+text layer) makes the rule miss - it never falls back to the path alone. The text
+is read at most once per decision and never printed: the report shows the rule, its
+pattern, the destination and
 the `reason`, so put the content condition in `reason`. An older kaseifu refuses
 a policy that sets the field (unknown key) and moves nothing. The report names
 the rule (the `rule` object in `--format json`). A rule destination must exist,

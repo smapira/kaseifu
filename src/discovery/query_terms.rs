@@ -129,14 +129,31 @@ pub fn body_query_terms(path: &Path) -> Option<Vec<String>> {
 /// standard since the owner's 2026-12-02 decision.
 ///
 /// The body is split into Han, Hiragana, Katakana and Latin/digit runs (R1). Han,
-/// Katakana and Latin/digit runs are terms as they stand, never character
-/// bigrams, because Spotlight matches a word prefix only: `京都` inside
-/// `東京都` and `ーヒ` inside `コーヒー` do not match, while `東京` and `コー` do
-/// (R2). Hiragana-only runs are dropped (R3) because particles, auxiliaries and
-/// okurigana collect there; the cost is that a Hiragana-only content word
+/// Katakana and Latin/digit runs are terms as they stand when the body is also
+/// written in Hiragana or Katakana, never character bigrams, because a mid-word
+/// slice cannot match (R2): `京都` inside `東京都` and `ーヒ` inside `コーヒー` do
+/// not match. Hiragana-only runs are dropped (R3) because particles, auxiliaries
+/// and okurigana collect there; the cost is that a Hiragana-only content word
 /// (`かんたん`) is lost. A body that yields a Han or Katakana run carries at most
 /// [`CJK_BODY_QUERY_TERM_LIMIT`] terms, a body that does not carries up to
 /// [`BODY_QUERY_TERM_LIMIT`] (R4).
+///
+/// Two revisions for scripts that mark no word boundary (issue #62, measured
+/// 2026-12-12; numbers in `documents/plans/dev/20261212b-issue62-non-spacing-scripts.md`):
+///
+/// - A **Han-only body** - Han runs and no Hiragana and no Katakana, which is what
+///   Chinese and a kanji-only Japanese heading look like - yields two-character Han
+///   bigrams instead of one whole-run term (R5). One run this long is not a word the
+///   index has, so the whole-run term matched nothing (0 of 1 sibling for Chinese,
+///   while the same three bigrams ORed matched 1 of 1 and added no unrelated
+///   document). A one-character Han run stays itself, because a bigram cannot be
+///   made from it.
+/// - A run containing **Thai** is dropped (R6). The index and the query side
+///   segment Thai differently, so a whole-body term matched none of the seven
+///   measured Thai documents - not even the one it came from - and every prefix
+///   length measured was erratic (2 of 3 siblings at four characters, 0 of 3 at
+///   seven, one body matching five documents of six). A Thai-only body therefore
+///   yields no term and falls back to the file name and metadata.
 ///
 /// A body with fewer eligible terms than the cap yields a shorter query and
 /// nothing pads it; a body with none yields an empty one. This function states
@@ -144,12 +161,15 @@ pub fn body_query_terms(path: &Path) -> Option<Vec<String>> {
 /// metadata is [`query_terms`]'s decision.
 pub fn sanitized_body_terms(text: &str) -> Vec<String> {
     let runs = body_runs(&strip_markup(text));
+    let han_only = is_han_only_body(&runs);
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for (script, run) in &runs {
-        if !script.keeps_term() || is_english_stopword(run) {
+        if !script.keeps_term() || contains_thai(run) || is_english_stopword(run) {
             continue;
         }
-        *counts.entry(run.clone()).or_insert(0) += 1;
+        for term in run_terms(*script, run, han_only) {
+            *counts.entry(term).or_insert(0) += 1;
+        }
     }
     let limit = if runs.iter().any(|(script, _)| script.is_cjk()) {
         CJK_BODY_QUERY_TERM_LIMIT
@@ -157,6 +177,58 @@ pub fn sanitized_body_terms(text: &str) -> Vec<String> {
         BODY_QUERY_TERM_LIMIT
     };
     top_terms(counts, limit)
+}
+
+/// Whether the runs make this a Han-only body (R5): at least one Han run, and no
+/// Hiragana and no Katakana anywhere.
+///
+/// This is a property of the script mix, not a language guess - nothing here reads
+/// a dictionary. A Japanese body with any kana keeps the #55 rule; a kanji-only
+/// Japanese body takes the bigram rule, which measured no worse on it (a whole-run
+/// term matched 2 of 4 documents and its bigrams 3 of 4, with no unrelated
+/// document either way).
+fn is_han_only_body(runs: &[(RunScript, String)]) -> bool {
+    let has_han = runs.iter().any(|(script, _)| *script == RunScript::Han);
+    let has_kana = runs
+        .iter()
+        .any(|(script, _)| matches!(script, RunScript::Hiragana | RunScript::Katakana));
+    has_han && !has_kana
+}
+
+/// The terms one run contributes: its two-character bigrams for a Han run of a
+/// Han-only body, otherwise the run itself.
+fn run_terms(script: RunScript, run: &str, han_only: bool) -> Vec<String> {
+    if han_only && script == RunScript::Han && run.chars().count() > 1 {
+        return han_bigrams(run);
+    }
+    vec![run.to_string()]
+}
+
+/// Every two-character window of `run`, in order and without repeats.
+///
+/// Windows overlap, so `我今天去公司开会` yields `我今` `今天` `天去` `去公` `公司`
+/// `司开` `开会`. A window that starts mid-word cannot match, which is why this is
+/// only used where a whole-run term is known not to match either (R5); the cap and
+/// the frequency order then pick the terms that repeat.
+fn han_bigrams(run: &str) -> Vec<String> {
+    let chars: Vec<char> = run.chars().collect();
+    let mut bigrams: Vec<String> = Vec::with_capacity(chars.len().saturating_sub(1));
+    for window in chars.windows(2) {
+        let bigram: String = window.iter().collect();
+        if !bigrams.contains(&bigram) {
+            bigrams.push(bigram);
+        }
+    }
+    bigrams
+}
+
+/// Whether `run` contains a Thai character (U+0E00..=U+0E7F).
+///
+/// Such a run cannot become a term (R6). A run that mixes Thai with Latin is
+/// dropped whole: the script split cannot tell where the Thai word ends, so the
+/// Latin part cannot be trusted either.
+fn contains_thai(run: &str) -> bool {
+    run.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c))
 }
 
 /// Term selection shared by the #51 rule and the older unsanitized body rule:
@@ -618,18 +690,20 @@ mod tests {
         }
     }
 
-    /// A format the body reader does not read (a PDF, an image) keeps the query
-    /// it had: the file name and metadata terms.
+    /// A format the body reader does not read (an image, a spreadsheet) keeps the
+    /// query it had: the file name and metadata terms. A document container is
+    /// read since issue #63; a container without a text layer falls back the same
+    /// way, which `tests/v142_document_body_text_test.rs` covers on macOS.
     #[test]
-    fn a_pdf_or_image_target_falls_back_to_name_and_metadata() {
+    fn a_format_the_reader_does_not_read_falls_back_to_name_and_metadata() {
         let scratch = Scratch::new("media-fallback");
-        let pdf = scratch.write("report-2026.pdf", b"%PDF-1.4 not text");
+        let sheet = scratch.write("report-2026.xlsx", b"PK\x03\x04 not text");
         let image = scratch.write("IMG_3020.png", b"\x89PNG not text");
         let cases = [
             (
-                pdf,
-                "report-2026.pdf",
-                "pdf",
+                sheet,
+                "report-2026.xlsx",
+                "xlsx",
                 vec!["2026".to_string(), "report".to_string()],
             ),
             (
@@ -643,7 +717,7 @@ mod tests {
             assert_eq!(
                 body_query_terms(&path),
                 None,
-                "{extension}: the reader refuses a media format"
+                "{extension}: the reader does not read this format"
             );
             let signals: Vec<String> = expected.iter().map(|term| format!("F:{term}")).collect();
             let signal_refs: Vec<&str> = signals.iter().map(String::as_str).collect();
@@ -875,9 +949,9 @@ mod tests {
                 &["ōsaka", "東京"],
             ),
             (
-                "a Han run is one term, however long (no character bigrams)",
-                "東京都庁 東京都庁 東京",
-                &["東京都庁", "東京"],
+                "a Han run of a kana body is one term, however long",
+                "東京都庁 の 東京",
+                &["東京", "東京都庁"],
             ),
         ];
         for (name, body, expected) in cases {
@@ -954,9 +1028,9 @@ mod tests {
                 &["会社", "住", "東京"],
             ),
             (
-                "the #51 fixture keeps its two terms",
+                "the #51 fixture is Han-only, so #62 R5 yields bigrams",
                 "東京都庁 東京都庁 東京",
-                &["東京都庁", "東京"],
+                &["東京", "京都", "都庁"],
             ),
             (
                 "the cap takes the first three, ties by code point",
@@ -1005,7 +1079,7 @@ mod tests {
     fn a_cjk_body_caps_at_three_terms() {
         assert_eq!(CJK_BODY_QUERY_TERM_LIMIT, 3);
         assert_eq!(
-            sanitized_body_terms("漢字 東京 大阪 京都 名古屋"),
+            sanitized_body_terms("漢字 東京 大阪 京都 名古屋 の"),
             vec!["京都", "名古屋", "大阪"],
             "five Han runs, three kept, ties by code point"
         );
@@ -1015,7 +1089,7 @@ mod tests {
             "Katakana alone makes a body a CJK body"
         );
         assert_eq!(
-            sanitized_body_terms("東京 東京 大阪 京都 名古屋 漢字"),
+            sanitized_body_terms("東京 東京 大阪 京都 名古屋 漢字 の"),
             vec!["東京", "京都", "名古屋"],
             "frequency first, then the code point order"
         );
@@ -1023,6 +1097,103 @@ mod tests {
             sanitized_body_terms("harbour lantern tide beacon コーヒー"),
             vec!["beacon", "harbour", "lantern"],
             "one Katakana run caps a Latin body too"
+        );
+    }
+
+    /// Issue #62 R5: a Han-only body (Han runs, no Hiragana, no Katakana) yields
+    /// two-character bigrams, and the ordinary CJK cap of three picks the terms
+    /// that repeat. Measured 2026-12-12: the whole-body term of
+    /// `我今天去公司开会` retrieved none of the sibling documents (0 of 1) while
+    /// three bigrams retrieved the one sharing a two-character word (1 of 1) and
+    /// added no unrelated document.
+    #[test]
+    fn a_han_only_body_yields_two_character_bigrams() {
+        // Ties are broken by the term in byte order, so a generated list can carry
+        // a mid-word slice (`去公` of `去公司`). In the OR shape that cannot
+        // suppress a matching term - it only fails to add one - which is why the
+        // measured query below still retrieved the sibling document.
+        assert_eq!(
+            sanitized_body_terms("我今天去公司开会"),
+            vec!["今天", "公司", "去公"],
+            "one whole-run term becomes its bigrams, capped at three"
+        );
+        assert_eq!(
+            sanitized_body_terms("我今天去公司开会。今天公司开会。"),
+            vec!["今天", "公司", "司开"],
+            "the bigrams shared by both sentences rank first"
+        );
+        assert_eq!(
+            sanitized_body_terms("駅"),
+            vec!["駅"],
+            "a one-character Han run stays itself: no bigram can be made from it"
+        );
+        assert_eq!(
+            sanitized_body_terms("駅舎"),
+            vec!["駅舎"],
+            "a two-character Han run is its own single bigram"
+        );
+    }
+
+    /// R5 is switched on by the script mix, not by a language guess: any kana
+    /// keeps the #55 rule (whole runs), which is what every Japanese body with
+    /// okurigana or particles looks like.
+    #[test]
+    fn a_body_with_kana_keeps_whole_han_runs() {
+        assert_eq!(
+            sanitized_body_terms("東京都に住んでいます。東京の会社に通っています。"),
+            vec!["会社", "住", "東京"],
+            "the #55 worked example is unchanged by #62"
+        );
+        assert_eq!(
+            sanitized_body_terms("東京都庁のコーヒー"),
+            vec!["コーヒー", "東京都庁"],
+            "a long Han run is not split when the body has Hiragana and Katakana"
+        );
+    }
+
+    /// Issue #62 R6: a Thai run is dropped, because the index and the query side
+    /// segment Thai differently - the whole-body term matched 0 of 7 measured Thai
+    /// documents, not even the one it came from - so a Thai-only body falls back
+    /// to the file name and metadata instead of sending a term that cannot match.
+    #[test]
+    fn a_thai_body_yields_no_term_and_falls_back() {
+        assert!(
+            sanitized_body_terms("รายงานประจำปีสำนักงาน").is_empty(),
+            "Thai alone yields no term"
+        );
+        assert_eq!(
+            sanitized_body_terms("รายงาน harbour"),
+            vec!["harbour"],
+            "a Thai run is dropped and the Latin run beside it is kept"
+        );
+
+        let scratch = Scratch::new("thai-fallback");
+        let path = scratch.write("note.txt", "รายงานประจำปีสำนักงาน\n".as_bytes());
+        let (query, source) = query_for(context(&path, "note.txt", "txt", &["F:note"]));
+        assert_eq!(
+            source,
+            QueryTermSource::NameAndMetadata,
+            "a Thai-only body falls back rather than sending an unmatchable term"
+        );
+        assert!(
+            query.contains("note"),
+            "the file name carries the query: {query}"
+        );
+    }
+
+    /// The Han-only body reaches the search boundary as an OR of content
+    /// predicates - the shape #55 chose for CJK terms - so the change is in the
+    /// terms only and not in the query builder.
+    #[test]
+    fn a_han_only_text_target_queries_with_ored_bigrams() {
+        let scratch = Scratch::new("han-only-query");
+        let path = scratch.write("note.txt", "我今天去公司开会\n".as_bytes());
+        let (query, source) = query_for(context(&path, "note.txt", "txt", &["F:note"]));
+        assert_eq!(source, QueryTermSource::Body);
+        assert_eq!(
+            query,
+            "kMDItemTextContent == '今天' || kMDItemTextContent == '公司' || kMDItemTextContent == '去公'",
+            "three bigrams, ORed, each a whole content predicate"
         );
     }
 

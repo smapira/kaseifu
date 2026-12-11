@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A document's own text is read through the macOS Spotlight importer, so
+  Discovery and `match_text_contains` see PDF, DOCX, HTML and RTF bodies (issue
+  #63).** The reader understood only `.txt`, `.md` and `.markdown`, so a PDF's
+  words never became query terms and a content rule could not key on them, even
+  though Spotlight itself indexes those formats and finds their siblings. The
+  text is now asked of the importer for that one file (`mdimport -t -d3`), which
+  extracts it locally and does not add the file to the index; `mdls` was measured
+  and returns `(null)` for `kMDItemTextContent` even for an indexed file, so the
+  index cannot be read back. Caps: 20 MiB of input (checked from metadata before
+  the importer starts), 1 MiB of extracted text, 5 s per file; a timeout kills and
+  reaps the child. Two refusals are named (`ImporterUnavailable`, `Timeout`) and a
+  document with no text layer is `Empty`, so a scanned PDF falls back to the file
+  name instead of matching on scraped bytes. Images, audio and video stay out of
+  scope (the image importer reports no text for a picture with drawn text) and the
+  policy that opts into `match_text_contains` widens with the same reader, which
+  is recorded in `documents/reference/safety.md`. `tests/v142_document_body_text_test.rs`.
+
 - **`kaseifu policy add` writes a `.kaseifu.toml` rule, and `policy list`
   reports what it holds (issue #60).** A caller that built the file itself had
   to know that every value is a quoted TOML string; a missing quote surfaced as
@@ -109,6 +126,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are unchanged, and a report written before the field parses as before.
 
 ### Changed
+
+- **A Han-only body is queried with two-character pairs, and a Thai body falls
+  back to the file name (issue #62).** A body written only in Han - Chinese, or a
+  Japanese heading without kana - was one term (the whole run), which the index
+  does not hold as a word: measured on an isolated indexed volume it retrieved
+  none of the target's siblings (0 of 1) while three of its two-character pairs
+  retrieved the one sharing a two-character word (1 of 1) and added no unrelated
+  document. Such a body now yields those pairs, capped at the existing three
+  terms and searched with the OR form the rule already used. A run containing
+  Thai is dropped instead: the index and the query side segment Thai differently,
+  so the whole-body term matched none of seven measured Thai documents - not even
+  the one it came from - and every prefix wildcard length measured was erratic
+  (2 of 3 siblings at four characters, 0 of 3 at seven, one query matching five of
+  six documents), so a Thai-only body falls back to the file name and metadata
+  rather than sending a term that cannot match. Japanese bodies with kana are
+  unchanged; the rejected prefix option and its numbers are in
+  `documents/plans/dev/20261212b-issue62-non-spacing-scripts.md`.
 
 - **A body written in Han or Katakana ORs its terms instead of ANDing them (same
   #55 follow-up).** `mdfind` ANDs the terms it is given, so the three-term rule

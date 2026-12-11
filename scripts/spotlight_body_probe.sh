@@ -180,26 +180,49 @@ printf 'corpus: %s files under %s\n\n' "$TOTAL" "$CORPUS"
 
 mdimport -i "$CORPUS" >/dev/null 2>&1 || true
 
-# Indexing is asynchronous. A single early answer is a false negative waiting to
-# be recorded, so wait for a non-zero count that is the same twice in a row; a
-# count of 0 is never treated as settled, because it is what an index that is
-# still filling in answers. Measured 2026-12-12: the same predicate returned 0
-# three seconds after the import and 2 once the index had settled.
-previous=0
+# Indexing is asynchronous and it fills in stages: the text attributes of every
+# file land first, and the Han/Thai term tables later. A single query that has
+# stopped moving is therefore not enough, and neither is "twice in a row" - two
+# samples fit inside one stage. Wait until the *whole answer vector* is identical
+# in three consecutive samples, and never treat an all-zero vector as settled
+# (that is what an index that is still filling in answers).
+#
+# Stability across volumes, measured 2026-12-12 on two freshly created volumes
+# with the same corpus, two samples each: the sibling counts below did not move
+# (Han bigrams 2/2, Thai prefix wildcard 2/2, Han whole sentence 0/2, Thai whole
+# sentence 0/2). What can move is whether a whole-sentence term matches *its own*
+# document (1 or 0 depending on the volume). So quote sibling counts, and read a
+# bare zero on a self-match as "no answer", not as a measurement.
+answer_vector() {
+    local zarnex zh th ru
+    zarnex=$(mdfind -onlyin "$CORPUS" "kMDItemTextContent == 'zarnex'" 2>/dev/null | wc -l | tr -d ' ')
+    zh=$(mdfind -onlyin "$CORPUS" "kMDItemTextContent == '开会' || kMDItemTextContent == '今天' || kMDItemTextContent == '公司'" 2>/dev/null | wc -l | tr -d ' ')
+    th=$(mdfind -onlyin "$CORPUS" "kMDItemTextContent == 'รายงาน*'" 2>/dev/null | wc -l | tr -d ' ')
+    ru=$(mdfind -onlyin "$CORPUS" 'московский о погоде прогноз сегодня' 2>/dev/null | wc -l | tr -d ' ')
+    printf '%s:%s:%s:%s' "$zarnex" "$zh" "$th" "$ru"
+}
+
+previous=""
+before_that=""
 settled=0
 for attempt in $(seq 1 40); do
-    count=$(mdfind -onlyin "$CORPUS" 'zarnex' 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$count" -gt 0 ] && [ "$count" = "$previous" ]; then settled=1; break; fi
+    current=$(answer_vector)
+    if [ "$current" = "$previous" ] && [ "$current" = "$before_that" ] \
+        && [ "${current%%:*}" != "0" ]; then
+        settled=1
+        break
+    fi
     # One re-import part-way through: an import that raced the volume coming up
-    # is the other way to sit at 0 forever.
-    if [ "$attempt" = "6" ]; then
+    # is the other way to sit at zero forever.
+    if [ "$attempt" = "8" ]; then
         mdimport -i "$CORPUS" >/dev/null 2>&1 || true
     fi
-    previous=$count
+    before_that=$previous
+    previous=$current
     sleep 3
 done
 if [ "$settled" != "1" ]; then
-    printf 'failed: the index never showed a stable non-zero count in 120 s\n' >&2
+    printf 'failed: the index never produced a stable non-zero answer in 120 s\n' >&2
     printf 'hint: check `mdutil -s %s` and that mdimport can read the corpus\n' \
         "$MOUNT" >&2
     exit 3

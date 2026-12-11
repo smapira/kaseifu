@@ -170,6 +170,12 @@ Latin) fits a different model: `kMDItemTextContent == '<term>'` matches when the
 **query-side segmentation of `term` equals an index-side token**, not when `term`
 is a prefix of one.
 
+Variance first, or the table will be over-read: on two separately created
+volumes with the same corpus (two samples each, 90 s of settling), the sibling
+counts were identical every time, while whether a *whole-sentence* term matched
+its own document moved between 0 and 1. Quote sibling counts; treat a bare zero
+on a self-match as "no answer".
+
 | Query | Indexed body | Matches |
 |---|---|---|
 | `== '今'` | `我今天去公司开会` | **no** (0 of 5)
