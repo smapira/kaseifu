@@ -125,7 +125,7 @@ What keeps a rule as bounded as a classifier move:
 | Destination must be relative to the workspace root | An absolute path, or a `.`/`..` element, is a policy error: exit 1, naming the file and the rule, nothing moves |
 | Destination must exist, must not be a guarded shape, must not collide | Refused by the same plan builder the classifier path uses |
 | Destination resolving outside the workspace through a symbolic link | Planned as REVIEW |
-| `match_text_contains` | Opt-in per rule; a rule without it reads nothing. `.txt`/`.md`/`.markdown` as UTF-8 at most 1 MiB, and `.pdf`/`.docx`/`.html`/`.htm`/`.rtf` through the macOS Spotlight importer (input at most 20 MiB, extracted text at most 1 MiB, 5 s per file; issue #63). A refused read is a non-match, never a path-only match |
+| `match_text_contains` | Opt-in per rule; a rule without it reads nothing. `.txt`/`.md`/`.markdown` as UTF-8 at most 1 MiB, and `.pdf`/`.docx`/`.html`/`.htm`/`.rtf` through the macOS Spotlight importer (input at most 20 MiB, extracted text at most 1 MiB, 15 s per file; issue #63). A refused read is a non-match, never a path-only match |
 | The body read for a rule | Never printed, logged or reported; the report names the rule, its pattern, the destination and the author's `reason` |
 | A policy that uses a field this binary does not know | Rejected when the policy is read: exit 1, nothing moves (fail closed) |
 

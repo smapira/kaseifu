@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extracts it locally and does not add the file to the index; `mdls` was measured
   and returns `(null)` for `kMDItemTextContent` even for an indexed file, so the
   index cannot be read back. Caps: 20 MiB of input (checked from metadata before
-  the importer starts), 1 MiB of extracted text, 5 s per file; a timeout kills and
-  reaps the child. Two refusals are named (`ImporterUnavailable`, `Timeout`) and a
+  the importer starts), 1 MiB of extracted text, 15 s per file; a timeout kills and
+  reaps the child. The cap was 5 s until CI showed that a cold importer
+  exceeds it on the first document of a run, so it now covers that start. Two refusals are named (`ImporterUnavailable`, `Timeout`) and a
   document with no text layer is `Empty`, so a scanned PDF falls back to the file
   name instead of matching on scraped bytes. Images, audio and video stay out of
   scope (the image importer reports no text for a picture with drawn text) and the

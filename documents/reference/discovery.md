@@ -123,7 +123,7 @@ The match itself is still a literal, case-sensitive `contains`, not a tokenizer.
 | Plain formats | `.txt`, `.md`, `.markdown` (extension compared case-insensitively), read as UTF-8 bytes. |
 | Document formats | `.pdf`, `.docx`, `.html`, `.htm`, `.rtf` are read by running the macOS Spotlight importer on that one file (`mdimport -t -d3`), which returns the file's own text without adding it to the index. Measured 2026-12-12: `mdls -name kMDItemTextContent` returns `(null)` for every format even when the file is indexed and searchable, so the index cannot be read back; the importer can. |
 | Size | Text and Markdown: at most 1 MiB (`MATCH_TEXT_MAX_BYTES`), checked from metadata first and again on the read. A document container: at most 20 MiB of input (`IMPORTER_INPUT_MAX_BYTES`), checked from metadata before the importer runs, and at most 1 MiB of extracted text. |
-| Time | A document container: 5 s (`IMPORTER_TIMEOUT`). The importer process is killed and reaped, so a hung extraction cannot stall a `select` panel or a batch. |
+| Time | A document container: 15 s (`IMPORTER_TIMEOUT`). A cold importer can need several seconds on the first file of a run; the cap covers that start. The importer process is killed and reaped, so a hung extraction cannot stall a `select` panel or a batch. |
 | Encoding | Text and Markdown: strict UTF-8. A document: whatever the importer returns, decoded from its escaped attribute value. |
 | Shape | A regular file (a symbolic link is followed to its target). |
 | Everything else | An image, audio, video, a spreadsheet, an archive or an unknown type is `UnsupportedFormat`, decided from the name before the file is touched. Images stay out of scope: the image importer reported `kMDItemTextContent = "<null>"` for a picture with drawn text, and OCR is a different cost class. |
@@ -144,7 +144,7 @@ the file.
 | `NotUtf8` | Text or Markdown that is not valid UTF-8. |
 | `Empty` | Nothing to read: an empty text file, or a document whose importer reported no text (a scanned PDF without a text layer, an image-only document). |
 | `ImporterUnavailable` | The platform importer could not be started, or its output did not carry a text attribute this reader understands. The output shape is parsed minimally on purpose: a future macOS that prints something else falls back to the file name instead of failing the run. |
-| `Timeout` | The importer did not answer within 5 s, and its process was killed. |
+| `Timeout` | The importer did not answer within 15 s, and its process was killed. |
 
 ### The fallback rule
 

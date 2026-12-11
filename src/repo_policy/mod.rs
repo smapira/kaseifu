@@ -305,10 +305,14 @@ pub const IMPORTER_INPUT_MAX_BYTES: u64 = 20 << 20;
 /// (issue #63).
 ///
 /// Measured 2026-12-12 on a synthetic corpus: 0.03 s for a one-page PDF and
-/// 0.8-1.0 s for a DOCX or an HTML file, process start included. Five seconds is
-/// the measured worst case with room for a cold importer; a file that needs longer
-/// is refused rather than allowed to stall `select` or a batch.
-pub const IMPORTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 0.8-1.0 s for a DOCX or an HTML file, process start included.
+///
+/// A cold importer is much slower than that: on the CI runner the first PDF and
+/// DOCX of a run each exceeded 5 s, which failed three tests while the same suite
+/// passed locally in under a second. Fifteen seconds covers that cold start and
+/// still bounds the stall: a file that needs longer is refused rather than
+/// allowed to hold `select` or a batch.
+pub const IMPORTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Why the candidate file's own text is not available as evidence (#42).
 ///

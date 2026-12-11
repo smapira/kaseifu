@@ -195,7 +195,7 @@ A' を選ぶ場合に実装前に確かめること（未検証）:
 | 平文（`.txt`/`.md`）| 1 MiB（現行 `MATCH_TEXT_MAX_BYTES`）| 変更しない |
 | コンテナ形式の入力（PDF/DOCX 等）| 20 MiB | 10 MB 級の PDF でも本文は小さい。まずは入力を弾く |
 | 抽出後の本文 | 1 MiB | 語を作るには十分。超えたら全文拒否（部分抽出しない）|
-| 1 ファイルの抽出時間 | 5 s（importer の spawn に待ち上限）| 実測 0.8〜1.0 s の 5 倍。超えたら拒否 |
+| 1 ファイルの抽出時間 | 15 s（importer の spawn に待ち上限）。当初 5 s にしたが、CI のコールド importer が 5 s を超えて 3 テストが落ちたため引き上げた | 実測はウォーム 0.03〜1.0 s、コールドは 5 s 超。超えたら拒否 |
 
 ### 3.5 ポリシー（`match_text_contains`）への影響
 
@@ -375,7 +375,7 @@ rm -f "$IMG"
 | 形式 | `.txt` / `.md` / `.markdown` は現行の UTF-8 読み。`.pdf` / `.docx` / `.html` / `.htm` / `.rtf` は importer。それ以外は `UnsupportedFormat`（名前で判定し、ファイルに触らない）|
 | 入力上限 | `IMPORTER_INPUT_MAX_BYTES` = 20 MiB。メタデータで先に判定し、超えたら importer を起動しない |
 | 本文上限 | `MATCH_TEXT_MAX_BYTES` = 1 MiB（既存）。超えたら全文拒否（部分抽出しない）|
-| 時間 | `IMPORTER_TIMEOUT` = 5 s。超えたら子プロセスを `kill` して `wait` し、`TextRefusal::Timeout` |
+| 時間 | `IMPORTER_TIMEOUT` = 15 s。超えたら子プロセスを `kill` して `wait` し、`TextRefusal::Timeout`。CI のコールド起動（初回 PDF/DOCX が 5 s 超）を受けて 5 s から引き上げた |
 | 新しい拒否 | `ImporterUnavailable`（起動不可・想定外の出力）、`Timeout`。`Empty` は「本文なし」（スキャン PDF、画像だけの文書）|
 | パース | `kMDItemTextContent = "..."` の行だけを取り、`\Uxxxx` を復号。閉じ引用符が無い・値が属性でない・行が無いは `ImporterUnavailable`（将来の macOS で壊れても降格するだけ）|
 | 差し替え | `TextSource` trait（`read_plain` / `read_imported`）と `extract_text_with`。単体テストは偽の source でディスパッチ・上限・拒否を固定し、importer の実物に依存しない |
