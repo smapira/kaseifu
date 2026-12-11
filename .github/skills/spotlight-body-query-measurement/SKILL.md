@@ -48,6 +48,22 @@ mdimport -i /Volumes/KASEIFUMEASURE/corpus
 mdfind -onlyin /Volumes/KASEIFUMEASURE/corpus "東京"
 ```
 
+**Wait until the count stops moving, not until the first non-zero answer.** A
+count that is stable for two consecutive polls is the minimum; a single early
+answer is a false negative waiting to be written down. Measured 2026-12-12: a
+query 3 seconds after `mdimport -i` returned 0 documents where the settled index
+returned 2 for the same predicate and corpus, and an `mdutil -s` in between
+reported `kMDConfigSearchLevelTransitioning`. If a measurement looks surprising
+in the direction of "nothing matches", re-run it after the count has been
+identical twice before recording or explaining it.
+```bash
+previous=-1; for _ in $(seq 1 30); do
+  count=$(mdfind -onlyin /Volumes/KASEIFUMEASURE/corpus "東京" | wc -l | tr -d ' ')
+  [ "$count" = "$previous" ] && break
+  previous=$count; sleep 3
+done
+```
+
 The volume label must be mountable at the path you then pass to `mdfind -onlyin`.
 
 ## 3. Take the terms from the implementation, not from a re-derivation
@@ -143,9 +159,38 @@ Rules that follow from it:
   four-document corpus a two-term query returned two files and a three-term query one.
 - One `kMDItemTextContent == 'term'` condition matches exactly like the bare word it
   replaces, which is why the OR form above works at all.
-- Index-side and query-side segmentation can disagree: `ภาษา` matched `ภาษาไทย` while
-  the full string did not. Scripts without spaces (Thai, Chinese written only in Han)
-  are therefore unreliable; #62 tracks them.
+- Index-side and query-side segmentation can disagree: `ภาษา` matched `ภาษาไทย`
+  while the full string did not. Scripts without spaces (Thai, Chinese written only in
+  Han) are therefore unreliable; #62 tracks them.
+
+### 7.1 Measured again, 2026-12-12: the match is a token, not a prefix
+
+A second corpus (32 synthetic files, Han, Thai, Cyrillic, Arabic, accented
+Latin) fits a different model: `kMDItemTextContent == '<term>'` matches when the
+**query-side segmentation of `term` equals an index-side token**, not when `term`
+is a prefix of one.
+
+| Query | Indexed body | Matches |
+|---|---|---|
+| `== '今'` | `我今天去公司开会` | **no** (0 of 5)
+| `== '今天'` | same | yes (4 of 5)
+| `== '我今'` | same | no
+| `== 'รายงาน'` | that word as the whole document | yes, once the index settled
+| `== 'ประจำปี'` | that word as the whole document | **no**
+| `== 'สำนักงาน'` | a document containing it | yes (5 of 7 Thai documents)
+| `== 'zar'` | `zarnex` | **no**
+| `== 'zarnex quillon'` | adjacent words | yes (phrase), but one document dropped out
+
+Under the prefix model `== '今'` and `== 'zar'` should have matched; they did not.
+Both models agree on what matters for a rule: **a slice that starts mid-word
+never matches**, and adding terms to a space-separated query can only shrink the
+result (the 5-term ASCII query matched 4 of 32 files; the same body's 2-term
+query matched 7).
+
+Do not re-derive a rule from the model alone - measure the exact terms the
+implementation produces, in the shape it will send them (§3 and §4 of this
+file).
+
 
 ## 8. One failure that is not a regression: a backgrounded quality gate
 

@@ -256,3 +256,22 @@ kaseifu --help | grep -F 'kaseifu skill show'
   compares bytes (not trimmed strings) and its no-write checks have a positive
   control (`config show` writes the completion script). No generated files or
   unrelated changes remain in the diff.
+
+## Verification on `main` (2026-12-12)
+
+The implementation is not stranded in a worktree: `2a97c99` ("feat: add skill
+show command and help entry") is an ancestor of `main` at `17cc025`, so every
+acceptance criterion below is checked against `main` itself, and #58 needs no
+further code. The issue stays open only for the owner's closure.
+
+| Criterion | Evidence on `main` |
+|---|---|
+| `--help` / `help` name the way to the skill file | `kaseifu help` prints the `Agent skill:` paragraph with `kaseifu skill show` and `skill install --to <DIR> --write` (`src/main.rs`, `after_help`) |
+| The skill body shown equals what `install --write` places | `kaseifu skill show` prints 18599 bytes, byte-identical to `src/skill/kaseifu/SKILL.md`; `src/skill/kaseifu/SKILL.md` and `.github/skills/kaseifu/SKILL.md` compare equal (`cmp`) |
+| Help and `show` write nothing | `tests/v139_skill_show_help_test.rs`, 9 tests, all PASS |
+| CLI help tests updated | `tests/v139_skill_show_help_test.rs` (new), `tests/v070_zero_config_p1_help_test.rs` (8 PASS), `tests/v109_skill_distribution_test.rs` (11 PASS) |
+| Docs | `documents/reference/cli/skill.md` documents `show` and the `--format` limit; `CHANGELOG.md` Unreleased carries the entry |
+
+Reproduce: `cargo test --test v139_skill_show_help_test --test
+v109_skill_distribution_test --test v070_zero_config_p1_help_test` (28 tests,
+0 failed) and `cmp src/skill/kaseifu/SKILL.md .github/skills/kaseifu/SKILL.md`.

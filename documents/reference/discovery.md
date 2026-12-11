@@ -91,9 +91,15 @@ The measurements and the decision record are in
 There is no case folding table and no word segmentation (the only Unicode
 dependency available is `unicode-normalization`); both costs are recorded in the
 decision record. Scripts that mark no word boundary are therefore not matched
-reliably at all: Thai is indexed as one word and the query side splits it, so a
-body containing `ภาษาไทย` does not match its own text. Thai stays outside the
-rule (that plan's R5).
+reliably: Spotlight segments Thai on the index side and again on the query side,
+and the two need not agree, so neither a whole sentence nor every single word
+matches. Measured 2026-12-12 on an isolated indexed volume: a body of
+`รายงานประจำปีสำนักงานกรุงเทพ` matched nothing at all, `== 'ประจำปี'` matched
+nothing even when that word was the whole document, while `== 'สำนักงาน'`
+matched every document containing it. Thai stays outside the rule (that plan's
+R5), so a Thai-only body produces terms that cannot match; issue #62 carries the
+proposal to fall back to the file name instead
+(`../plans/dev/20261212b-issue62-non-spacing-scripts.md`).
 
 The **policy** path is not affected: `match_text_contains` is a substring test
 over the path, not a tokenizer, so `repo_policy::extract_text` and the policy
