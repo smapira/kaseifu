@@ -123,9 +123,11 @@ $BENCH --workspace "$WS" scatter >/dev/null 2>&1 \
     || { printf 'failed: scatter\n' >&2; exit 2; }
 mdimport -i "$WS/workspace/scattered" >/dev/null 2>&1 || true
 
-# Wait with the bench's own gate rather than a single term: `check-index` probes
-# every scattered document by name and by content, and it refused an evaluation
-# when two of the 24 documents were still missing. Never record the first answer.
+# `check-index` samples a few documents rather than every one, so it can pass while
+# the rest of the corpus is still being indexed: two evaluations of the same
+# scattered corpus were seen to disagree by two inputs (2/6 and 4/6 on the test
+# split). Evaluate twice and keep the number only when both runs agree, retrying
+# while the index catches up. Never record a number the index has not settled for.
 ready=0
 for attempt in $(seq 1 40); do
     if $BENCH --workspace "$WS" check-index >/dev/null 2>&1; then ready=1; break; fi
@@ -140,9 +142,52 @@ if [ "$ready" != "1" ]; then
     exit 3
 fi
 
+measure() { # $1 = the json file the run writes; retries because a run can fail
+    local out="$1" tries=0
+    while [ "$tries" -lt 3 ]; do
+        if $BENCH --workspace "$WS" run --system kaseifu --qrels "$QRELS" --format json \
+            > "$out" 2>"$out.err"; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 3
+    done
+    printf 'failed: run --system kaseifu (last error follows)\n' >&2
+    tail -3 "$out.err" >&2 2>/dev/null || true
+    return 1
+}
+
 RUN_JSON="$WORK/run.json"
-$BENCH --workspace "$WS" run --system kaseifu --qrels "$QRELS" --format json \
-    > "$RUN_JSON" 2>/dev/null || { printf 'failed: run --system kaseifu\n' >&2; exit 2; }
+STABLE=0
+for attempt in $(seq 1 3); do
+    measure "$WORK/run-a.json" || { printf 'failed: run --system kaseifu\n' >&2; exit 2; }
+    sleep 2
+    measure "$WORK/run-b.json" || { printf 'failed: run --system kaseifu\n' >&2; exit 2; }
+    PICK=$(python3 - "$WORK/run-a.json" "$WORK/run-b.json" <<'PY'
+import json, sys
+
+def shape(path):
+    run = json.load(open(path)).get("results") or {}
+    recall = run.get("recall_at_k") or {}
+    return (run.get("hits"), run.get("evaluated"), recall.get("5"))
+
+a, b = shape(sys.argv[1]), shape(sys.argv[2])
+print("stable" if a == b else "two runs disagreed: %s vs %s" % (a, b))
+PY
+)
+    if [ "$PICK" = "stable" ]; then
+        cp "$WORK/run-b.json" "$RUN_JSON"
+        STABLE=1
+        break
+    fi
+    printf 'index still settling (%s); retrying\n' "$PICK" >&2
+    sleep 5
+done
+if [ "$STABLE" != "1" ]; then
+    printf 'failed: two evaluations of the same corpus disagreed; the index never settled\n' >&2
+    exit 3
+fi
+printf 'stability: two consecutive evaluations agreed\n'
 python3 - "$RUN_JSON" "$SPLIT" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))
