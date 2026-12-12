@@ -146,6 +146,7 @@ AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) befor
 | Understand discovery, the modules and the data flow | [Discovery](documents/reference/discovery.md) and [Architecture](documents/reference/architecture.md) |
 | Know what is sent, moved or written | [Safety](documents/reference/safety.md) |
 | Reproduce or read the TREC evaluation | [Benchmark](documents/reference/benchmark.md) |
+| Measure a body-query rule change without the TREC guest | [Benchmark](documents/reference/benchmark.md#the-labelled-corpus-that-is-not-trec), `tests/fixtures/quality-corpus`, `scripts/quality_baseline.sh` |
 | Build, test or contribute | [Development](documents/reference/development.md) and [AGENTS.md](AGENTS.md) |
 | Read the design record and the decisions | [Design](documents/design/README.md) and [plans](documents/plans/) |
 
@@ -195,11 +196,13 @@ baseline.
 - **This measures Discovery, not destination accuracy.** It is a 100-input
   pilot, not full-population performance, and unjudged documents are not
   counted as negative.
-- **Non-ASCII coverage is not evaluated.** TREC Robust04 is English-only. The
+- **Non-ASCII coverage is not evaluated here.** TREC Robust04 is English-only. The
   tokenizer retains Unicode alphanumeric runs but does not segment scripts
   without spaces; this benchmark provides no evidence of query quality for text
   whose word boundaries are not marked by spaces. See
-  [Discovery](documents/reference/discovery.md).
+  [Discovery](documents/reference/discovery.md). The labelled corpus below does
+  cover Japanese, Han-only, Thai, Russian and Arabic, but 24 documents detect a
+  regression rather than estimate coverage.
 - **Condition A's Spotlight index is incomplete** (6,426 orphaned path entries),
   so its candidate sets are a lower bound; B, C and D are complete.
 
@@ -209,6 +212,21 @@ experimental record (including Jev and the name-and-metadata ablation) are in
 [Benchmark](documents/reference/benchmark.md) and the [aggregate report](documents/plans/dev/20261128-trec-pilot-condition-a-results.md).
 The guest setup and run steps are in
 [benchmark-environment.md](documents/benchmark-environment.md).
+
+### A labelled corpus you can run
+
+TREC needs the guest and a qrels that cannot be redistributed, so that answer is
+never available on a laptop. `tests/fixtures/quality-corpus` holds a small public
+one instead: 24 synthetic documents in eight topics, a dev and a test split that
+share no topic, and a three-rule policy matrix. `bash scripts/quality_baseline.sh
+--split dev` (or `test`) measures it on an isolated indexed volume, prints the
+numbers with their denominators, and keeps a number only when two consecutive
+evaluations agree.
+
+That is the gate a body-query rule change has to pass. On 2026-12-12 it read: dev
+10 of 10 inputs, test 4 of 6, policy 10 of 10, format topics (PDF, DOCX, HTML,
+Shift_JIS) 4 of 4. The record is
+[the quality measurement plan](documents/plans/dev/20261212e-issue66-quality-measurement.md).
 
 ## Development
 
