@@ -144,9 +144,16 @@ fn readme_keeps_the_landing_sections_and_every_link_resolves() {
         files.len() >= 10,
         "the README hands its detail to documents: {files:?}"
     );
-    for target in files {
+    for (target, fragment) in files {
         let path = root.join(&target);
         assert!(path.exists(), "README links to a missing file: {target}");
+        if let Some(fragment) = fragment {
+            let document = std::fs::read_to_string(&path).expect("read the linked document");
+            assert!(
+                heading_anchors(&document).contains(&fragment),
+                "#{fragment} does not resolve to a heading in {target}"
+            );
+        }
     }
 }
 
@@ -166,7 +173,10 @@ fn link_targets(readme: &str) -> Vec<String> {
 
 /// Every relative Markdown link target (`](path)`), excluding anchors and
 /// absolute URLs, in order of appearance.
-fn relative_links(readme: &str) -> Vec<String> {
+/// Every relative link, as `(path, fragment)`. A link that carries an anchor
+/// splits into the file it opens and the heading inside it; an anchor-only link
+/// is checked against the README's own headings instead.
+fn relative_links(readme: &str) -> Vec<(String, Option<String>)> {
     let mut targets = Vec::new();
     let mut rest = readme;
     while let Some(index) = rest.find("](") {
@@ -178,7 +188,11 @@ fn relative_links(readme: &str) -> Vec<String> {
             && !target.starts_with("https://")
             && !target.starts_with("mailto:")
         {
-            targets.push(target.trim_start_matches("./").to_string());
+            let (path, fragment) = match target.split_once('#') {
+                Some((path, fragment)) => (path, Some(fragment.to_string())),
+                None => (target, None),
+            };
+            targets.push((path.trim_start_matches("./").to_string(), fragment));
         }
         rest = after;
     }
