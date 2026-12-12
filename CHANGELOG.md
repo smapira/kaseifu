@@ -128,6 +128,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Short function words of Arabic and Russian are dropped from a body query
+  (issue #64).** A space-separated query is ANDed, so a two-character Arabic
+  particle or a one-character Cyrillic preposition narrowed the result by itself.
+  Measured 2026-12-12 on an isolated indexed volume, one topic per language with a
+  sibling that shares every content word and lacks only the function word (3
+  documents each, the third being the false-positive check): Arabic `في` and
+  Russian `о` went from 1 of 3 documents (sibling 0 of 1) to 2 of 3 (sibling 1 of
+  1) once the particle was dropped, while no unrelated document was retrieved
+  either way. Vietnamese `đá` did not move (2 of 3 both ways), so the accented
+  Latin words keep their terms - a rule that changes no score only costs recall.
+  The rule is the script-and-length approximation rather than a vocabulary list,
+  because both scored the same and a list per language is a maintenance cost: a
+  run made only of Arabic letters of at most two characters, or only of Cyrillic
+  letters of at most one, is dropped; numerals, mixed runs and longer content
+  words are untouched. Measured numbers and the rejected options are in
+  `documents/plans/dev/20261212d-issue64-language-stopwords.md`.
+
 - **A text file that is not UTF-8 is decoded instead of refused, so a policy rule
   stops missing silently (issue #65).** `match_text_contains` read only UTF-8, so a
   Shift_JIS or EUC-JP document bound no rule and the miss was invisible; the body

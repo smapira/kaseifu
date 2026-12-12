@@ -164,7 +164,11 @@ pub fn sanitized_body_terms(text: &str) -> Vec<String> {
     let han_only = is_han_only_body(&runs);
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     for (script, run) in &runs {
-        if !script.keeps_term() || contains_thai(run) || is_english_stopword(run) {
+        if !script.keeps_term()
+            || contains_thai(run)
+            || is_english_stopword(run)
+            || is_short_function_word(run)
+        {
             continue;
         }
         for term in run_terms(*script, run, han_only) {
@@ -430,6 +434,48 @@ fn body_runs(text: &str) -> Vec<(RunScript, String)> {
     }
     closed.extend(open);
     closed
+}
+
+/// Whether `run` is a short function word of a script that separates words with
+/// spaces (issue #64).
+///
+/// English has a list; the two scripts below do not need one, because their
+/// function words are the short ones and the measured boundary is enough. Measured
+/// 2026-12-12 on an isolated indexed volume, one topic per language with a sibling
+/// that shares every content word and lacks only the function word (3 documents
+/// each, the third being the false-positive check):
+///
+/// | Language | Today | Function word dropped | This rule |
+/// |---|---|---|---|
+/// | Arabic (`في` kept / dropped) | 1 of 3 (sibling 0/1) | 2 of 3 (sibling 1/1) | 2 of 3 |
+/// | Russian (`о` kept / dropped) | 1 of 3 (sibling 0/1) | 2 of 3 (sibling 1/1) | 2 of 3 |
+/// | Vietnamese (`đá` kept / dropped) | 2 of 3 (sibling 1/1) | 2 of 3 | 2 of 3, no change |
+///
+/// So Arabic and Russian gain and Vietnamese does not, which is why the Latin
+/// accented cases keep their terms: a rule that changed nothing would only cost
+/// recall. The thresholds are the measured ones - two characters for Arabic, one
+/// for Cyrillic - and only a run that is entirely letters of that script counts, so
+/// a number, a mixed run or a longer content word is untouched. A dropped term can
+/// only widen a space-separated query, which is what recovered the sibling.
+fn is_short_function_word(run: &str) -> bool {
+    let length = run.chars().count();
+    if run.chars().all(is_arabic_letter) {
+        return length <= 2;
+    }
+    if run.chars().all(is_cyrillic_letter) {
+        return length <= 1;
+    }
+    false
+}
+
+/// Whether `c` is a letter in the Arabic block (U+0600..=U+06FF).
+fn is_arabic_letter(c: char) -> bool {
+    ('\u{0600}'..='\u{06FF}').contains(&c) && c.is_alphabetic()
+}
+
+/// Whether `c` is a letter in the Cyrillic block (U+0400..=U+04FF).
+fn is_cyrillic_letter(c: char) -> bool {
+    ('\u{0400}'..='\u{04FF}').contains(&c) && c.is_alphabetic()
 }
 
 /// English function words dropped from a body query (issue #51).
@@ -1194,6 +1240,43 @@ mod tests {
             query,
             "kMDItemTextContent == '今天' || kMDItemTextContent == '公司' || kMDItemTextContent == '去公'",
             "three bigrams, ORed, each a whole content predicate"
+        );
+    }
+
+    /// Issue #64: the short function words of Arabic and Russian are dropped, the
+    /// Vietnamese accented words are not (measured: no change), and the boundaries
+    /// are the measured ones.
+    #[test]
+    fn short_function_words_are_dropped_where_measured() {
+        assert_eq!(
+            sanitized_body_terms("في الرياض تقرير سنوي"),
+            vec!["الرياض", "تقرير", "سنوي"],
+            "Arabic: a two-character particle is dropped, content words stay"
+        );
+        assert_eq!(
+            sanitized_body_terms("о погоде москва прогноз"),
+            vec!["москва", "погоде", "прогноз"],
+            "Cyrillic: a one-character preposition is dropped"
+        );
+        assert_eq!(
+            sanitized_body_terms("cà phê sữa đá"),
+            vec!["cà", "phê", "sữa", "đá"],
+            "Vietnamese: no rule, because dropping đá changed nothing in measurement"
+        );
+        assert_eq!(
+            sanitized_body_terms("на москва"),
+            vec!["москва", "на"],
+            "Cyrillic two-character words are kept: the measured boundary is one"
+        );
+        assert_eq!(
+            sanitized_body_terms("لا ٢٠٢٦ تقرير"),
+            vec!["تقرير", "٢٠٢٦"],
+            "Arabic: a numeral run is not a function word"
+        );
+        assert_eq!(
+            sanitized_body_terms("コーヒー 東京"),
+            vec!["コーヒー", "東京"],
+            "Han and Katakana are untouched by this rule"
         );
     }
 

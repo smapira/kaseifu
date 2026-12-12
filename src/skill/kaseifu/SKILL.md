@@ -58,7 +58,11 @@ decision is inspectable before it happens, and the move is reversible after.
    Hiragana is not searched, and a Thai run is dropped entirely: the index and the
    query side segment Thai differently, so the whole-body term matched none of the
    measured Thai documents and no prefix length was stable. A Thai-only body
-   therefore falls back to the file name. The TREC evaluation is English-only and
+   therefore falls back to the file name. A run made only of Arabic letters and at
+   most two characters, or only of Cyrillic letters and at most one, is also
+   dropped: keeping such a particle cost the sibling in measurement, while dropping
+   it recovered one, and accented Latin words keep their terms because dropping
+   them changed nothing. The TREC evaluation is English-only and
    does not validate those cases. This query rule is separate from the
    classifier's input to Jev.
 

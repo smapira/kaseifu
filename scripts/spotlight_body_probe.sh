@@ -175,6 +175,19 @@ printf '%s\n' 'погода москва прогноз отчёт' > "$CORPUS/s
 printf '%s\n' 'รายงานประจำปีสำนักงานกรุงเทพ' > "$CORPUS/s62/th/target.txt"
 printf '%s\n' 'รายงานประจำปีสำนักงาน' > "$CORPUS/s62/th/report.txt"
 printf '%s\n' '我今天去公司开会' > "$CORPUS/s62/zh/target.txt"
+# Issue #64: one topic per language where a sibling shares every content word and
+# lacks only the function word. `other` shares part of the vocabulary and must stay
+# out: it is the false-positive check for a rule that drops terms.
+mkdir -p "$CORPUS/s64/ar" "$CORPUS/s64/ru" "$CORPUS/s64/vi"
+printf '%s\n' 'في الرياض تقرير سنوي' > "$CORPUS/s64/ar/target.txt"
+printf '%s\n' 'الرياض تقرير سنوي' > "$CORPUS/s64/ar/sib.txt"
+printf '%s\n' 'تقرير الرياض' > "$CORPUS/s64/ar/other.txt"
+printf '%s\n' 'о погоде москва прогноз' > "$CORPUS/s64/ru/target.txt"
+printf '%s\n' 'погоде москва прогноз' > "$CORPUS/s64/ru/sib.txt"
+printf '%s\n' 'москва прогноз' > "$CORPUS/s64/ru/other.txt"
+printf '%s\n' 'cà phê sữa đá' > "$CORPUS/s64/vi/target.txt"
+printf '%s\n' 'cà phê sữa' > "$CORPUS/s64/vi/sib.txt"
+printf '%s\n' 'cà phê' > "$CORPUS/s64/vi/other.txt"
 printf '%s\n' '今天公司开会通知' > "$CORPUS/s62/zh/note.txt"
 
 # Issue #65: the same two documents in UTF-8 and in Shift_JIS, plus one mixed
@@ -286,6 +299,73 @@ hits "prefix wildcard: รายงาน*" "kMDItemTextContent == 'รายง
 printf '\n== Cyrillic one-character function word\n'
 hits "AND with о" 'московский о погоде прогноз сегодня'
 hits "AND without о" 'московский погоде прогноз сегодня'
+
+printf '\n== Shift_JIS body (issue #65)\n'
+scoped() { # label, subdir, predicate
+    local found count
+    found=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null \
+        | sed "s#^$CORPUS/$2/##" | sort | tr '\n' ' ')
+    count=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null | wc -l | tr -d ' ')
+    printf '%-44s %2s/2  %s\n' "$1" "$count" "$found"
+}
+if [ "$SJIS" = "1" ]; then
+    # The main settle check watches a s63 document; the s65 tree is indexed in the
+    # same pass but can land later, and a zero here would be a false negative.
+    printf 's65 files: %s\n' "$(find "$CORPUS/s65" -type f | wc -l | tr -d ' ')"
+    previous=-1
+    for attempt in $(seq 1 40); do
+        count=$(mdfind -onlyin "$CORPUS/s65/utf8" "会社" 2>/dev/null | wc -l | tr -d ' ')
+        [ "$count" -gt 0 ] && [ "$count" = "$previous" ] && break
+        if [ "$attempt" = "6" ] || [ "$attempt" = "15" ]; then
+            mdimport -i "$CORPUS/s65" >/dev/null 2>&1 || true
+        fi
+        previous=$count
+        sleep 3
+    done
+    printf 's65 settled at %s\n' "$count"
+    scoped "UTF-8 control: 会社" s65/utf8 "会社"
+    scoped "Shift_JIS: 会社" s65/sjis "会社"
+    scoped "mixed: decoded OR terms" s65/mixed \
+        "kMDItemTextContent == '会社' || kMDItemTextContent == '東京'"
+else
+    printf 'skipped: iconv is not on PATH\n'
+fi
+
+printf '\n== issue #64: language-specific function words\n'
+# The s64 tree is indexed in the same pass as the rest, but it can land later; a
+# zero here would be a false negative. Wait for a non-zero count that repeats.
+previous=0
+for attempt in $(seq 1 40); do
+    count=$(mdfind -onlyin "$CORPUS/s64" "الرياض" 2>/dev/null | wc -l | tr -d ' ')
+    [ "$count" -gt 0 ] && [ "$count" = "$previous" ] && break
+    if [ "$attempt" = "6" ] || [ "$attempt" = "15" ]; then
+        mdimport -i "$CORPUS/s64" >/dev/null 2>&1 || true
+    fi
+    previous=$count
+    sleep 3
+done
+printf 's64 settled at %s\n' "$count"
+# Each language has a target, a `sib` that shares every content word and lacks only
+# the function word, and an `other` that shares part of the vocabulary. `current` is
+# the shape the rule sends today (a space-separated AND); the other two rows are the
+# candidate rules: drop a listed function word, or drop short tokens in that script.
+scoped_hits() { # label, subdir, predicate
+    local found count
+    found=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null \
+        | sed "s#^$CORPUS/$2/##" | sort | tr '\n' ' ')
+    count=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null | wc -l | tr -d ' ')
+    printf '%-40s %2s/3  %s\n' "$1" "$count" "$found"
+}
+scoped_hits "ar current (في kept)" s64/ar 'في الرياض تقرير سنوي'
+scoped_hits "ar drop في (lexicon)" s64/ar 'الرياض تقرير سنوي'
+scoped_hits "ar drop <=2 chars (script)" s64/ar 'الرياض تقرير سنوي'
+scoped_hits "ru current (о kept)" s64/ru 'о погоде москва прогноз'
+scoped_hits "ru drop о (lexicon)" s64/ru 'погоде москва прогноз'
+scoped_hits "ru drop <=1 char (script)" s64/ru 'погоде москва прогноз'
+scoped_hits "vi current (đá kept)" s64/vi 'cà phê sữa đá'
+scoped_hits "vi drop đá (lexicon)" s64/vi 'cà phê sữa'
+scoped_hits "vi drop <=2 chars (script)" s64/vi 'cà phê sữa'
+
 
 printf '\n== Shift_JIS body (issue #65)\n'
 scoped() { # label, subdir, predicate

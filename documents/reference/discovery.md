@@ -67,6 +67,7 @@ Applied to the text `repo_policy::extract_text` returns:
 | 8. Cap | At most **3** terms when the body yielded a Han or Katakana run, at most **20** otherwise. Frequency descending, ties broken by the term in byte order (code point order for UTF-8). A shorter list is never padded. |
 | 9. Han-only body | When the body has Han runs and **no Hiragana and no Katakana** (Chinese, or a Japanese heading without kana), each Han run of two or more characters yields its **two-character bigrams** instead of one whole-run term (issue #62). A one-character run stays itself. |
 | 10. Thai | A run containing a Thai character (U+0E00–U+0E7F) is **dropped** (issue #62): Spotlight segments Thai differently on the index side and the query side, so the term cannot match. A Thai-only body therefore yields no term and falls back to the file name and metadata. |
+| 11. Short function words | A run made only of Arabic letters and at most **2** characters, or only of Cyrillic letters and at most **1** character, is **dropped** (issue #64). Measured 2026-12-12 with one topic per language (3 documents each, the third being the false-positive check): keeping the particle gave 1 of 3 and dropping it 2 of 3 for both Arabic (`في`) and Russian (`о`), while Vietnamese (`đá`) did not move (2 of 3 either way) and therefore keeps its terms. The threshold is the measured one per script, and numerals or longer content words are untouched. |
 
 Han, Katakana and Latin terms are used **whole**, and there is no word
 segmentation. The reason is measured, not stylistic:
