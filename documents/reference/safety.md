@@ -79,6 +79,10 @@ need is never guessed to fill a gap.
   of issue #63, recorded here because it widens what a policy may key on.
 - Images, audio and video are still not read as text: an image has no OCR path in
   the reader, and its evidence stays the capture metadata.
+- A text file need not be UTF-8. A byte-order mark wins, valid UTF-8 is used as it
+  is, and Shift_JIS or EUC-JP is decoded when the detector names one of them. A
+  binary file is refused (`Binary`) rather than decoded into a body, so a policy
+  will not match on a decoded archive or image (issue #65).
 - `KASEIFU_DEBUG=1` prints to stderr: the query-term source and count, the hit
   count, candidate counts and scores, and the paths involved. It never prints a
   term taken from a document body.
@@ -125,7 +129,7 @@ What keeps a rule as bounded as a classifier move:
 | Destination must be relative to the workspace root | An absolute path, or a `.`/`..` element, is a policy error: exit 1, naming the file and the rule, nothing moves |
 | Destination must exist, must not be a guarded shape, must not collide | Refused by the same plan builder the classifier path uses |
 | Destination resolving outside the workspace through a symbolic link | Planned as REVIEW |
-| `match_text_contains` | Opt-in per rule; a rule without it reads nothing. `.txt`/`.md`/`.markdown` as UTF-8 at most 1 MiB, and `.pdf`/`.docx`/`.html`/`.htm`/`.rtf` through the macOS Spotlight importer (input at most 20 MiB, extracted text at most 1 MiB, 15 s per file; issue #63). A refused read is a non-match, never a path-only match |
+| `match_text_contains` | Opt-in per rule; a rule without it reads nothing. `.txt`/`.md`/`.markdown` decoded from a byte-order mark, UTF-8, Shift_JIS or EUC-JP at most 1 MiB, and `.pdf`/`.docx`/`.html`/`.htm`/`.rtf` through the macOS Spotlight importer (input at most 20 MiB, extracted text at most 1 MiB, 15 s per file; issue #63/#65). A refused read is a non-match, never a path-only match |
 | The body read for a rule | Never printed, logged or reported; the report names the rule, its pattern, the destination and the author's `reason` |
 | A policy that uses a field this binary does not know | Rejected when the policy is read: exit 1, nothing moves (fail closed) |
 

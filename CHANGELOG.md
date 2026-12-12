@@ -128,6 +128,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A text file that is not UTF-8 is decoded instead of refused, so a policy rule
+  stops missing silently (issue #65).** `match_text_contains` read only UTF-8, so a
+  Shift_JIS or EUC-JP document bound no rule and the miss was invisible; the body
+  reader now honours a byte-order mark (UTF-8, UTF-16LE, UTF-16BE, and a UTF-32
+  mark is refused rather than read as UTF-16), takes valid UTF-8 as it is, and
+  decodes Shift_JIS or EUC-JP when the detector names one of them. Bytes with a NUL,
+  or a decoded body that is mostly control characters, are refused as `Binary`, and
+  a Western single-byte guess is refused on purpose: decoding anything into text
+  would let a rule match on an image or an archive. Dependencies: `encoding_rs` was
+  already built for this binary (reqwest uses it for HTTP charsets), and
+  `chardetng` (57 KB of source, MIT OR Apache-2.0, no dependencies of its own) picks
+  between the two Japanese encodings. Discovery gains only in a **mixed** folder - a
+  folder where every document is Shift_JIS has no body text in the Spotlight index
+  at all, measured 0 of 2 documents against 2 of 2 as UTF-8, so decoding the target
+  cannot add candidates there. Measured on an isolated volume: a Shift_JIS target
+  went from no Spotlight candidate to two directories, and the index still carried
+  only the UTF-8 bodies (3 of 4 files). `documents/reference/discovery.md` and
+  `safety.md` record both effects. `tests/v143_legacy_encoding_test.rs`.
+
 - **A Han-only body is queried with two-character pairs, and a Thai body falls
   back to the file name (issue #62).** A body written only in Han - Chinese, or a
   Japanese heading without kana - was one term (the whole run), which the index

@@ -106,6 +106,7 @@
 //! `operations::plan::build_rule_move_plan`, next to the same checks the other
 //! plan builders use.
 
+mod decoding;
 mod glob;
 mod importer;
 mod toml;
@@ -343,8 +344,14 @@ pub enum TextRefusal {
     TooLarge,
     /// `metadata`, `open` or `read` failed (missing, unreadable, permission).
     Unreadable,
-    /// Not valid UTF-8, so there is no decoded text to compare.
+    /// Not valid UTF-8 and not a legacy encoding this reader is confident about:
+    /// a byte-order-marked UTF-16 or UTF-8 file is decoded, and Shift_JIS or EUC-JP
+    /// is decoded when the detector names one of them (issue #65).
     NotUtf8,
+    /// No byte-order mark and no legacy encoding this reader accepts: the bytes
+    /// look like an image, an archive, a PDF or other binary. Refused rather than
+    /// guessed into a body, so a rule cannot match on a decoded blob of noise.
+    Binary,
     /// Valid UTF-8 with nothing in it, or an importer that reported no text (a
     /// scanned PDF without a text layer, an image-only document).
     Empty,
@@ -458,10 +465,10 @@ fn read_plain_text(file: &Path) -> std::result::Result<String, TextRefusal> {
     if bytes.len() as u64 > MATCH_TEXT_MAX_BYTES {
         return Err(TextRefusal::TooLarge);
     }
-    // UTF-8 text only: a file that is not valid UTF-8 is not evidence, so the
-    // rule falls through rather than matching bytes that happen to spell the
-    // needle after a lossy decode (decision 4 / 6, and what the docs promise).
-    let body = String::from_utf8(bytes).map_err(|_| TextRefusal::NotUtf8)?;
+    // Encodings (issue #65): a byte-order mark wins, valid UTF-8 needs no guess,
+    // and Shift_JIS / EUC-JP are decoded when the detector names one of them. A
+    // refused decode is still a non-match, so an undecodable file binds no rule.
+    let body = decoding::decode_text(&bytes)?;
     if body.is_empty() {
         return Err(TextRefusal::Empty);
     }
@@ -1359,11 +1366,21 @@ mod tests {
             "exactly at the cap is still evidence"
         );
 
-        // Not UTF-8: bytes that merely spell the needle must not become
-        // evidence, or the "UTF-8 text only" contract would be a lie.
+        // Not text at all: a binary file never becomes evidence, whatever it
+        // happens to spell.
         let binary = dir.join("binary.md");
-        std::fs::write(&binary, b"\xff\xfe needle text \x80").expect("write");
-        assert_eq!(reader.read(&binary), None, "invalid UTF-8 is no evidence");
+        std::fs::write(&binary, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").expect("write");
+        assert_eq!(reader.read(&binary), None, "binary bytes are no evidence");
+
+        // A legacy encoding is evidence since issue #65: `会社` saved as Shift_JIS
+        // (`iconv -f UTF-8 -t SHIFT_JIS`) reads as the same two characters.
+        let legacy = dir.join("legacy.md");
+        std::fs::write(&legacy, b"\x89\xEF\x8E\xD0 note").expect("write");
+        assert_eq!(
+            reader.read(&legacy).as_deref(),
+            Some("会社 note"),
+            "Shift_JIS is decoded rather than refused"
+        );
 
         let missing = dir.join("gone.md");
         assert_eq!(

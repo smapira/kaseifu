@@ -42,7 +42,8 @@ decision is inspectable before it happens, and the move is reversible after.
    disappears and never changes meaning. `watch` emits one JSON object per
    line.
 6. Discovery can use the target's text to form a local Spotlight query. It reads
-   strict UTF-8 `.txt`, `.md` or `.markdown` files up to 1 MiB, and asks the
+   `.txt`, `.md` or `.markdown` files up to 1 MiB - UTF-8, or Shift_JIS / EUC-JP
+   decoded (a byte-order mark wins, and a binary file is refused) - and asks the
    macOS Spotlight importer for `.pdf`, `.docx`, `.html` and `.rtf` bodies (20 MiB
    of input, 1 MiB of text, 15 s per file). It normalizes the body and selects at
    most 3 terms when the body contains a Han or Katakana run (20 otherwise); a
@@ -219,9 +220,11 @@ and is refused). `match_glob` must match the whole path, and `match_contains`
 (optional) requires its strings to appear in the same relative path - directory
 names and the file name, never the file body. `match_text_contains` (optional,
 one literal string) adds the file's own text as one more AND condition: it is
-opt-in per rule, so a rule without it reads nothing; UTF-8 plain text and Markdown
-(`.txt`, `.md`, `.markdown`) are read directly and PDF, DOCX, HTML and RTF through
-the macOS Spotlight importer (20 MiB of input, 1 MiB of text, 15 s per file), the
+opt-in per rule, so a rule without it reads nothing; plain text and Markdown
+(`.txt`, `.md`, `.markdown`, decoded from a byte-order mark, UTF-8, Shift_JIS or
+EUC-JP; a binary file is refused) are read directly and PDF, DOCX, HTML and RTF
+through the macOS Spotlight importer (20 MiB of input, 1 MiB of text, 15 s per
+file), the
 match is a case-sensitive substring, and images, video and OCR are out of scope. A
 file that cannot be read (unsupported format, unreadable, over the cap, empty, no
 text layer) makes the rule miss - it never falls back to the path alone. The text
