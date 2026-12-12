@@ -1,0 +1,6 @@
+6 0 t6-target 1
+6 0 t6-sibling 1
+7 0 t7-target 1
+7 0 t7-sibling 1
+8 0 t8-target 1
+8 0 t8-sibling 1

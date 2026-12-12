@@ -1,0 +1,22 @@
+# Issue #66 policy fixture: three rules, ten files, and an expected match for each
+# file in tests/v144_quality_policy_recall_test.rs. Change the labels only together
+# with that test and the plan document.
+[[rule]]
+name = "invoice-body"
+match_glob = "invoices/**"
+match_text_contains = "invoice"
+destination = "filed/invoices/"
+reason = "an invoice body"
+
+[[rule]]
+name = "meeting-body"
+match_glob = "notes/**"
+match_text_contains = "会議"
+destination = "filed/meetings/"
+reason = "a meeting note body"
+
+[[rule]]
+name = "archive-path"
+match_glob = "archive/**"
+destination = "filed/archive/"
+reason = "path only"
