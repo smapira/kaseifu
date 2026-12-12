@@ -82,6 +82,17 @@ segmentation. The reason is measured, not stylistic:
   two-term query returned two files, a three-term query returned one, and a
   seven-term bigram query returned none. That is why a non-alphabetic body is
   capped at three.
+- A body query that returns **no file at all** is asked once more with its first
+  **3** terms (issue #67, decided 2026-12-12). The retry is taken only when all
+  three hold: the first attempt returned no file, the terms came from the body,
+  and the query carried more than three terms. It never repeats, and it never
+  widens an input that already matched - so an unrelated document cannot start
+  appearing out of a query that was working - at the cost of one extra `mdfind`
+  call on the inputs that returned no candidate. Name-and-metadata queries are
+  never retried: their terms are a short file name already. The boundary is the
+  measured one (`../plans/dev/20261212f-issue67-body-term-limit.md`): on the #66
+  corpus the sibling appeared at three terms and disappeared at five, and a cap
+  of five left the test split at 2 of 6 while three reached 4 of 6.
 - A bare `||` is not an OR here (`東京 || 会社` matched nothing), but ORing one
   `kMDItemTextContent == '<term>'` condition per term is: on the same corpus the
   three ANDed terms returned no sibling document (0 of 3) and the same three
@@ -265,6 +276,7 @@ a `destination already exists`.
 | Raw Spotlight hits fetched and scored | 10,000 (`mdfind` has no result limit; truncating before ranking made the result depend on hit order) |
 | Candidate destinations returned | 50, after ranking (this is what bounds the Jev payload and the `discover` listing) |
 | Body query terms | 20, or 3 when the body contains a Han or Katakana run |
+| Second attempt (issue #67) | One per input at most: a body query with more than 3 terms that returned no file is asked once more with its first 3 terms |
 | Body text read | 1 MiB, plain text and Markdown only |
 | Search scope | `--roots`, else the configured roots, else the home directory |
 

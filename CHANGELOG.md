@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A body query that matched nothing is asked once more with three terms
+  (issue #67).** `mdfind` ANDs the terms it is given, so a long body query is as
+  strict as its length: a sibling that shares most of the target's words is
+  hidden by the one word it lacks, and the query returned nothing at all. The
+  scan now takes one second attempt, and only when all three hold - the first
+  attempt returned no file, the query came from the document body, and it
+  carried more than three terms. The retry uses the first three terms, which is
+  where the measured corpus put the boundary: the sibling appeared at three
+  terms and disappeared at five, and raising the cap to five left the test split
+  at 2 of 6 while three reached 4 of 6
+  (`documents/plans/dev/20261212f-issue67-body-term-limit.md`). It never
+  repeats - an input that already matched keeps its full query, so a working
+  input cannot start pulling unrelated files - and name-and-metadata queries,
+  whose terms are a short file name already, are never retried. The product
+  path and the benchmark both scan through `scan_similar_files_with`, so the
+  measurement and the shipped behaviour cannot drift apart. The price is one
+  extra `mdfind` call, paid only by inputs that returned no candidate at all
+  (measured at 100-190 ms).
+  `src/discovery/similarity.rs` (`retry_applies`, `scan_similar_files_once`).
+
 - **A document's own text is read through the macOS Spotlight importer, so
   Discovery and `match_text_contains` see PDF, DOCX, HTML and RTF bodies (issue
   #63).** The reader understood only `.txt`, `.md` and `.markdown`, so a PDF's

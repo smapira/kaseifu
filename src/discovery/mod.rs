@@ -19,8 +19,8 @@ pub use candidates::{
 };
 pub use destinations::is_excluded_destination;
 pub use query_terms::{
-    BODY_QUERY_TERM_LIMIT, CJK_BODY_QUERY_TERM_LIMIT, QueryTermSource, QueryTerms,
-    body_query_terms, query_terms, sanitized_body_terms,
+    BODY_QUERY_RETRY_TERM_LIMIT, BODY_QUERY_TERM_LIMIT, CJK_BODY_QUERY_TERM_LIMIT, QueryTermSource,
+    QueryTerms, body_query_terms, query_terms, sanitized_body_terms,
 };
 pub use scope::{resolve_scope, resolve_scope_with};
 pub use scoring::{

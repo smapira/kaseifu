@@ -1,7 +1,7 @@
 # 本文クエリの語数上限（#67）— 案ごとの実測比較
 
-Last updated: 2026-12-12. Status: **測定のみ**。製品コードは `main` のまま
-（`780add8`）。どの案も採用は決まっていない。
+Last updated: 2026-12-12. Status: **実装済み（C）**。利用者の判断（2026-12-12）で
+C を採用。測定は未実施（下の §8.3）。
 
 ## 0. 何を比べたのか
 
@@ -176,3 +176,60 @@ wide 行）。**A は実装が最小**（定数 1 つ）で、既存テストの
 C だけは実装しないと測れない。A の結果から、0 件だった入力でだけ 3 語の
 再問い合わせが走るので、**精度は A と同値**（dev 10 / 10、test 4 / 6）と推定できる。
 この推定は C を実装した時点で確かめること。
+
+## 8. 実装（C、2026-12-12）
+
+### 8.1 何を変えたか
+
+| ファイル | 変更 |
+|---|---|
+| `src/discovery/query_terms.rs` | 定数 `BODY_QUERY_RETRY_TERM_LIMIT = 3` を追加。なぜ 3 か（5 語では test が 2 / 6 のまま、3 語で 4 / 6）を doc コメントに書き、本書 §2.1 を参照させた |
+| `src/discovery/similarity.rs` | `scan_similar_files_with` を「1 回だけ走査する `scan_similar_files_once`」と「再問い合わせを判断する `retry_applies`」に分けた。`find_similar_files_with` も同じ経路を通るので、製品と bench で規則が 1 つ |
+| `src/discovery/mod.rs` | 新しい定数を再公開（既存の `BODY_QUERY_TERM_LIMIT` と同じ並び）|
+| `CHANGELOG.md` | `[Unreleased] / Added` に 1 項（既存の書き方に合わせ、条件・実測値・テスト先を書いた）|
+| `documents/reference/discovery.md` | 検索式の節に再問い合わせの条件を、Limits 表に「1 入力につき 1 回まで」の行を追加 |
+
+再問い合わせが走る条件（`retry_applies`）は 3 つの論理積: **最初の走査が 0 件**、
+**語が本文由来**（`QueryTermSource::Body`）、**語数が `BODY_QUERY_RETRY_TERM_LIMIT`
+より多い**。走るのは 1 入力につき最大 1 回で、2 回目の結果をそのまま返す
+（語をさらに減らすループは無い）。`target_indexed` だけは 1 回目の答えを残す
+—「索引が対象を知っているか」はクエリではなく対象の事実なので、再問い合わせの
+当たりで `true` に変わってはいけない。
+
+### 8.2 テスト
+
+追加（`src/discovery/similarity.rs`、検索関数を差し替える既存の作りに合わせ、
+実物の Spotlight に依存しない）:
+
+| テスト | 確かめていること |
+|---|---|
+| `a_body_query_that_matched_nothing_is_asked_once_more_with_three_terms` | 0 件 + 本文 + 5 語 → 2 回検索し、2 回目は先頭 3 語。その結果が候補になる |
+| `a_body_query_that_matched_a_file_is_never_widened` | 初回が 1 件以上 → 1 回で終わる（広げない）|
+| `name_and_metadata_terms_are_never_retried` | 名前・メタデータ由来は 0 件でも 1 回で終わる |
+| `a_body_query_at_the_retry_limit_is_not_retried` | 語が上限（3 語）以下なら 1 回で終わる |
+| `the_retry_result_becomes_the_candidates_without_moving_the_index_fact` | 再問い合わせの結果が候補になり、対象自身は候補から外れ、`target_indexed` は 1 回目のまま |
+
+更新（「1 入力につき検索は 1 回」を前提にしていた 2 件）:
+
+- `src/discovery/query_terms.rs` の `query_for`: 「本文なら 1 回だけ再検索しうる」に変更。
+- `tests/v090_trec_benchmark_test.rs` の
+  `v090_the_discovery_search_path_is_the_product_search_path`: 製品経路と bench 経路で
+  4 回（各 2 回）になり、**両経路が同じ並びを送る**ことを確かめる形にした。
+
+### 8.3 §7 の推定を確かめた（2026-12-12、親の検証）
+
+C を実装した状態で、`scripts/quality_baseline.sh`（`9736efc` の「2 回続けて一致
+したときだけ採る」版）を dev と test の両方で回した。
+
+| 指標 | dev | test |
+|---|---|---|
+| 評価入力 | 10 | 6 |
+| hit@1 / recall@5 | **10 / 10** | **4 / 6** |
+| 候補 0 件の入力 | 0 / 10 | 2 / 6 |
+| ポリシー一致 | 10 / 10 | （同じ行列）|
+| 形式上題 | 4 / 4 | ― |
+
+推定どおり A と同じ精度で、基準（dev 8 / 10・test 2 / 6）を上回る。残る 2 件は
+タイ語（`t6`）で、語数上限の外側。形式上題とポリシー一致は基準から動いていない。
+「動いていた入力を広げない」ことは、初回が 1 件以上なら再走査しない
+`a_body_query_that_matched_a_file_is_never_widened` で固定してある。

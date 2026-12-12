@@ -924,7 +924,14 @@ fn v090_the_discovery_search_path_is_the_product_search_path() {
     .expect("benchmark path runs");
 
     let queries = observed.lock().unwrap().clone();
-    assert_eq!(queries.len(), 2, "both paths searched once: {queries:?}");
+    // Each path searches once, plus one retry when the first body query matched
+    // nothing (issue #67 decision C): 4 searches in total, 2 per path, and the
+    // two paths must agree on both.
+    assert_eq!(
+        queries.len(),
+        4,
+        "both paths search twice (attempt + retry): {queries:?}"
+    );
     // The word *set* must match. The order inside the query is not stable in
     // the product either: `extract_terms` collects from a `HashSet`
     // (src/discovery/search_terms.rs:13), whose iteration order varies between
@@ -933,8 +940,13 @@ fn v090_the_discovery_search_path_is_the_product_search_path() {
     // depend on that order, and the test compares sets accordingly.
     assert_eq!(
         word_set(&queries[0]),
-        word_set(&queries[1]),
+        word_set(&queries[2]),
         "the benchmark must send the same query terms as Discovery"
+    );
+    assert_eq!(
+        word_set(&queries[1]),
+        word_set(&queries[3]),
+        "the retry must match too"
     );
 
     // The recorded query is the product query for this document, not a

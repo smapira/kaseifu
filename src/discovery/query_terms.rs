@@ -41,6 +41,20 @@ use crate::repo_policy::extract_text;
 /// Katakana run uses [`CJK_BODY_QUERY_TERM_LIMIT`] instead.
 pub const BODY_QUERY_TERM_LIMIT: usize = 20;
 
+/// Number of distinct body terms the second attempt carries when the first one
+/// matched no file at all (issue #67 decision C, 2026-12-12).
+///
+/// `mdfind` ANDs the terms, so a body query is as strict as it is long: one word
+/// the sibling does not share hides the sibling. The measured corpus
+/// (`documents/plans/dev/20261212f-issue67-body-term-limit.md` §2.1-2.2) has
+/// inputs whose sibling appears at three terms and disappears at five - raising
+/// the cap to 5 left the test split at 2 of 6 while 3 reached 4 of 6 - so the
+/// retry uses three. It is one retry per input and never a loop
+/// ([`crate::discovery::scan_similar_files_with`]): a run that already matched
+/// keeps its full term set, and a run that matched nothing gains one wider
+/// query rather than a succession of them.
+pub const BODY_QUERY_RETRY_TERM_LIMIT: usize = 3;
+
 /// Number of distinct terms a body query carries when the body yields at least
 /// one Han or Katakana run (`documents/plans/dev/20261205c-non-ascii-proposal.md`
 /// R4).
@@ -702,7 +716,14 @@ mod tests {
         })
         .expect("discovery runs");
         let queries = queries.borrow();
-        assert_eq!(queries.len(), 1, "exactly one search: {queries:?}");
+        assert!(!queries.is_empty(), "no search was sent");
+        // A body query that matched nothing is asked once more with fewer terms
+        // (issue #67 decision C), so a body may carry two searches. The rule
+        // under test is the first one.
+        assert!(
+            queries.len() == 1 || (source == QueryTermSource::Body && queries.len() == 2),
+            "a body query may be repeated once and nothing else: {queries:?}"
+        );
         (queries[0].clone(), source)
     }
 

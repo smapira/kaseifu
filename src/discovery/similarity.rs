@@ -4,7 +4,7 @@ use crate::discovery::destinations::is_excluded_destination;
 use crate::discovery::{MAX_SPOTLIGHT_HITS, QueryTermSource, SimilarFile, scoring};
 use crate::platform::macos::spotlight;
 
-use super::query_terms::contains_cjk;
+use super::query_terms::{BODY_QUERY_RETRY_TERM_LIMIT, contains_cjk};
 
 /// A similar-file scan plus the one index fact discovery cannot infer later.
 ///
@@ -72,7 +72,75 @@ where
 
 /// [`find_similar_files_with`] that also reports whether the index knows the
 /// target (see [`SimilarFiles::target_indexed`]).
+///
+/// The second attempt of issue #67 (decision C): a body query that matched no
+/// file is asked once more with its first [`BODY_QUERY_RETRY_TERM_LIMIT`] terms,
+/// and one retry is the most any input gets. A query that matched something is
+/// never widened, so the retry cannot pull unrelated files out of an input that
+/// already worked; the price is one extra `mdfind` call, paid only by the inputs
+/// that returned nothing.
 pub fn scan_similar_files_with<F>(
+    terms: &[String],
+    source: QueryTermSource,
+    target_file_name: &str,
+    target_ext: Option<&str>,
+    target_path: &Path,
+    target_parent: &str,
+    search: F,
+) -> anyhow::Result<SimilarFiles>
+where
+    F: Fn(&str, usize) -> anyhow::Result<Vec<String>>,
+{
+    let first = scan_similar_files_once(
+        terms,
+        source,
+        target_file_name,
+        target_ext,
+        target_path,
+        target_parent,
+        &search,
+    )?;
+    if !retry_applies(&first, terms, source) {
+        return Ok(first);
+    }
+    let retry_terms = &terms[..BODY_QUERY_RETRY_TERM_LIMIT];
+    // The counts, never the words: on the product path they can be words from
+    // the target document's body.
+    crate::debug!(
+        "no file matched {} body terms; retrying with {}",
+        terms.len(),
+        retry_terms.len()
+    );
+    let retried = scan_similar_files_once(
+        retry_terms,
+        source,
+        target_file_name,
+        target_ext,
+        target_path,
+        target_parent,
+        &search,
+    )?;
+    Ok(SimilarFiles {
+        // The index fact is about the target, not about the query, so the first
+        // answer stays: the retry must not turn "the index does not know this
+        // file" into "it does" by matching something else.
+        target_indexed: first.target_indexed,
+        ..retried
+    })
+}
+
+/// Whether the first attempt earned the second one: a body query that matched no
+/// file and carries more terms than the retry would use. Name-and-metadata terms
+/// are never retried - the file name is short already, and narrowing it further
+/// would search for a fragment of it.
+fn retry_applies(scan: &SimilarFiles, terms: &[String], source: QueryTermSource) -> bool {
+    scan.files.is_empty()
+        && source == QueryTermSource::Body
+        && terms.len() > BODY_QUERY_RETRY_TERM_LIMIT
+}
+
+/// One scan: build the query, ask the index, keep the usable hits.
+fn scan_similar_files_once<F>(
     terms: &[String],
     source: QueryTermSource,
     target_file_name: &str,
@@ -293,6 +361,8 @@ fn is_query_safe(term: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     fn terms(list: &[&str]) -> Vec<String> {
@@ -359,5 +429,176 @@ mod tests {
         );
         assert!(query.contains("kMDItemFSName == '*IMG*'c"), "{query}");
         assert!(query.contains("kMDItemFSName == '*3020*'c"), "{query}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The second attempt (issue #67 decision C)
+    // -----------------------------------------------------------------------
+
+    /// A scratch directory under the build tree.
+    ///
+    /// It is inside `target/` rather than `std::env::temp_dir()` because on
+    /// macOS the temporary directory's first component is a directory kaseifu's
+    /// destination rules exclude.
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("tmp")
+                .join(format!("kaseifu-retry-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("dir")).expect("scratch directory");
+            Self { root }
+        }
+
+        fn write(&self, name: &str) -> String {
+            let path = self.root.join(name);
+            std::fs::write(&path, "harbour lantern night tide").expect("scratch file");
+            path.to_string_lossy().to_string()
+        }
+
+        fn target(&self) -> String {
+            self.write("target.txt")
+        }
+
+        /// A file the search boundary would return, in a directory of its own.
+        fn sibling(&self) -> String {
+            self.write("dir/sibling.txt")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// One scan through a search boundary that answers from `answers` (one list
+    /// per call) and records every query it was asked.
+    fn scan_with(
+        terms: &[String],
+        source: QueryTermSource,
+        target: &str,
+        answers: Vec<Vec<String>>,
+    ) -> (SimilarFiles, Vec<String>) {
+        let queries: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let answers = RefCell::new(answers.into_iter());
+        let scan = scan_similar_files_with(
+            terms,
+            source,
+            "target.txt",
+            Some("txt"),
+            Path::new(target),
+            "",
+            |query, _limit| {
+                queries.borrow_mut().push(query.to_string());
+                Ok(answers.borrow_mut().next().unwrap_or_default())
+            },
+        )
+        .expect("the scan runs");
+        let queries = queries.into_inner();
+        (scan, queries)
+    }
+
+    /// A body query that matched nothing is asked once more, with the first
+    /// [`BODY_QUERY_RETRY_TERM_LIMIT`] terms and no more.
+    #[test]
+    fn a_body_query_that_matched_nothing_is_asked_once_more_with_three_terms() {
+        let scratch = Scratch::new("retry-fires");
+        let target = scratch.target();
+        let sibling = scratch.sibling();
+        let terms = terms(&["harbour", "lantern", "night", "tide", "buoy"]);
+        let (scan, queries) = scan_with(
+            &terms,
+            QueryTermSource::Body,
+            &target,
+            vec![Vec::new(), vec![sibling.clone()]],
+        );
+        assert_eq!(queries.len(), 2, "one retry: {queries:?}");
+        assert_eq!(queries[0], "harbour lantern night tide buoy");
+        assert_eq!(queries[1], "harbour lantern night");
+        assert_eq!(scan.files.len(), 1, "the retry's hit is the candidate");
+        assert_eq!(scan.files[0].path, PathBuf::from(sibling));
+    }
+
+    /// A body query that already matched a file keeps its full term set: the
+    /// retry is for inputs that returned nothing.
+    #[test]
+    fn a_body_query_that_matched_a_file_is_never_widened() {
+        let scratch = Scratch::new("retry-skipped");
+        let target = scratch.target();
+        let sibling = scratch.sibling();
+        let terms = terms(&["harbour", "lantern", "night", "tide", "buoy"]);
+        let (scan, queries) = scan_with(
+            &terms,
+            QueryTermSource::Body,
+            &target,
+            vec![vec![sibling.clone()]],
+        );
+        assert_eq!(queries.len(), 1, "no retry: {queries:?}");
+        assert_eq!(queries[0], "harbour lantern night tide buoy");
+        assert_eq!(scan.files.len(), 1);
+    }
+
+    /// Name-and-metadata terms are never retried: the file name is short
+    /// already, and narrowing it would search for a fragment of it.
+    #[test]
+    fn name_and_metadata_terms_are_never_retried() {
+        let scratch = Scratch::new("retry-metadata");
+        let target = scratch.target();
+        let terms = terms(&["harbour", "lantern", "night", "tide", "buoy", "chart"]);
+        let (scan, queries) = scan_with(
+            &terms,
+            QueryTermSource::NameAndMetadata,
+            &target,
+            vec![Vec::new(), vec![scratch.sibling()]],
+        );
+        assert_eq!(queries.len(), 1, "no retry: {queries:?}");
+        assert!(scan.files.is_empty());
+    }
+
+    /// A body query at the retry limit has nothing to narrow to, so it is asked
+    /// once - the retry never loops.
+    #[test]
+    fn a_body_query_at_the_retry_limit_is_not_retried() {
+        let scratch = Scratch::new("retry-at-limit");
+        let target = scratch.target();
+        let terms = terms(&["harbour", "lantern", "night"]);
+        let (scan, queries) = scan_with(
+            &terms,
+            QueryTermSource::Body,
+            &target,
+            vec![Vec::new(), vec![scratch.sibling()]],
+        );
+        assert_eq!(queries.len(), 1, "no retry: {queries:?}");
+        assert!(scan.files.is_empty());
+    }
+
+    /// The retry's hits become the candidates, the target stays out of its own
+    /// evidence, and the index fact stays the first answer.
+    #[test]
+    fn the_retry_result_becomes_the_candidates_without_moving_the_index_fact() {
+        let scratch = Scratch::new("retry-result");
+        let target = scratch.target();
+        let sibling = scratch.sibling();
+        let terms = terms(&["harbour", "lantern", "night", "tide", "buoy"]);
+        let (scan, queries) = scan_with(
+            &terms,
+            QueryTermSource::Body,
+            &target,
+            vec![Vec::new(), vec![target.clone(), sibling.clone()]],
+        );
+        assert_eq!(queries.len(), 2);
+        assert_eq!(scan.files.len(), 1, "the target is never its own evidence");
+        assert_eq!(scan.files[0].path, PathBuf::from(sibling));
+        assert_eq!(
+            scan.target_indexed,
+            Some(false),
+            "the first attempt is what says whether the index knows the target"
+        );
     }
 }
