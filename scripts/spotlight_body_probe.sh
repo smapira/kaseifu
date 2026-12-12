@@ -20,6 +20,8 @@
 #   3. Does a Han-only (Chinese) body term match anything, and does a two-
 #      character bigram query chain do better?
 #   4. Does a Thai body term match, and what does a prefix wildcard do?
+#   5. Does a Shift_JIS `.txt` get indexed at all, and what would decoding the
+#      target's body buy (issue #65)?
 # The numbers this prints for the 2026-12-12 corpus are recorded in
 # documents/plans/dev/20261212a-issue63-body-formats.md and
 # documents/plans/dev/20261212b-issue62-non-spacing-scripts.md.
@@ -175,6 +177,27 @@ printf '%s\n' 'รายงานประจำปีสำนักงาน' 
 printf '%s\n' '我今天去公司开会' > "$CORPUS/s62/zh/target.txt"
 printf '%s\n' '今天公司开会通知' > "$CORPUS/s62/zh/note.txt"
 
+# Issue #65: the same two documents in UTF-8 and in Shift_JIS, plus one mixed
+# folder (Shift_JIS target, UTF-8 sibling). iconv is not required: without it the
+# section reports that it was skipped.
+mkdir -p "$CORPUS/s65/sjis/inbox" "$CORPUS/s65/sjis/topic-a" \
+    "$CORPUS/s65/utf8/inbox" "$CORPUS/s65/utf8/topic-a" \
+    "$CORPUS/s65/mixed/inbox" "$CORPUS/s65/mixed/topic-a"
+printf '%s\n' '東京都に住んでいます。東京の会社に通っています。' > "$WORK/s65-1.txt"
+printf '%s\n' '東京の会社に通っています。東京都の天気は晴れです。' > "$WORK/s65-2.txt"
+cp "$WORK/s65-1.txt" "$CORPUS/s65/utf8/inbox/note.txt"
+cp "$WORK/s65-2.txt" "$CORPUS/s65/utf8/topic-a/report.txt"
+SJIS=0
+if command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t SHIFT_JIS "$WORK/s65-1.txt" > "$CORPUS/s65/sjis/inbox/note.txt" \
+        && iconv -f UTF-8 -t SHIFT_JIS "$WORK/s65-2.txt" > "$CORPUS/s65/sjis/topic-a/report.txt" \
+        && SJIS=1 || SJIS=0
+fi
+if [ "$SJIS" = "1" ]; then
+    iconv -f UTF-8 -t SHIFT_JIS "$WORK/s65-1.txt" > "$CORPUS/s65/mixed/inbox/note.txt"
+    cp "$WORK/s65-2.txt" "$CORPUS/s65/mixed/topic-a/report.txt"
+fi
+
 TOTAL=$(find "$CORPUS" -type f | wc -l | tr -d ' ')
 printf 'corpus: %s files under %s\n\n' "$TOTAL" "$CORPUS"
 
@@ -263,6 +286,37 @@ hits "prefix wildcard: รายงาน*" "kMDItemTextContent == 'รายง
 printf '\n== Cyrillic one-character function word\n'
 hits "AND with о" 'московский о погоде прогноз сегодня'
 hits "AND without о" 'московский погоде прогноз сегодня'
+
+printf '\n== Shift_JIS body (issue #65)\n'
+scoped() { # label, subdir, predicate
+    local found count
+    found=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null \
+        | sed "s#^$CORPUS/$2/##" | sort | tr '\n' ' ')
+    count=$(mdfind -onlyin "$CORPUS/$2" "$3" 2>/dev/null | wc -l | tr -d ' ')
+    printf '%-44s %2s/2  %s\n' "$1" "$count" "$found"
+}
+if [ "$SJIS" = "1" ]; then
+    # The main settle check watches a s63 document; the s65 tree is indexed in the
+    # same pass but can land later, and a zero here would be a false negative.
+    printf 's65 files: %s\n' "$(find "$CORPUS/s65" -type f | wc -l | tr -d ' ')"
+    previous=-1
+    for attempt in $(seq 1 40); do
+        count=$(mdfind -onlyin "$CORPUS/s65/utf8" "会社" 2>/dev/null | wc -l | tr -d ' ')
+        [ "$count" -gt 0 ] && [ "$count" = "$previous" ] && break
+        if [ "$attempt" = "6" ] || [ "$attempt" = "15" ]; then
+            mdimport -i "$CORPUS/s65" >/dev/null 2>&1 || true
+        fi
+        previous=$count
+        sleep 3
+    done
+    printf 's65 settled at %s\n' "$count"
+    scoped "UTF-8 control: 会社" s65/utf8 "会社"
+    scoped "Shift_JIS: 会社" s65/sjis "会社"
+    scoped "mixed: decoded OR terms" s65/mixed \
+        "kMDItemTextContent == '会社' || kMDItemTextContent == '東京'"
+else
+    printf 'skipped: iconv is not on PATH\n'
+fi
 
 printf '\nprobe complete. Corpus shape and the 2026-12-12 numbers are in the\n'
 printf 'plan documents for issue #62 and #63.\n'
