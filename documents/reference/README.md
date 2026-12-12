@@ -24,7 +24,7 @@ confused.
 | [cli.md](cli.md) | What can I run, with which options and defaults, what does it print, and what does it refuse? Index of one page per command. |
 | [discovery.md](discovery.md) | How does kaseifu decide which folders are candidate destinations? |
 | [safety.md](safety.md) | What is allowed to move a file, what is never sent anywhere, and what fails closed? |
-| [benchmark.md](benchmark.md) | What does the TREC Robust04 comparison measure, and what do its numbers mean? |
+| [benchmark.md](benchmark.md) | What does the TREC Robust04 comparison measure, what do its numbers mean, and where is the labelled corpus that gates body-query rules? |
 
 ## Neighbouring documents
 

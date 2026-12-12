@@ -290,7 +290,9 @@ defines for that type.
 ## Product path and benchmark systems
 
 The benchmark can pin one query rule or one ordering at a time. That is a
-research surface, not a product feature.
+research surface, not a product feature. The second attempt (issue #67) sits in
+the shared scan, so a pinned body arm carries it too; the `metadata` arm never
+retries, because name-and-metadata terms are not a body query.
 
 | Name | Where it exists | What it is |
 |---|---|---|

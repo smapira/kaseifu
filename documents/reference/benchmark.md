@@ -4,10 +4,12 @@
 
 Status: **benchmark-only**. The harness is the separate research binary
 `kaseifu-bench`; no `kaseifu` command calls it and no `kaseifu` setting selects a
-benchmark system. One product default - the body query rule - was adopted after a
-measurement plus an explicit owner decision; the record is in
+benchmark system. Two product defaults were adopted after a measurement plus an
+explicit owner decision: the body query rule (the record is in
 [../plans/dev/20261201b-discovery-body-term-normalization.md](../plans/dev/20261201b-discovery-body-term-normalization.md),
-section 0.
+section 0) and the second, three-term attempt a body query makes when it returns
+nothing (issue #67,
+[../plans/dev/20261212f-issue67-body-term-limit.md](../plans/dev/20261212f-issue67-body-term-limit.md)).
 
 How to build the guest, verify the index, scatter the corpus and drive a run is
 in [../benchmark-environment.md](../benchmark-environment.md). This page is the
@@ -44,7 +46,7 @@ The frozen input set is a 100-input D2D manifest, seed 42, candidate depth
 | `bm25` | In-memory inverted index over every corpus body, `k1=1.2`, `b=0.75` | corpus bodies |
 | `tfidf` | In-memory cosine similarity over every corpus body | corpus bodies |
 | `spotlight` | Body-term query against the Spotlight index, `mdfind` order (10,000-hit window) | its own full-text index |
-| `kaseifu` | Product Discovery terms and product document score, corpus-scoped | the target's body (`<TEXT>` or the whole file), else name and metadata |
+| `kaseifu` | Product Discovery terms and product document score, corpus-scoped; an input that returns no file is asked once more with three terms (issue #67) | the target's body (`<TEXT>` or the whole file), else name and metadata |
 | `jev` | File-choice rerank over the Spotlight top-20 (at most 20 offered) | the target `<TEXT>` body plus candidate names |
 
 These are end-to-end pipeline results, not retrieval quality under equal
@@ -80,6 +82,27 @@ its denominator, its skipped inputs and its error and timeout counts; no table
 mixes two denominator conventions. For deterministic systems `Hit@1` equals
 `Candidate Hit@1`.
 
+The harness writes this metric as `recall_at_k`. `scripts/quality_baseline.sh`
+prints it as `recall@5`, which is the same number there: each input in that
+corpus has exactly one labelled positive, so candidate hit and recall coincide.
+
+## The labelled corpus that is not TREC
+
+TREC needs the guest, a 528,155-document corpus and a private qrels. A rule
+change needs a number the same afternoon, and one a third party can reproduce
+without either. `tests/fixtures/quality-corpus` supplies it: 24 synthetic
+documents (8 topics x target, sibling, unrelated), TREC-form qrels with a dev
+and a test split that share no topic, and a three-rule policy matrix. The text
+is invented, so the corpus can be public.
+
+`bash scripts/quality_baseline.sh --split dev|test` builds the corpus into a
+bench workspace on an isolated indexed volume, reads the bench's own `hit@1` and
+`recall_at_k`, runs the policy matrix, and measures the four format topics
+(PDF, DOCX, HTML, Shift_JIS) through `discover` because `scatter` fixes every
+extension to `.txt`. It records a number only when two consecutive evaluations
+agree; when they do not, the index has not settled and it exits without
+a number. The gate is "not worse than the record in the plan document".
+
 ## What the body-term work found
 
 Summary of the aggregate results; the tables are in the report (see below).
@@ -102,6 +125,8 @@ Summary of the aggregate results; the tables are in the report (see below).
 | The body-term rule decision, including the exact term rules | [../plans/dev/20261201b-discovery-body-term-normalization.md](../plans/dev/20261201b-discovery-body-term-normalization.md) |
 | The scope and calibration plan behind the path-shape coefficients | [../plans/dev/20261201a-issue23-discovery-scope-and-calibration-plan.md](../plans/dev/20261201a-issue23-discovery-scope-and-calibration-plan.md) |
 | The verification and privacy workflow used for every run | [../../.github/skills/trec-robust04-validation/SKILL.md](../../.github/skills/trec-robust04-validation/SKILL.md) |
+| The labelled quality corpus, its baseline numbers and the gate | [../plans/dev/20261212e-issue66-quality-measurement.md](../plans/dev/20261212e-issue66-quality-measurement.md) |
+| The comparison that added the second body-query attempt | [../plans/dev/20261212f-issue67-body-term-limit.md](../plans/dev/20261212f-issue67-body-term-limit.md) |
 | The published charts | The Hit@1 chart and its result table are in the [README](../../README.md#benchmark); the per-K and latency charts are below. |
 
 The report is the record. This page does not repeat its tables, and no result
@@ -153,6 +178,13 @@ millisecond increments.
   real-index calibration is blocked. See [discovery.md](discovery.md).
 - Spotlight's order carries ±0.02 run-to-run noise; differences below that are
   not a finding.
+- Latency does not compare across the issue #67 change. The `kaseifu` system now
+  asks a second question on inputs that returned nothing, which costs one
+  `mdfind` call (100-190 ms on the labelled corpus). Every recorded TREC round
+  predates that change.
+- The labelled corpus is 24 synthetic documents with one unrelated document per
+  topic. It catches a rule regression; it does not estimate an error rate on real
+  files, and its numbers are not comparable with the TREC tables.
 - This is a 100-input pilot, not full-population performance, and a Discovery
   result is not a test of the full destination decision.
 

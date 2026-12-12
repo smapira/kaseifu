@@ -116,6 +116,12 @@ mdfind -onlyin /Volumes/KASEIFUMEASURE/corpus \
   precision claim from one target.
 - The corpus is synthetic text only. Never copy a user's document, path, or a TREC body
   into a measurement file or a report.
+- **Do not invent a corpus for a body-query rule change.** `tests/fixtures/quality-corpus`
+  already holds a labelled one (24 synthetic documents, 8 topics, dev and test splits that
+  share no topic, a policy matrix) and `bash scripts/quality_baseline.sh --split dev|test`
+  measures it with the bench's own `hit@1` and `recall_at_k`. Its record is
+  `documents/plans/dev/20261212e-issue66-quality-measurement.md`, and that page states the
+  gate: a rule change must not make either split worse.
 
 ## 6. Confirm through the product path when you can
 
