@@ -121,6 +121,7 @@ does rename videos.
 | `classify` | Decide where a file belongs; moves nothing |
 | `organize`, `move` | Decide and, with `--execute`, move one file or folder; or move files into a directory with no decision and no classifier |
 | `cluster` | File a directory's flat files into the folders they belong in |
+| `upload` | Send files or folders to Amazon S3 (dry run by default; the local copy stays) |
 | `label` | Propose a content-based name (dry run by default) |
 | `watch` | Watch directories and organize changed files automatically |
 | `undo` | Restore files moved by earlier runs, newest first |
@@ -139,7 +140,7 @@ AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) befor
 | If you want to | Read |
 |---|---|
 | Install, upgrade or remove kaseifu | [Installation](documents/guides/installation.md) |
-| Classify, organize, group, label, watch or undo | [Usage](documents/guides/usage.md) |
+| Classify, organize, group, label, watch, upload or undo | [Usage](documents/guides/usage.md) |
 | Set the API key, configure roots or write a repository policy | [Configuration](documents/guides/configuration.md) |
 | Fix a missing candidate, an auth error or a build error | [Troubleshooting](documents/guides/troubleshooting.md) |
 | Look up an option, default or JSON field | [CLI reference](documents/reference/cli.md) |
@@ -157,6 +158,7 @@ AI agents: read the [Kaseifu agent skill](.github/skills/kaseifu/SKILL.md) befor
 - **Journaled moves.** Every executed move is recorded in a SQLite database, and `undo` reverses it.
 - **Collision detection.** If a file already exists at the destination, the move is refused and flagged for review.
 - **Bounded upload.** Jev receives the target's own text and the candidate names, never candidate bodies, never full paths.
+- **File bytes leave the machine only on `kaseifu upload --execute`.** The dry run sends nothing and reads no credential; the local file is never moved or deleted, and `undo` does not delete an uploaded object.
 - **Model attribution.** File meaning and attributes come from Apple's on-device model and the Jev classifier; kaseifu validates only the shape of their answers.
 
 The full rule set, including what `--execute` may touch and what is written to

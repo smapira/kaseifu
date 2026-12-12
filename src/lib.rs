@@ -40,4 +40,5 @@ pub mod semantic;
 pub mod skill;
 pub mod storage;
 pub mod uninstall;
+pub mod upload;
 pub mod watch;

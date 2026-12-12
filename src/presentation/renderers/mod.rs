@@ -8,3 +8,4 @@ pub mod policy;
 pub mod select;
 pub mod skill;
 pub mod uninstall;
+pub mod upload;

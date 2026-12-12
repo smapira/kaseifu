@@ -23,6 +23,8 @@ path = "src/bin/kaseifu_bench.rs"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+aws-config = "1.14.0"
+aws-sdk-s3 = "1.165.0"
 chardetng = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }

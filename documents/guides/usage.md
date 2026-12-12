@@ -138,6 +138,40 @@ files into one `YYYY-MM-DD` folder per day, one level below the base, from each
 file's date and leaves undated files in place with a reason.
 → [options](../reference/cli/cluster.md)
 
+## Upload files and folders to Amazon S3
+
+`upload` copies files and folders into a bucket and leaves the local copies
+where they are. Nothing is classified, and the only key rule is
+`<prefix>/<relative path>`: a folder keeps its own name.
+
+```bash
+kaseifu upload ~/Pictures/2024 --to s3://bkt/backup            # dry run, nothing sent
+kaseifu upload ~/Pictures/2024 --to s3://bkt/backup --execute  # send it
+kaseifu upload ~/Desktop/report.pdf --to s3://bkt/reports --execute
+```
+
+The dry run is the confirmation: it prints the bucket, the key, the size, the
+content type and, when the flag or the environment gave one, the region, and it
+reads no credential and sends nothing. Nothing is prompted.
+
+An object that already exists is **not** replaced: each file is sent with
+`If-None-Match: *`, so that one file fails and the others still go.
+`--overwrite` replaces it, and a replaced object cannot be brought back.
+
+Credentials come from the AWS default chain (environment variables, `~/.aws`
+with `AWS_PROFILE`, SSO, an instance role). kaseifu never takes a key as a flag
+and never prints one; when the chain finds none, the error names what to set and
+nothing is sent. The region is `--region`, else `AWS_REGION` or
+`AWS_DEFAULT_REGION`, else the one your AWS profile resolves when the transfer
+starts (the report then states the region that run actually used).
+
+Symbolic links are not followed and are reported as `skipped`; a folder with
+nothing to send is `empty`; a file over 5 GiB fails with the reason (one `PUT`
+per file, no multipart). Two paths that land on the same key stop the run before
+any transfer. The local files are never moved or deleted, no journal row is
+written, and **`undo` never deletes an uploaded object**.
+→ [options](../reference/cli/upload.md)
+
 ## Repository policy
 
 A repository can pin a placement in a `.kaseifu.toml` file committed next to

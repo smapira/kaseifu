@@ -107,6 +107,7 @@ src/
 ├── semantic/            # Foundation Models bridge + semantic provider
 ├── skill/               # Embedded agent skill + install/check/scan
 ├── storage/             # SQLite journal
+├── upload/              # S3 transfer: plan, keys, credentials (issue #68)
 ├── watch/               # Phase 6 event coordinator and run loop
 ├── doctor.rs            # Environment diagnostics
 └── uninstall.rs         # What kaseifu installed, and its removal

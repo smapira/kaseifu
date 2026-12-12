@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`kaseifu upload` sends files and folders to Amazon S3 and leaves the local
+  copy in place (issue #68).** Every destination kaseifu had until now was a
+  local directory; the only path off the machine was the Jev request, which
+  carries words and never a file body. `upload <PATH>... --to
+  s3://<bucket>[/<prefix>]` copies regular files **and folders** (a folder is
+  walked, and its own name stays in the key: `upload ~/Pictures/2024 --to
+  s3://bkt/backup` sends `backup/2024/a.png` and `backup/2024/sub/b.png`), is a
+  dry run by default, and sends only with `--execute`; `--overwrite`,
+  `--region` and `--endpoint-url` complete the command. An existing object is
+  never replaced: each file is sent with `If-None-Match: *`, so that one item
+  fails, the other files still go, and `--overwrite` is the opt-in that
+  replaces one - which is why it is opt-in, a replaced object cannot be brought
+  back. One `PUT` per file, at most 5 GiB (a larger file fails with the reason;
+  multipart is a separate change); buckets are not created. A symbolic link is
+  not followed and is reported as `skipped`, a folder with nothing to send as
+  `empty` (S3 has no directories), and two paths on one key stop the run before
+  any transfer. The dry run is the confirmation, as with `move --execute`: it
+  reads no credential, builds no client, sends nothing, and prints the bucket,
+  the key, the size, the content type and the region when one is readable.
+  Signing, retries and streamed bodies are `aws-sdk-s3`'s (owner decision,
+  2026-12-12: "車輪の再発明は不要"); credentials come from that SDK's default
+  chain and are never a flag, never printed and never written, with one line of
+  guidance when the chain finds none. Nothing is journaled and `undo` never
+  deletes a remote object, which the help, the reference page and the agent
+  skill all state. `src/upload/{mod.rs,plan.rs,s3.rs}`,
+  `src/presentation/renderers/upload.rs`, `src/main.rs`,
+  `tests/v145_upload_s3_test.rs`.
+
 ## [0.17.0] - 2026-12-12
 
 > **Breaking for scripts that call `kaseifu scan`.** The subcommand is gone

@@ -23,7 +23,7 @@ use kaseifu::platform::macos::spotlight::scoped_search;
 use kaseifu::presentation::renderers::{
     classify as classify_view, discover as discover_view, generic, inspect as inspect_view,
     organize as organize_view, policy as policy_view, select as select_view, skill as skill_view,
-    uninstall as uninstall_view,
+    uninstall as uninstall_view, upload as upload_view,
 };
 use kaseifu::presentation::{OutputFormat, resolve_mode};
 use kaseifu::rename::{
@@ -72,10 +72,10 @@ embedded in this binary.
 struct Cli {
     /// Output format for commands with structured output.
     ///
-    /// `json` applies to inspect, classify, organize, move, cluster, doctor,
-    /// setup, auth, config, completions --install, uninstall, undo, skill
-    /// install, skill check, policy add and policy list. `watch` emits one JSON
-    /// object per line with --format json.
+    /// `json` applies to inspect, classify, organize, move, cluster, upload,
+    /// doctor, setup, auth, config, completions --install, uninstall, undo,
+    /// skill install, skill check, policy add and policy list. `watch` emits
+    /// one JSON object per line with --format json.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Auto)]
     format: OutputFormat,
     /// Override the Jev endpoint URL (highest priority).
@@ -196,6 +196,59 @@ enum Commands {
         /// Request a dry run explicitly (the default).
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Upload files or folders to Amazon S3. The local copy stays. No decision.
+    ///
+    /// Every path is sent to `<prefix>/<relative path under the path you gave>`:
+    /// a file keeps its own name, a folder keeps its own name and everything
+    /// below it (`upload ~/Pictures/2024 --to s3://bkt/backup` sends
+    /// `backup/2024/a.png` and `backup/2024/sub/b.png`). Nothing is classified
+    /// and no date or hash is added to a key. A symbolic link is not followed
+    /// and is reported as skipped; a folder with nothing to send is reported
+    /// as empty (S3 has no directories).
+    ///
+    /// Dry run by default, and the dry run is the confirmation: it reads no
+    /// credential, builds no client and sends nothing. `--execute` is the only
+    /// path that sends a byte. Only `s3://` is implemented.
+    ///
+    /// An existing object is never replaced: each file is sent with
+    /// `If-None-Match: *`, so a key that is already there fails on its own and
+    /// the other files still go. `--overwrite` replaces it, and that cannot be
+    /// undone. One PUT per file, at most 5 GiB; a larger file fails with the
+    /// reason. Buckets are not created.
+    ///
+    /// Credentials come from the AWS default chain (environment, `~/.aws`,
+    /// SSO, instance role): kaseifu never takes a key as a flag and never
+    /// prints one. When the chain finds none, one line says what to set. The
+    /// region is `--region`, else `AWS_REGION` or `AWS_DEFAULT_REGION`, else
+    /// the one your AWS configuration resolves when a transfer starts; the dry
+    /// run prints a region only when the flag or the environment gave it.
+    ///
+    /// The local files are never moved or deleted, nothing is journaled, and
+    /// `undo` does not touch a remote object: it only reverses local moves.
+    Upload {
+        /// Paths to send (a regular file or a folder each).
+        #[arg(required = true, value_name = "PATH", num_args = 1..)]
+        paths: Vec<PathBuf>,
+        /// Destination: s3://<bucket>[/<prefix>].
+        #[arg(long, value_name = "URL", required = true)]
+        to: String,
+        /// Send the files (default is a dry run; cannot be combined with --dry-run).
+        #[arg(long, conflicts_with = "dry_run")]
+        execute: bool,
+        /// Request a dry run explicitly (the default; cannot be combined with --execute).
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace objects that already exist (never the default).
+        #[arg(long)]
+        overwrite: bool,
+        /// AWS region for this run (else AWS_REGION, AWS_DEFAULT_REGION, ~/.aws/config).
+        #[arg(long, value_name = "REGION")]
+        region: Option<String>,
+        /// Endpoint to send to, for a stand-in or an S3-compatible service.
+        #[arg(long = "endpoint-url", value_name = "URL")]
+        endpoint_url: Option<String>,
     },
 
     /// File a directory's flat files into the folders they belong in.
@@ -744,6 +797,29 @@ async fn dispatch(
             execute,
             dry_run,
         } => handle_move(&paths, &to, create_dir, execute, dry_run, format),
+        Commands::Upload {
+            paths,
+            to,
+            execute,
+            dry_run,
+            overwrite,
+            region,
+            endpoint_url,
+        } => {
+            handle_upload(
+                &paths,
+                &to,
+                UploadFlags {
+                    execute,
+                    dry_run,
+                    overwrite,
+                    region,
+                    endpoint_url,
+                },
+                format,
+            )
+            .await
+        }
         Commands::Cluster {
             dir,
             by_date,
@@ -1740,6 +1816,76 @@ fn move_report_document(
         );
     }
     serde_json::Value::Object(document)
+}
+
+/// The parsed `upload` flags, grouped so the handler stays readable.
+struct UploadFlags {
+    execute: bool,
+    dry_run: bool,
+    overwrite: bool,
+    region: Option<String>,
+    endpoint_url: Option<String>,
+}
+
+/// `upload`: send files and folders to Amazon S3 (issue #68).
+///
+/// The plan is complete before anything is sent, so the dry run is the whole
+/// plan and a duplicate key stops the run with zero transfers. `--execute` is
+/// the only path that resolves credentials and builds a client. The local files
+/// are never moved, nothing is journaled, and `undo` stays a local operation.
+async fn handle_upload(
+    paths: &[PathBuf],
+    destination: &str,
+    flags: UploadFlags,
+    format: OutputFormat,
+) -> Result<()> {
+    let destination = kaseifu::upload::parse_destination(destination)
+        .map_err(|error| anyhow::anyhow!("cannot upload to this destination: {error}"))?;
+    let mut plan = kaseifu::upload::plan::build_plan(paths, &destination)
+        .map_err(|error| anyhow::anyhow!("cannot plan this upload: {error}"))?;
+    let executed = flags.execute && !flags.dry_run;
+    // What kaseifu can name without the SDK: the flag and the environment. A
+    // region that lives in the AWS configuration is resolved by the SDK when a
+    // transfer starts, and its answer replaces this one below.
+    let mut region = kaseifu::upload::s3::resolve_region(flags.region.as_deref());
+    let mut failure = None;
+    if executed {
+        let options = kaseifu::upload::RunOptions {
+            overwrite: flags.overwrite,
+            region: flags.region.clone(),
+            endpoint_url: flags.endpoint_url.clone(),
+        };
+        let outcome = kaseifu::upload::s3::upload_all(&mut plan, &options).await;
+        region = outcome.region.or(region);
+        failure = outcome.error.map(|error| error.to_string());
+    }
+    let context = upload_view::ReportContext {
+        region: region.as_deref(),
+        endpoint_url: flags.endpoint_url.as_deref(),
+        executed,
+        overwrite: flags.overwrite,
+        error: failure.as_deref(),
+    };
+    let lines = upload_view::report_lines(&plan, &context);
+    let json = upload_view::report_json(&plan, &context).to_string();
+    emit_report(format, "Upload", &lines, &json);
+
+    // The report above states every reason; the exit code states that something
+    // did not go. A run that could not start at all names that one reason.
+    if let Some(error) = failure {
+        anyhow::bail!("{error}");
+    }
+    let failed = plan.failures();
+    if failed > 0 {
+        // A dry run sent nothing at all: saying "were not uploaded" of a run
+        // that never tried would be a misleading summary of its own report.
+        let files = plan.files();
+        if executed {
+            anyhow::bail!("{failed} of {files} files were not uploaded");
+        }
+        anyhow::bail!("{failed} of {files} files cannot be uploaded");
+    }
+    Ok(())
 }
 
 /// `cluster`: file a directory's flat files into the folders they belong in

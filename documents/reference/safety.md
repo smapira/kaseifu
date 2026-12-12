@@ -30,6 +30,7 @@ Nothing moves unless a command is told to move.
 | `watch` | `--execute` |
 | `move` | `--execute` |
 | `cluster` | `--execute` |
+| `upload` | `--execute`; the dry run sends nothing and reads no credential |
 | `label` | `--execute` |
 | `undo` | **immediately**: reversing a journaled move is the command's purpose |
 | `uninstall` | `--execute` for files; `--purge` / `--remove-key` for the rest |
@@ -64,10 +65,41 @@ The two image privacy switches are settings, not flags:
 `metadata.privacy.send_gps_to_jev` (default `false`). A value the model would
 need is never guessed to fill a gap.
 
+## File bytes sent to Amazon S3 (`upload`)
+
+`kaseifu upload --execute` is the only path in kaseifu that sends the bytes of a
+file to a service (issue #68). Nothing else does: `organize`, `move`, `cluster`,
+`label`, `watch` and `undo` are local, and the Jev request carries words, not a
+body.
+
+| Sent | Content |
+|---|---|
+| The file's bytes | The whole file, one `PUT` per file, streamed by the SDK. |
+| The object key | `<prefix>/<relative path under the given path>`, plus the bucket. |
+| The content type | Inferred from the extension, or `application/octet-stream`. |
+| The request signature | Signed by `aws-sdk-s3` with the resolved credentials. |
+
+| Never sent or written | Why |
+|---|---|
+| An AWS key as a flag | Credentials come from the SDK's default chain only; kaseifu does not look them up itself. |
+| A secret in the output | The report names the bucket, the key, the size, the ETag and the reason for a failure. Never a credential value. |
+| Any other file | Only the paths named on the command line, and what is inside a folder among them, are read. A symbolic link is not followed. |
+| A journal row | An upload copies; nothing local changes, so there is nothing for `undo` to reverse. |
+
+What a run can change outside the machine: a `PUT` with
+`If-None-Match: *` creates a new object, and `--overwrite` replaces an existing
+one. **`undo` never deletes or restores a remote object**: that cannot be undone,
+so removing what was uploaded is a manual step in the bucket. The dry run reads
+no credential, builds no client and sends nothing, and it prints the bucket, the
+key, the size, the content type and, when the flag or the environment gave one,
+the region (a region that lives only in the AWS configuration is resolved by the
+SDK at transfer time). kaseifu does not create buckets.
+
 ## Local processing and logs
 
 - Evidence, scoring, candidate selection and every path decision are local. The
-  network is used for the Jev request and for `doctor --check-connection` or
+  network is used for the Jev request, for `upload --execute` (file bytes to the
+  named bucket), and for `doctor --check-connection` or
   `setup --check-connection`.
 - A document body read for the query rule stays in memory for the query. It is
   not sent to Jev, not written to the journal, not printed and not logged.
@@ -158,6 +190,7 @@ classifier views.
 | Delete the journal and the undo history | `uninstall --purge --execute` |
 | Delete the stored API key | `auth remove-key` or `uninstall --remove-key`, after a confirmation (`--yes` skips it) |
 | Replace a modified skill copy | `skill install --write --force` |
+| Replace an object in a bucket | `upload --overwrite` (a remote object cannot be brought back) |
 | Overwrite the completion script | `completions --install` (only its own file) |
 
 A non-terminal `uninstall --execute --remove-key` (or `--purge`) without `--yes`
