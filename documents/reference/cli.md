@@ -2,7 +2,7 @@
 
 # Command line reference
 
-Every option below was read from the binary's own `--help` (kaseifu 0.16.0 in
+Every option below was read from the binary's own `--help` (kaseifu 0.17.0 in
 this worktree); nothing here is an option that was planned but not shipped.
 Commands are **implemented** unless a page says otherwise.
 
