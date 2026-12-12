@@ -2307,6 +2307,32 @@ mod tests {
         (product, sorted)
     }
 
+    /// One capture plus the metadata term sets read either side of it.
+    ///
+    /// Spotlight can finish indexing the fixture between two calls: on CI one
+    /// read saw `kMDItemKind` = "Plain Text" and the next did not, which moves a
+    /// term without the code changing. The capture is taken again while the two
+    /// reads disagree, so a comparison against the set is about the variant and
+    /// not about the index's timing.
+    fn captured_with_stable_metadata(
+        input: &Path,
+        corpus: &Corpus,
+        source: DiscoveryTermSource,
+        rank: DiscoveryRankOrder,
+        hits: &[PathBuf],
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut attempts = 0;
+        loop {
+            let before = metadata_terms(input);
+            let queries = captured_queries(input, corpus, Some(source), rank, hits);
+            let after = metadata_terms(input);
+            if before == after || attempts == 2 {
+                return (queries, after.0, after.1);
+            }
+            attempts += 1;
+        }
+    }
+
     /// The product query terms for one input: the same function the product
     /// pipeline calls.
     fn product_query(input: &Path) -> crate::discovery::QueryTerms {
@@ -2360,10 +2386,10 @@ mod tests {
             "the default run searches the product query"
         );
 
-        let explicit_metadata = captured_queries(
+        let (explicit_metadata, ambient, _) = captured_with_stable_metadata(
             &input,
             &corpus,
-            Some(DiscoveryTermSource::Metadata),
+            DiscoveryTermSource::Metadata,
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
@@ -2372,7 +2398,7 @@ mod tests {
             1,
             "one search per input: {explicit_metadata:?}"
         );
-        let mut metadata_set = metadata.clone();
+        let mut metadata_set = ambient.clone();
         metadata_set.sort();
         assert_eq!(
             word_set(&explicit_metadata[0]),
@@ -2412,31 +2438,33 @@ mod tests {
         assert_eq!(sorted_check, sorted, "the sorted variant is in order");
         assert_eq!(metadata_set, sorted, "only the order changed");
 
-        let reordered = captured_queries(
+        let (reordered, _, ambient_sorted) = captured_with_stable_metadata(
             &input,
             &corpus,
-            Some(DiscoveryTermSource::MetadataSorted),
+            DiscoveryTermSource::MetadataSorted,
             DiscoveryRankOrder::ScoreMtimePath,
             &hits,
         );
         assert_eq!(reordered.len(), 1, "one search per input: {reordered:?}");
         assert_eq!(
             reordered[0],
-            sorted.join(" "),
+            ambient_sorted.join(" "),
             "the sorted variant sends the same terms in the fixed order"
         );
 
+        let (filtered, ambient_filtered, _) = captured_with_stable_metadata(
+            &input,
+            &corpus,
+            DiscoveryTermSource::MetadataWordFilter,
+            DiscoveryRankOrder::ScoreMtimePath,
+            &hits,
+        );
+        assert_eq!(filtered.len(), 1, "one search per input: {filtered:?}");
+        let mut filtered_set = ambient_filtered.clone();
+        filtered_set.sort();
         assert_eq!(
-            word_set(
-                &captured_queries(
-                    &input,
-                    &corpus,
-                    Some(DiscoveryTermSource::MetadataWordFilter),
-                    DiscoveryRankOrder::ScoreMtimePath,
-                    &hits,
-                )[0]
-            ),
-            metadata_set,
+            word_set(&filtered[0]),
+            filtered_set,
             "the whole-word filter changes nothing when no term contains a filter word"
         );
 
