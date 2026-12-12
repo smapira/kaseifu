@@ -236,6 +236,16 @@ python3 scripts/complexity_report.py baseline \
 
 Reports land in `reports/quality/` (git-ignored except `baseline.json`).
 
+Coverage needs `llvm-cov` and `llvm-profdata` from the same LLVM major version
+as the compiler: a raw profile written by a newer LLVM cannot be read by an
+older one (`raw profile version mismatch`). The script honours
+`LLVM_COV`/`LLVM_PROFDATA` when they are already set, otherwise it takes the
+first pair whose major version matches `rustc -vV`'s `LLVM version:` line, from
+the toolchain, Homebrew's LLVM (`/opt/homebrew/opt/llvm/bin`) and `PATH`, and
+falls back to Xcode's copy only when nothing matches. The chosen tools and the
+reason are the first lines of `reports/quality/logs/coverage.log`, so a failure
+there says which pair was used.
+
 ### The CI workflow
 
 `.github/workflows/rust-quality.yml` runs on every pull request and on every

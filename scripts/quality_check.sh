@@ -127,15 +127,89 @@ else
 fi
 
 # 8. Coverage: report-only, never gates (cargo-llvm-cov staged rollout per plan).
-if command -v cargo-llvm-cov >/dev/null 2>&1; then
-    if [ -z "${LLVM_COV:-}" ]; then
-        # Non-rustup toolchains ship no llvm-tools; fall back to Xcode's.
-        XCCOV="$(xcrun -f llvm-cov 2>/dev/null || true)"
-        XPROF="$(xcrun -f llvm-profdata 2>/dev/null || true)"
-        [ -n "$XCCOV" ] && export LLVM_COV="$XCCOV"
-        [ -n "$XPROF" ] && export LLVM_PROFDATA="$XPROF"
+#
+# llvm-cov/llvm-profdata must share the compiler's LLVM major version: a raw
+# profile written by rustc's LLVM cannot be read by an older one ("raw profile
+# version mismatch"). So pick a matching pair instead of a fixed precedence
+# (Xcode's copy is Apple LLVM 21 while rustc 1.99 is LLVM 23).
+llvm_major() { # tool-path -> LLVM major version, empty when unknown
+    [ -n "${1:-}" ] || return 0
+    "$1" --version 2>/dev/null \
+        | sed -n 's/.*LLVM version:* *\([0-9][0-9]*\)\..*/\1/p' \
+        | head -n 1
+}
+
+compiler_llvm_major() { # rustc -vV -> LLVM major version ("LLVM version: 23.1.3")
+    rustc -vV 2>/dev/null | sed -n 's/^LLVM version:* *\([0-9][0-9]*\)\..*/\1/p'
+}
+
+llvm_bin_dirs() { # candidate dirs, best first: toolchain, installed LLVM, PATH
+    local sysroot dir path
+    local -a dirs=()
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    for dir in "$sysroot"/lib/rustlib/*/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+        [ -d "$dir" ] && dirs+=("$dir")
+    done
+    while IFS= read -r path; do
+        [ -n "$path" ] && dirs+=("$(dirname "$path")")
+    done < <(type -ap llvm-profdata 2>/dev/null || true)
+    [ "${#dirs[@]}" -gt 0 ] && printf '%s\n' "${dirs[@]}"
+    return 0
+}
+
+cov_pick_matching() { # export the first pair whose LLVM major matches rustc
+    local want dir cov prof
+    want="$(compiler_llvm_major)"
+    [ -n "$want" ] || return 1
+    while IFS= read -r dir; do
+        cov="$dir/llvm-cov"
+        prof="$dir/llvm-profdata"
+        [ -x "$cov" ] && [ -x "$prof" ] || continue
+        [ "$(llvm_major "$cov")" = "$want" ] || continue
+        [ "$(llvm_major "$prof")" = "$want" ] || continue
+        export LLVM_COV="$cov" LLVM_PROFDATA="$prof"
+        COV_REASON="LLVM major $want matches the compiler"
+        return 0
+    done < <(llvm_bin_dirs)
+    return 1
+}
+
+cov_pick_xcode() { # last resort: Apple's copy, which may mismatch the compiler
+    local cov prof
+    cov="$(xcrun -f llvm-cov 2>/dev/null || true)"
+    prof="$(xcrun -f llvm-profdata 2>/dev/null || true)"
+    [ -x "$cov" ] && [ -x "$prof" ] || return 1
+    export LLVM_COV="$cov" LLVM_PROFDATA="$prof"
+    return 0
+}
+
+coverage_tools_note() { # export the tools and say in the log where they came from
+    local want
+    want="$(compiler_llvm_major)"
+    COV_REASON=""
+    if [ -n "${LLVM_COV:-}" ]; then
+        echo "coverage tools: caller set LLVM_COV=${LLVM_COV}${LLVM_PROFDATA:+ LLVM_PROFDATA=${LLVM_PROFDATA}} (left as given)"
+        echo "coverage tools: compiler LLVM major ${want:-unknown}, llvm-cov major $(llvm_major "${LLVM_COV:-}")"
+        return 0
     fi
-    if run_step "$LOG_DIR/coverage.log" cargo llvm-cov --all-features --summary-only; then
+    if cov_pick_matching; then
+        echo "coverage tools: llvm-cov ${LLVM_COV} (LLVM $(llvm_major "$LLVM_COV"))"
+        echo "coverage tools: llvm-profdata ${LLVM_PROFDATA} (LLVM $(llvm_major "$LLVM_PROFDATA"))"
+        echo "coverage tools: reason: ${COV_REASON}"
+        return 0
+    fi
+    if cov_pick_xcode; then
+        echo "coverage tools: llvm-cov ${LLVM_COV} (LLVM $(llvm_major "$LLVM_COV"))"
+        echo "coverage tools: llvm-profdata ${LLVM_PROFDATA} (LLVM $(llvm_major "$LLVM_PROFDATA"))"
+        echo "coverage tools: reason: no toolchain/installed LLVM matched compiler LLVM major ${want:-unknown}; fell back to Xcode's copy, which may reject rustc's raw profiles"
+        return 0
+    fi
+    echo "coverage tools: no matching llvm-cov/llvm-profdata and no Xcode copy; leaving LLVM_COV/LLVM_PROFDATA unset"
+}
+
+if command -v cargo-llvm-cov >/dev/null 2>&1; then
+    { coverage_tools_note; echo "coverage command: cargo llvm-cov --all-features --summary-only"; echo; } >"$LOG_DIR/coverage.log"
+    if cargo llvm-cov --all-features --summary-only >>"$LOG_DIR/coverage.log" 2>&1; then
         COV=$(grep -a "^TOTAL" "$LOG_DIR/coverage.log" | grep -oE "[0-9]+\.[0-9]+%" | sed -n '3p')
         record "coverage" "PASS" "report-only (line ${COV:-see log})" n
     else
